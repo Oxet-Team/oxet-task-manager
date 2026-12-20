@@ -9,5 +9,6 @@ authors.workspace = true
 
 [dependencies]
 flume.workspace = true
+log.workspace = true
 tm-core.workspace = true
 wgpui.workspace = true

@@ -52,6 +52,14 @@ pub struct SystemReading {
 pub struct ProcessReading {
     pub key: ProcessKey,
     pub name: String,
+    pub parent_pid: u32,
+    /// Full executable path, when the process can be opened.
+    pub executable_path: Option<String>,
+    /// True when the executable lives under the Windows directory or is a
+    /// known protected system process without a readable image path.
+    pub is_windows_image: bool,
+    /// True when the process owns a visible, titled top-level app window.
+    pub has_window: bool,
     /// Company name from the executable's version resource, when available.
     pub publisher: Option<String>,
     /// Whether Windows has placed the process in Efficiency Mode (EcoQoS).
@@ -100,6 +108,10 @@ impl SystemSnapshot {
 pub struct ProcessSnapshot {
     pub key: ProcessKey,
     pub name: String,
+    pub parent_pid: u32,
+    pub executable_path: Option<String>,
+    pub is_windows_image: bool,
+    pub has_window: bool,
     pub publisher: Option<String>,
     pub efficiency_mode: bool,
     /// CPU time used during the last interval, normalized across all logical

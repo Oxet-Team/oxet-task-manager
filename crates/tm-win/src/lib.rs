@@ -8,11 +8,15 @@
 compile_error!("tm-win currently supports Windows only");
 
 #[cfg(windows)]
+mod actions;
+#[cfg(windows)]
 mod collector;
 #[cfg(windows)]
 mod network;
 #[cfg(windows)]
 mod pdh;
 
+#[cfg(windows)]
+pub use actions::execute;
 #[cfg(windows)]
 pub use collector::{CollectError, Collection, WindowsCollector};

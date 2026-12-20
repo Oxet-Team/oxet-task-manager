@@ -2,7 +2,7 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
-use tm_core::{ProcessSort, RateTracker, Snapshot, sort_processes};
+use tm_core::{ActionResult, AppCommand, ProcessSort, RateTracker, Snapshot, sort_processes};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -47,6 +47,8 @@ fn run_gui() -> ExitCode {
 #[cfg(windows)]
 fn run_gui() -> ExitCode {
     let (sender, receiver) = flume::bounded::<Snapshot>(8);
+    let (command_sender, command_receiver) = flume::unbounded::<AppCommand>();
+    let (result_sender, result_receiver) = flume::unbounded::<ActionResult>();
 
     let sampler = match thread::Builder::new()
         .name("tm-sampler".into())
@@ -59,12 +61,35 @@ fn run_gui() -> ExitCode {
         }
     };
 
-    tm_ui::run(receiver);
+    let action_worker = match thread::Builder::new()
+        .name("tm-actions".into())
+        .spawn(move || action_loop(command_receiver, result_sender))
+    {
+        Ok(handle) => handle,
+        Err(error) => {
+            eprintln!("Could not start action worker thread: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
 
-    // The UI owns the receiver. Once it exits, the sender's next send fails
-    // and the sampler thread finishes its current interval.
+    tm_ui::run(receiver, command_sender, result_receiver);
+
+    // The UI owns the snapshot and result receivers and the command sender.
+    // Dropping them lets both background workers finish cleanly.
     let _ = sampler.join();
+    let _ = action_worker.join();
     ExitCode::SUCCESS
+}
+
+#[cfg(windows)]
+fn action_loop(commands: flume::Receiver<AppCommand>, results: flume::Sender<ActionResult>) {
+    while let Ok(command) = commands.recv() {
+        let result = tm_win::execute(command);
+        log::info!("action result: {}", result.message);
+        if results.send(result).is_err() {
+            break;
+        }
+    }
 }
 
 #[cfg(windows)]

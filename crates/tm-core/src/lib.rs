@@ -1,15 +1,19 @@
 //! Framework-free domain model, rate calculations, and query helpers for Oxet
 //! Task Manager.
 
+mod command;
 mod format;
+mod group;
 mod model;
 mod query;
 mod tracker;
 
+pub use command::{ActionResult, AppCommand, ProcessTarget};
 pub use format::{
     format_bytes, format_disk_rate, format_gpu_percent, format_network_rate, format_percent,
     format_percent_header,
 };
+pub use group::{ProcessCategory, ProcessGroup, build_process_groups};
 pub use model::{
     CpuTimes, ProcessKey, ProcessReading, ProcessSnapshot, Snapshot, SystemReading, SystemSnapshot,
 };

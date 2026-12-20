@@ -4,7 +4,7 @@ use std::mem::size_of;
 use std::slice;
 
 use tm_core::{CpuTimes, ProcessKey, ProcessReading, SystemReading};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
@@ -24,7 +24,11 @@ use windows::Win32::System::Threading::{
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
     PROCESS_QUERY_LIMITED_INFORMATION, ProcessPowerThrottling, QueryFullProcessImageNameW,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowTextLengthW, GetWindowThreadProcessId,
+    IsWindowVisible, WS_EX_TOOLWINDOW,
+};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 
 use crate::network::NetworkMonitor;
 use crate::pdh::{PdhSample, PdhSampler};
@@ -51,6 +55,8 @@ pub struct WindowsCollector {
     pdh: Option<PdhSampler>,
     network: Option<NetworkMonitor>,
     network_totals: HashMap<ProcessKey, u64>,
+    windows_dir: Option<String>,
+    path_by_key: HashMap<ProcessKey, Option<String>>,
     publisher_by_key: HashMap<ProcessKey, Option<String>>,
     publisher_by_path: HashMap<String, Option<String>>,
 }
@@ -73,6 +79,10 @@ impl WindowsCollector {
             pdh: PdhSampler::new(),
             network,
             network_totals: HashMap::new(),
+            windows_dir: std::env::var("SystemRoot")
+                .ok()
+                .map(|root| root.to_ascii_lowercase()),
+            path_by_key: HashMap::new(),
             publisher_by_key: HashMap::new(),
             publisher_by_path: HashMap::new(),
         }
@@ -115,13 +125,16 @@ impl WindowsCollector {
         // SAFETY: The snapshot handle is valid and `entry.dwSize` is initialized.
         unsafe { Process32FirstW(snapshot.0, &mut entry as *mut PROCESSENTRY32W)? };
 
+        let window_pids = collect_window_pids();
         let mut processes = Vec::with_capacity(256);
         let mut seen_keys = HashSet::with_capacity(256);
 
         loop {
             let pid = entry.th32ProcessID;
+            let parent_pid = entry.th32ParentProcessID;
             let name = utf16_nul_terminated(&entry.szExeFile);
-            let reading = self.read_process(pid, name, pdh);
+            let has_window = window_pids.contains(&pid);
+            let reading = self.read_process(pid, parent_pid, name, has_window, pdh);
             seen_keys.insert(reading.key);
             processes.push(reading);
 
@@ -133,6 +146,7 @@ impl WindowsCollector {
 
         self.publisher_by_key
             .retain(|key, _| seen_keys.contains(key));
+        self.path_by_key.retain(|key, _| seen_keys.contains(key));
         self.network_totals.retain(|key, _| seen_keys.contains(key));
 
         if let Some(network_window) = network_window {
@@ -147,7 +161,14 @@ impl WindowsCollector {
         Ok(processes)
     }
 
-    fn read_process(&mut self, pid: u32, name: String, pdh: &PdhSample) -> ProcessReading {
+    fn read_process(
+        &mut self,
+        pid: u32,
+        parent_pid: u32,
+        name: String,
+        has_window: bool,
+        pdh: &PdhSample,
+    ) -> ProcessReading {
         let opened = open_process(pid);
         let counters = opened
             .as_ref()
@@ -159,14 +180,24 @@ impl WindowsCollector {
             start_time_100ns: counters.creation_time_100ns,
         };
 
+        let executable_path = match self.path_by_key.get(&key) {
+            Some(cached) => cached.clone(),
+            None => {
+                let path = opened
+                    .as_ref()
+                    .and_then(|handle| query_full_image_path(handle.0));
+                self.path_by_key.insert(key, path.clone());
+                path
+            }
+        };
+
         let publisher = match self.publisher_by_key.get(&key) {
             Some(cached) => cached.clone(),
             None => {
-                let publisher = opened.as_ref().and_then(|handle| {
-                    let path = query_full_image_path(handle.0)?;
+                let publisher = executable_path.as_deref().and_then(|path| {
                     self.publisher_by_path
-                        .entry(path.clone())
-                        .or_insert_with(|| publisher_for_path(&path))
+                        .entry(path.to_string())
+                        .or_insert_with(|| publisher_for_path(path))
                         .clone()
                 });
                 self.publisher_by_key.insert(key, publisher.clone());
@@ -174,9 +205,18 @@ impl WindowsCollector {
             }
         };
 
+        let is_windows_image = executable_path
+            .as_deref()
+            .is_some_and(|path| is_windows_path(path, self.windows_dir.as_deref()))
+            || is_known_windows_process(&name);
+
         ProcessReading {
             key,
             name,
+            parent_pid,
+            executable_path,
+            is_windows_image,
+            has_window,
             publisher,
             efficiency_mode: counters.efficiency_mode,
             cpu_time_100ns: counters.cpu_time_100ns,
@@ -187,6 +227,78 @@ impl WindowsCollector {
             gpu_percent: pdh.gpu_percent_by_pid.get(&pid).copied(),
         }
     }
+}
+
+fn collect_window_pids() -> HashSet<u32> {
+    let mut pids: HashSet<u32> = HashSet::new();
+
+    unsafe extern "system" fn enum_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` is the pointer passed by `collect_window_pids` and
+        // remains valid for the duration of `EnumWindows`.
+        let pids = unsafe { &mut *(lparam.0 as *mut HashSet<u32>) };
+
+        // SAFETY: `hwnd` is supplied by EnumWindows and valid for this callback.
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return BOOL(1);
+        }
+        // SAFETY: `hwnd` is valid; GWL_EXSTYLE reads the extended style.
+        let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        if ex_style & WS_EX_TOOLWINDOW.0 != 0 {
+            return BOOL(1);
+        }
+        // SAFETY: `hwnd` is valid; only windows with a non-empty title count.
+        if unsafe { GetWindowTextLengthW(hwnd) } <= 0 {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        // SAFETY: `pid` is valid writable memory for the duration of the call.
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid as *mut u32)) };
+        if pid != 0 {
+            pids.insert(pid);
+        }
+        BOOL(1)
+    }
+
+    // SAFETY: The callback and lparam pointer remain valid until EnumWindows
+    // returns. EnumWindows failure simply leaves the set empty/partial.
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_window),
+            LPARAM(&mut pids as *mut HashSet<u32> as isize),
+        );
+    }
+
+    pids
+}
+
+fn is_windows_path(path: &str, windows_dir: Option<&str>) -> bool {
+    let Some(windows_dir) = windows_dir else {
+        return false;
+    };
+    let path = path.to_ascii_lowercase();
+    let mut prefix = windows_dir.trim_end_matches('\\').to_string();
+    prefix.push('\\');
+    path.starts_with(&prefix)
+}
+
+fn is_known_windows_process(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "system"
+            | "[system process]"
+            | "system idle process"
+            | "registry"
+            | "memory compression"
+            | "secure system"
+            | "smss.exe"
+            | "csrss.exe"
+            | "wininit.exe"
+            | "winlogon.exe"
+            | "services.exe"
+            | "lsass.exe"
+            | "fontdrvhost.exe"
+            | "dwm.exe"
+    )
 }
 
 fn collect_system(pdh: &PdhSample) -> Result<SystemReading, CollectError> {
@@ -547,6 +659,24 @@ mod tests {
             .expect("current process should be present");
         assert!(current.name.to_ascii_lowercase().ends_with(".exe"));
         assert!(current.working_set_bytes > 0);
+    }
+
+    #[test]
+    fn windows_paths_and_hardcoded_system_names_are_recognised() {
+        assert!(is_windows_path(
+            r"C:\Windows\System32\svchost.exe",
+            Some(r"c:\windows")
+        ));
+        assert!(!is_windows_path(
+            r"C:\Program Files\App\app.exe",
+            Some(r"c:\windows")
+        ));
+        assert!(!is_windows_path(
+            r"C:\WindowsApps\App\app.exe",
+            Some(r"c:\windows")
+        ));
+        assert!(is_known_windows_process("System"));
+        assert!(!is_known_windows_process("svchost.exe"));
     }
 
     #[test]

@@ -121,6 +121,10 @@ impl RateTracker {
             processes.push(ProcessSnapshot {
                 key: reading.key,
                 name: reading.name,
+                parent_pid: reading.parent_pid,
+                executable_path: reading.executable_path,
+                is_windows_image: reading.is_windows_image,
+                has_window: reading.has_window,
                 publisher: reading.publisher,
                 efficiency_mode: reading.efficiency_mode,
                 cpu_percent,
@@ -214,6 +218,10 @@ mod tests {
         ProcessReading {
             key,
             name: name.to_string(),
+            parent_pid: 0,
+            executable_path: None,
+            is_windows_image: false,
+            has_window: false,
             publisher: Some("Example Corp".to_string()),
             efficiency_mode: false,
             cpu_time_100ns: cpu_time,

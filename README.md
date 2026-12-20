@@ -22,7 +22,14 @@ A fast, native Windows process monitor built in Rust with [WGPUI](https://github
   - **Network** Mbps with busiest-adapter link percentage in the header
   - **GPU %** with overall GPU percentage in the header
 - Clickable column headers for sorting; the table updates once per second.
-- No title banner, summary cards, or footer chrome — the table fills the window.
+- No title banner, summary cards, or footer chrome — the toolbar and table fill the window.
+- **Processes toolbar:** title, search box (`name`, `publisher`, or PID), and **Run new task**, **End task**, **Efficiency mode** actions.
+- **Grouped categories:** `Apps (N)`, `Background processes (N)`, and `Windows processes (N)` sections. Same-name children (for example Firefox helpers) and helpers launched by a windowed app (for example Discord helpers) collapse under their app row with an aggregate resource row; child rows indent underneath. Children of Explorer are deliberately not absorbed into Explorer.
+- **Selection and expansion:** click a row to select it, click the chevron to expand/collapse a group, or right-click a row for the context menu.
+- **Context menu:** Expand/Collapse, End task, Efficiency mode / Turn off efficiency mode, Open file location, and Copy details.
+- **End task flow:** confirmation dialog; revalidates PID + creation time before terminating; blocks PID 0/4, self, and processes Windows marks critical; reports access-denied errors without auto-elevating.
+- **Run new task dialog:** type a program, folder, document, or URL; Windows resolves and launches it through the shell. Escape/Enter/Backspace and text input work in the dialog and search box.
+- **Efficiency mode toggle:** uses `SetProcessInformation(ProcessPowerThrottling)`; group rows apply it to every process in the group. Native action results and errors appear in a dismissible toast.
 - Collectors:
   - Toolhelp + per-process handles for CPU, memory, I/O, and image path
   - `GetProcessInformation(ProcessPowerThrottling)` for Efficiency Mode
@@ -38,13 +45,14 @@ Windows requires Administrator or Performance Log Users membership to start a re
 
 ### Not yet
 
-- Search and filtering, keyboard navigation, context menu, icons
-- Ending tasks and safety confirmations
+- Icons, keyboard navigation/accelerators, multi-select, and "Go to details"/Properties
 - Performance history graphs and a dedicated Performance page
-- Settings, single-instance behavior, local log files, crash handling
+- Persisted settings, single-instance behavior, local log files, crash handling
 - Accessibility wiring and Narrator/UI Automation validation (tracking WGPUI AccessKit support)
 - Installer, signing, auto-updates, and custom titlebar
 - Bulk `NtQuerySystemInformation` sampling (the current collector opens processes individually)
+- Rich search input behavior (selection, clipboard paste, IME composition); basic typing/backspace/space/escape work
+- Grouping is heuristic (same image name + windowed-app helpers), not Windows' exact AppUserModelID grouping
 
 ## Build and run
 
@@ -125,7 +133,7 @@ These targets are calibrated after the first measurements and are enforced durin
 ## Roadmap
 
 - **M0 — Foundation:** repo, CI, WGPUI window, collector, process table, baseline metrics.
-- **M1 — Vertical slice:** table with full metric columns (done); search, icons, safe end-task flow, explicit elevation flow for network, pause when minimized.
+- **M1 — Vertical slice:** table with full metric columns, categories/groups, selection, search, toolbar actions, context menu, safe end-task flow, and Efficiency mode toggle (done); icons, explicit elevation flow for network, pause when minimized.
 - **M2 — V1 feature complete:** settings, accessibility gate (WGPUI AccessKit + Windows UI Automation/Narrator), accuracy tests, memory attribution and resource optimization.
 - **M3 — Beta:** hardening, soak tests, installer, signing, update manifest, docs.
 
