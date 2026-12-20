@@ -225,6 +225,11 @@ impl WindowsCollector {
             efficiency_mode: counters.efficiency_mode,
             cpu_time_100ns: counters.cpu_time_100ns,
             working_set_bytes: counters.working_set_bytes,
+            private_working_set_bytes: pdh
+                .private_working_set_by_pid
+                .get(&pid)
+                .copied()
+                .unwrap_or(counters.working_set_bytes),
             private_bytes: counters.private_bytes,
             disk_bytes_total: counters.disk_bytes_total,
             network_bytes_total: None,

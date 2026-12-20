@@ -18,6 +18,8 @@ const DISK_PATH: &str = r"\PhysicalDisk(_Total)\% Disk Time";
 const NET_BANDWIDTH_PATH: &str = r"\Network Interface(*)\Current Bandwidth";
 const NET_BYTES_PATH: &str = r"\Network Interface(*)\Bytes Total/sec";
 const GPU_ENGINE_PATH: &str = r"\GPU Engine(*)\Utilization Percentage";
+const PROCESS_PRIVATE_WS_PATH: &str = r"\Process(*)\Working Set - Private";
+const PROCESS_ID_PATH: &str = r"\Process(*)\ID Process";
 
 /// One PDH collection. Missing counters are represented as `None`.
 #[derive(Debug, Clone, Default)]
@@ -26,6 +28,7 @@ pub struct PdhSample {
     pub network_percent: Option<f32>,
     pub gpu_percent: Option<f32>,
     pub gpu_percent_by_pid: HashMap<u32, f32>,
+    pub private_working_set_by_pid: HashMap<u32, u64>,
 }
 
 /// Persistent PDH query. The wildcard GPU and network counters are expanded by
@@ -37,6 +40,8 @@ pub struct PdhSampler {
     net_bandwidth: Option<PDH_HCOUNTER>,
     net_bytes: Option<PDH_HCOUNTER>,
     gpu: Option<PDH_HCOUNTER>,
+    process_private_ws: Option<PDH_HCOUNTER>,
+    process_id: Option<PDH_HCOUNTER>,
 }
 
 impl PdhSampler {
@@ -57,6 +62,8 @@ impl PdhSampler {
             net_bandwidth: add_counter(query, NET_BANDWIDTH_PATH),
             net_bytes: add_counter(query, NET_BYTES_PATH),
             gpu: add_counter(query, GPU_ENGINE_PATH),
+            process_private_ws: add_counter(query, PROCESS_PRIVATE_WS_PATH),
+            process_id: add_counter(query, PROCESS_ID_PATH),
         };
 
         // SAFETY: `query` is a live PDH query handle.
@@ -83,13 +90,43 @@ impl PdhSampler {
             None => (None, HashMap::new()),
         };
 
+        let private_working_set_by_pid =
+            process_private_working_set(self.process_private_ws, self.process_id);
+
         PdhSample {
             disk_busy_percent,
             network_percent,
             gpu_percent,
             gpu_percent_by_pid,
+            private_working_set_by_pid,
         }
     }
+}
+
+fn process_private_working_set(
+    private_ws_counter: Option<PDH_HCOUNTER>,
+    id_counter: Option<PDH_HCOUNTER>,
+) -> HashMap<u32, u64> {
+    let (Some(private_ws_counter), Some(id_counter)) = (private_ws_counter, id_counter) else {
+        return HashMap::new();
+    };
+
+    let pids_by_instance: HashMap<String, u32> = read_array(id_counter)
+        .into_iter()
+        .filter_map(|(name, value)| {
+            (value >= 0.0).then_some((name.to_ascii_lowercase(), value.round() as u32))
+        })
+        .collect();
+
+    let mut values = HashMap::new();
+    for (name, bytes) in read_array(private_ws_counter) {
+        if let Some(pid) = pids_by_instance.get(&name.to_ascii_lowercase())
+            && bytes >= 0.0
+        {
+            values.insert(*pid, bytes.round() as u64);
+        }
+    }
+    values
 }
 
 impl Drop for PdhSampler {

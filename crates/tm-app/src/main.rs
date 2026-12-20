@@ -186,7 +186,7 @@ fn dump_snapshot() -> Result<(), String> {
                 ""
             },
             format_percent(process.cpu_percent),
-            format_bytes(process.working_set_bytes),
+            format_bytes(process.private_working_set_bytes),
             format_disk_rate(process.disk_bytes_per_sec),
             format_network_rate(process.network_megabits_per_sec),
             format_gpu_percent(process.gpu_percent),

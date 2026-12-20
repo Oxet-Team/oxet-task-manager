@@ -88,7 +88,9 @@ pub fn sort_processes(processes: &mut [ProcessSnapshot], sort: ProcessSort) {
                 b.publisher.as_deref().unwrap_or(""),
             ),
             ProcessSortColumn::CpuPercent => a.cpu_percent.total_cmp(&b.cpu_percent),
-            ProcessSortColumn::Memory => a.working_set_bytes.cmp(&b.working_set_bytes),
+            ProcessSortColumn::Memory => a
+                .private_working_set_bytes
+                .cmp(&b.private_working_set_bytes),
             ProcessSortColumn::Disk => a.disk_bytes_per_sec.total_cmp(&b.disk_bytes_per_sec),
             ProcessSortColumn::Network => {
                 compare_optional_rates(a.network_megabits_per_sec, b.network_megabits_per_sec)
@@ -172,6 +174,7 @@ mod tests {
             efficiency_mode: false,
             cpu_percent: cpu,
             working_set_bytes: memory,
+            private_working_set_bytes: memory,
             private_bytes: memory / 2,
             disk_bytes_per_sec: 0.0,
             network_megabits_per_sec: None,

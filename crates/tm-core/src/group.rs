@@ -186,6 +186,7 @@ fn aggregate_group(root: &ProcessSnapshot, members: &[ProcessSnapshot]) -> Proce
     aggregate.parent_pid = 0;
     aggregate.cpu_percent = 0.0;
     aggregate.working_set_bytes = 0;
+    aggregate.private_working_set_bytes = 0;
     aggregate.private_bytes = 0;
     aggregate.disk_bytes_per_sec = 0.0;
 
@@ -199,6 +200,9 @@ fn aggregate_group(root: &ProcessSnapshot, members: &[ProcessSnapshot]) -> Proce
         aggregate.working_set_bytes = aggregate
             .working_set_bytes
             .saturating_add(member.working_set_bytes);
+        aggregate.private_working_set_bytes = aggregate
+            .private_working_set_bytes
+            .saturating_add(member.private_working_set_bytes);
         aggregate.private_bytes = aggregate.private_bytes.saturating_add(member.private_bytes);
         aggregate.disk_bytes_per_sec += member.disk_bytes_per_sec;
         if let Some(network) = member.network_megabits_per_sec {
@@ -237,6 +241,7 @@ mod tests {
             efficiency_mode: false,
             cpu_percent: 0.0,
             working_set_bytes: 0,
+            private_working_set_bytes: 0,
             private_bytes: 0,
             disk_bytes_per_sec: 0.0,
             network_megabits_per_sec: None,

@@ -67,7 +67,10 @@ pub struct ProcessReading {
     /// Whether Windows has placed the process in Efficiency Mode (EcoQoS).
     pub efficiency_mode: bool,
     pub cpu_time_100ns: u64,
+    /// Full working set (includes shared pages).
     pub working_set_bytes: u64,
+    /// Private working set: what Windows Task Manager displays as Memory.
+    pub private_working_set_bytes: u64,
     pub private_bytes: u64,
     /// Cumulative bytes read from and written to storage.
     pub disk_bytes_total: u64,
@@ -120,7 +123,10 @@ pub struct ProcessSnapshot {
     /// CPU time used during the last interval, normalized across all logical
     /// processors (`0.0..=100.0`).
     pub cpu_percent: f32,
+    /// Full working set (includes shared pages).
     pub working_set_bytes: u64,
+    /// Private working set: the value Task Manager's Memory column shows.
+    pub private_working_set_bytes: u64,
     pub private_bytes: u64,
     /// Bytes read plus written per second over the last interval.
     pub disk_bytes_per_sec: f64,

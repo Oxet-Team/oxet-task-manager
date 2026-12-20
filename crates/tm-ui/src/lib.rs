@@ -378,7 +378,7 @@ impl DisplayRow {
             }),
             wide!(process.publisher.as_deref().unwrap_or("—")),
             wide!(format!("{}%", format_percent(process.cpu_percent)).as_str()),
-            wide!(format_bytes(process.working_set_bytes).as_str()),
+            wide!(format_bytes(process.private_working_set_bytes).as_str()),
             wide!(format_disk_rate(process.disk_bytes_per_sec).as_str()),
             wide!(format_network_rate(process.network_megabits_per_sec).as_str()),
             wide!(format_gpu_percent(process.gpu_percent).as_str()),
@@ -2172,7 +2172,8 @@ fn heat_fraction(index: usize, data: &ProcessRowData, snapshot: Option<&Snapshot
             if total == 0 {
                 0.0
             } else {
-                ((process.working_set_bytes as f64 / total as f64) * 4.0).clamp(0.0, 1.0) as f32
+                ((process.private_working_set_bytes as f64 / total as f64) * 4.0).clamp(0.0, 1.0)
+                    as f32
             }
         }
         5 => ((process.disk_bytes_per_sec / 1_000_000.0) / 50.0)
@@ -2257,7 +2258,7 @@ fn matches_query(process: &ProcessSnapshot, query: &str) -> bool {
 
 fn process_details(process: &ProcessSnapshot) -> String {
     format!(
-        "{} (PID {})\r\nPublisher: {}\r\nStatus: {}\r\nCPU: {}%\r\nMemory: {}\r\nDisk: {}\r\nNetwork: {}\r\nGPU: {}\r\nPath: {}",
+        "{} (PID {})\r\nPublisher: {}\r\nStatus: {}\r\nCPU: {}%\r\nPrivate working set: {}\r\nWorking set (total): {}\r\nPrivate commit: {}\r\nDisk: {}\r\nNetwork: {}\r\nGPU: {}\r\nPath: {}",
         process.name,
         process.key.pid,
         process.publisher.as_deref().unwrap_or("—"),
@@ -2267,7 +2268,9 @@ fn process_details(process: &ProcessSnapshot) -> String {
             "Normal"
         },
         format_percent(process.cpu_percent),
+        format_bytes(process.private_working_set_bytes),
         format_bytes(process.working_set_bytes),
+        format_bytes(process.private_bytes),
         format_disk_rate(process.disk_bytes_per_sec),
         format_network_rate(process.network_megabits_per_sec),
         format_gpu_percent(process.gpu_percent),

@@ -106,7 +106,7 @@ tm-win collector → tm-core RateTracker → bounded snapshot channel → tm-ui 
 These are our own clearly stated definitions, not exact Windows Task Manager parity:
 
 - **CPU:** per-process CPU time delta divided by total system CPU capacity delta across all logical processors; header is system busy percentage.
-- **Memory:** working set from `GetProcessMemoryInfo`; header is `(physical total - available) / physical total`. Windows Task Manager's "Memory" is active private working set, which is a different counter.
+- **Memory:** private working set from PDH (`\Process(*)\Working Set - Private` mapped by `ID Process`), matching Windows Task Manager's Memory column. The header is `(physical total - available) / physical total`. Full working set and private commit remain available in `Copy details`. If PDH cannot supply a process's private working set, it falls back to `GetProcessMemoryInfo` working set.
 - **Disk:** per-process bytes read plus written per second (`GetProcessIoCounters` deltas). Header is `\PhysicalDisk(_Total)\% Disk Time` via PDH, capped at 100%.
 - **Network:** per-process TCP/UDP payload bytes from ETW (`Microsoft-Windows-Kernel-Network` events 10/11/26/27/42/43/58/59), excluding loopback, converted to Mbps. Header is the busiest adapter's link utilization from PDH (`Bytes Total/sec` vs `Current Bandwidth`).
 - **GPU:** per-process sum of `\GPU Engine(*)\Utilization Percentage` across engines for its PID, capped at 100%. Header is the busiest engine's summed utilization, capped at 100%. Missing counters show `—`.
