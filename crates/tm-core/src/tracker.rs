@@ -1,4 +1,4 @@
-//! Converts cumulative Windows counters into per-interval percentages.
+//! Converts cumulative Windows counters into per-interval rates.
 
 use std::collections::HashMap;
 
@@ -6,15 +6,22 @@ use crate::model::{
     CpuTimes, ProcessKey, ProcessReading, ProcessSnapshot, Snapshot, SystemReading, SystemSnapshot,
 };
 
-/// Stateful delta calculator for system and per-process CPU usage.
+/// Stateful delta calculator for system and per-process CPU, disk, and network.
 ///
-/// The first sample establishes a baseline, so all CPU percentages are zero
+/// The first sample establishes a baseline, so CPU and disk rates are zero
 /// until the second sample arrives.
 #[derive(Debug, Clone, Default)]
 pub struct RateTracker {
     previous_cpu_times: Option<CpuTimes>,
-    previous_process_cpu: HashMap<ProcessKey, u64>,
+    previous_processes: HashMap<ProcessKey, PreviousProcess>,
     sequence: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct PreviousProcess {
+    cpu_time_100ns: u64,
+    disk_bytes_total: u64,
+    network_bytes_total: Option<u64>,
 }
 
 impl RateTracker {
@@ -22,8 +29,22 @@ impl RateTracker {
         Self::default()
     }
 
-    pub fn ingest(&mut self, system: SystemReading, readings: Vec<ProcessReading>) -> Snapshot {
+    /// Turn a raw collection into display values.
+    ///
+    /// `elapsed_seconds` is the wall-clock time since the previous sample and
+    /// is used for disk and network throughput. Pass `0.0` for the first sample.
+    pub fn ingest(
+        &mut self,
+        system: SystemReading,
+        readings: Vec<ProcessReading>,
+        elapsed_seconds: f64,
+    ) -> Snapshot {
         self.sequence = self.sequence.wrapping_add(1);
+        let elapsed_seconds = if elapsed_seconds.is_finite() && elapsed_seconds > 0.0 {
+            elapsed_seconds
+        } else {
+            0.0
+        };
 
         let (system_cpu_percent, total_delta) = match self.previous_cpu_times {
             Some(previous) => {
@@ -47,16 +68,20 @@ impl RateTracker {
             None => (0.0, 0),
         };
 
-        let mut next_process_cpu = HashMap::with_capacity(readings.len());
+        let mut next_processes = HashMap::with_capacity(readings.len());
         let mut processes = Vec::with_capacity(readings.len());
 
         for reading in readings {
+            let previous = self.previous_processes.get(&reading.key);
+
             let cpu_percent = if total_delta == 0 {
                 0.0
             } else {
-                match self.previous_process_cpu.get(&reading.key) {
-                    Some(previous_cpu) => {
-                        let process_delta = reading.cpu_time_100ns.saturating_sub(*previous_cpu);
+                match previous {
+                    Some(previous) => {
+                        let process_delta = reading
+                            .cpu_time_100ns
+                            .saturating_sub(previous.cpu_time_100ns);
                         (process_delta as f64 / total_delta as f64 * 100.0).clamp(0.0, 100.0) as f32
                     }
                     // A process that was not present in the previous sample has
@@ -65,18 +90,50 @@ impl RateTracker {
                 }
             };
 
-            next_process_cpu.insert(reading.key, reading.cpu_time_100ns);
+            let disk_bytes_per_sec = match previous {
+                Some(previous) if elapsed_seconds > 0.0 => {
+                    reading
+                        .disk_bytes_total
+                        .saturating_sub(previous.disk_bytes_total) as f64
+                        / elapsed_seconds
+                }
+                _ => 0.0,
+            };
+
+            let network_megabits_per_sec = match (reading.network_bytes_total, previous) {
+                (Some(current), Some(previous)) if elapsed_seconds > 0.0 => {
+                    previous.network_bytes_total.map(|previous_bytes| {
+                        let delta = current.saturating_sub(previous_bytes);
+                        delta as f64 * 8.0 / 1_000_000.0 / elapsed_seconds
+                    })
+                }
+                _ => None,
+            };
+
+            next_processes.insert(
+                reading.key,
+                PreviousProcess {
+                    cpu_time_100ns: reading.cpu_time_100ns,
+                    disk_bytes_total: reading.disk_bytes_total,
+                    network_bytes_total: reading.network_bytes_total,
+                },
+            );
             processes.push(ProcessSnapshot {
                 key: reading.key,
                 name: reading.name,
+                publisher: reading.publisher,
+                efficiency_mode: reading.efficiency_mode,
                 cpu_percent,
                 working_set_bytes: reading.working_set_bytes,
                 private_bytes: reading.private_bytes,
+                disk_bytes_per_sec,
+                network_megabits_per_sec,
+                gpu_percent: reading.gpu_percent,
             });
         }
 
         self.previous_cpu_times = Some(system.cpu_times);
-        self.previous_process_cpu = next_process_cpu;
+        self.previous_processes = next_processes;
 
         let memory_used = system
             .physical_total_bytes
@@ -94,10 +151,23 @@ impl RateTracker {
                 thread_count: system.thread_count,
                 handle_count: system.handle_count,
                 logical_processor_count: system.logical_processor_count,
+                disk_busy_percent: clamp_percent(system.disk_busy_percent),
+                network_percent: clamp_percent(system.network_percent),
+                gpu_percent: clamp_percent(system.gpu_percent),
             },
             processes,
         }
     }
+}
+
+fn clamp_percent(value: Option<f32>) -> Option<f32> {
+    value.map(|value| {
+        if value.is_finite() {
+            value.clamp(0.0, 100.0)
+        } else {
+            0.0
+        }
+    })
 }
 
 #[cfg(test)]
@@ -134,6 +204,9 @@ mod tests {
             thread_count: 510,
             handle_count: 9_000,
             logical_processor_count: 8,
+            disk_busy_percent: Some(12.5),
+            network_percent: Some(3.0),
+            gpu_percent: Some(7.0),
         }
     }
 
@@ -141,9 +214,14 @@ mod tests {
         ProcessReading {
             key,
             name: name.to_string(),
+            publisher: Some("Example Corp".to_string()),
+            efficiency_mode: false,
             cpu_time_100ns: cpu_time,
             working_set_bytes: working_set,
             private_bytes: working_set / 2,
+            disk_bytes_total: 0,
+            network_bytes_total: None,
+            gpu_percent: None,
         }
     }
 
@@ -153,22 +231,32 @@ mod tests {
         let snapshot = tracker.ingest(
             system(500, 700, 500, 16 * GIB, 12 * GIB),
             vec![process(key(10, 1), "alpha.exe", 5_000, 100)],
+            0.0,
         );
 
         assert_eq!(snapshot.sequence, 1);
         assert_eq!(snapshot.system.cpu_percent, 0.0);
         assert_eq!(snapshot.processes[0].cpu_percent, 0.0);
+        assert_eq!(snapshot.processes[0].disk_bytes_per_sec, 0.0);
+        assert_eq!(snapshot.processes[0].network_megabits_per_sec, None);
         assert_eq!(snapshot.system.physical_used_bytes, 4 * GIB);
         assert_eq!(snapshot.system.process_count, 42);
+        assert_eq!(snapshot.system.disk_busy_percent, Some(12.5));
+        assert_eq!(snapshot.system.network_percent, Some(3.0));
+        assert_eq!(snapshot.system.gpu_percent, Some(7.0));
     }
 
     #[test]
     fn system_cpu_uses_busy_delta_over_total_delta() {
         let mut tracker = RateTracker::new();
-        tracker.ingest(system(500, 700, 500, 16 * GIB, 8 * GIB), Vec::new());
+        tracker.ingest(system(500, 700, 500, 16 * GIB, 8 * GIB), Vec::new(), 0.0);
         // First total = 700 + 500 = 1,200. Second total = 1,300 + 900 = 2,200,
         // so total delta = 1,000. Idle delta = 750, so busy = 250 => 25%.
-        let snapshot = tracker.ingest(system(1_250, 1_300, 900, 16 * GIB, 8 * GIB), Vec::new());
+        let snapshot = tracker.ingest(
+            system(1_250, 1_300, 900, 16 * GIB, 8 * GIB),
+            Vec::new(),
+            1.0,
+        );
 
         assert!((snapshot.system.cpu_percent - 25.0).abs() < 1e-4);
         assert_eq!(snapshot.sequence, 2);
@@ -186,6 +274,7 @@ mod tests {
                 process(alpha, "alpha.exe", 1_000, 100),
                 process(beta, "beta.exe", 500, 100),
             ],
+            0.0,
         );
         // Total capacity delta is 4,000 ticks. Alpha used 900 (22.5%), beta
         // used 200 (5%). A third process appears for the first time => 0%.
@@ -196,6 +285,7 @@ mod tests {
                 process(beta, "beta.exe", 700, 100),
                 process(key(30, 3), "gamma.exe", 50_000, 100),
             ],
+            1.0,
         );
 
         assert!((snapshot.processes[0].cpu_percent - 22.5).abs() < 1e-4);
@@ -212,10 +302,12 @@ mod tests {
         tracker.ingest(
             system(0, 0, 0, GIB, GIB),
             vec![process(old, "old.exe", 1_000, 100)],
+            0.0,
         );
         let snapshot = tracker.ingest(
             system(0, 1_000, 0, GIB, GIB),
             vec![process(new, "new.exe", 500_000, 100)],
+            1.0,
         );
 
         assert_eq!(snapshot.processes[0].cpu_percent, 0.0);
@@ -224,21 +316,81 @@ mod tests {
     #[test]
     fn counter_reset_or_frozen_totals_never_produce_nan_or_negative_cpu() {
         let mut tracker = RateTracker::new();
-        tracker.ingest(system(500, 500, 500, GIB, GIB), Vec::new());
+        tracker.ingest(system(500, 500, 500, GIB, GIB), Vec::new(), 0.0);
 
-        let reset = tracker.ingest(system(100, 100, 100, GIB, GIB), Vec::new());
+        let reset = tracker.ingest(system(100, 100, 100, GIB, GIB), Vec::new(), 1.0);
         assert_eq!(reset.system.cpu_percent, 0.0);
 
-        let frozen = tracker.ingest(system(100, 100, 100, GIB, GIB), Vec::new());
+        let frozen = tracker.ingest(system(100, 100, 100, GIB, GIB), Vec::new(), 1.0);
         assert_eq!(frozen.system.cpu_percent, 0.0);
     }
 
     #[test]
     fn missing_available_memory_is_clamped() {
         let mut tracker = RateTracker::new();
-        let snapshot = tracker.ingest(system(0, 0, 0, 8 * GIB, 9 * GIB), Vec::new());
+        let snapshot = tracker.ingest(system(0, 0, 0, 8 * GIB, 9 * GIB), Vec::new(), 0.0);
 
         assert_eq!(snapshot.system.physical_used_bytes, 0);
         assert_eq!(snapshot.system.memory_used_percent(), 0.0);
+    }
+
+    #[test]
+    fn disk_and_network_rates_use_elapsed_wall_time() {
+        let mut tracker = RateTracker::new();
+        let alpha = key(10, 1);
+
+        let mut first = process(alpha, "alpha.exe", 1_000, 100);
+        first.disk_bytes_total = 4_000;
+        first.network_bytes_total = Some(10_000);
+        first.gpu_percent = Some(6.5);
+        first.publisher = Some("Acme".to_string());
+        first.efficiency_mode = true;
+        tracker.ingest(system(0, 0, 0, GIB, GIB), vec![first], 0.0);
+
+        let mut second = process(alpha, "alpha.exe", 1_000, 100);
+        second.disk_bytes_total = 2_004_000;
+        second.network_bytes_total = Some(310_000);
+        second.gpu_percent = Some(4.0);
+        second.publisher = Some("Acme".to_string());
+        second.efficiency_mode = true;
+        let snapshot = tracker.ingest(system(0, 0, 0, GIB, GIB), vec![second], 2.0);
+
+        let process = &snapshot.processes[0];
+        assert!((process.disk_bytes_per_sec - 1_000_000.0).abs() < 1e-6);
+        // 300,000 bytes over 2 seconds = 150,000 B/s = 1.2 Mbit/s.
+        assert!((process.network_megabits_per_sec.unwrap() - 1.2).abs() < 1e-9);
+        assert_eq!(process.gpu_percent, Some(4.0));
+        assert_eq!(process.publisher.as_deref(), Some("Acme"));
+        assert!(process.efficiency_mode);
+    }
+
+    #[test]
+    fn new_process_has_unknown_network_until_baseline_exists() {
+        let mut tracker = RateTracker::new();
+        let alpha = key(10, 1);
+
+        let mut first = process(alpha, "alpha.exe", 1_000, 100);
+        first.network_bytes_total = Some(5_000);
+        tracker.ingest(system(0, 0, 0, GIB, GIB), vec![first], 0.0);
+
+        let mut second = process(alpha, "alpha.exe", 1_000, 100);
+        second.network_bytes_total = Some(15_000);
+        let snapshot = tracker.ingest(system(0, 1_000, 0, GIB, GIB), vec![second], 1.0);
+
+        assert!((snapshot.processes[0].network_megabits_per_sec.unwrap() - 0.08).abs() < 1e-9);
+    }
+
+    #[test]
+    fn system_metrics_are_clamped_to_valid_range() {
+        let mut tracker = RateTracker::new();
+        let mut reading = system(0, 0, 0, GIB, GIB);
+        reading.disk_busy_percent = Some(180.0);
+        reading.network_percent = Some(-4.0);
+        reading.gpu_percent = Some(f32::NAN);
+        let snapshot = tracker.ingest(reading, Vec::new(), 0.0);
+
+        assert_eq!(snapshot.system.disk_busy_percent, Some(100.0));
+        assert_eq!(snapshot.system.network_percent, Some(0.0));
+        assert_eq!(snapshot.system.gpu_percent, Some(0.0));
     }
 }

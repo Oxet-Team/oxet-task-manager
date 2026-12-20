@@ -2,7 +2,7 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::Duration;
 
-use tm_core::{ProcessSort, RateTracker, Snapshot, format_bytes, format_percent, sort_processes};
+use tm_core::{ProcessSort, RateTracker, Snapshot, sort_processes};
 
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -70,11 +70,20 @@ fn run_gui() -> ExitCode {
 #[cfg(windows)]
 fn sampler_loop(sender: flume::Sender<Snapshot>) {
     let mut tracker = RateTracker::new();
+    let mut collector = tm_win::WindowsCollector::new();
+    let mut last_sample_at: Option<std::time::Instant> = None;
 
     loop {
-        match tm_win::collect() {
+        let sample_at = std::time::Instant::now();
+        let elapsed_seconds = last_sample_at
+            .map(|previous| sample_at.duration_since(previous).as_secs_f64())
+            .unwrap_or(0.0);
+
+        match collector.collect() {
             Ok(collection) => {
-                let snapshot = tracker.ingest(collection.system, collection.processes);
+                last_sample_at = Some(sample_at);
+                let snapshot =
+                    tracker.ingest(collection.system, collection.processes, elapsed_seconds);
                 if sender.send(snapshot).is_err() {
                     // The UI closed; stop collecting immediately.
                     break;
@@ -91,53 +100,71 @@ fn sampler_loop(sender: flume::Sender<Snapshot>) {
 
 #[cfg(windows)]
 fn dump_snapshot() -> Result<(), String> {
+    use tm_core::{
+        format_bytes, format_disk_rate, format_gpu_percent, format_network_rate, format_percent,
+        format_percent_header,
+    };
+
     let mut tracker = RateTracker::new();
+    let mut collector = tm_win::WindowsCollector::new();
 
-    let first = tm_win::collect().map_err(|error| error.to_string())?;
-    let _baseline = tracker.ingest(first.system, first.processes);
+    let first = collector.collect().map_err(|error| error.to_string())?;
+    let _baseline = tracker.ingest(first.system, first.processes, 0.0);
 
-    thread::sleep(Duration::from_millis(500));
+    let interval = Duration::from_millis(750);
+    thread::sleep(interval);
 
-    let second = tm_win::collect().map_err(|error| error.to_string())?;
-    let snapshot = tracker.ingest(second.system, second.processes);
+    let second = collector.collect().map_err(|error| error.to_string())?;
+    let snapshot = tracker.ingest(second.system, second.processes, interval.as_secs_f64());
 
     let mut processes = snapshot.processes;
     sort_processes(&mut processes, ProcessSort::default());
+    let system = &snapshot.system;
 
     println!("Oxet Task Manager — collector check");
     println!(
-        "CPU: {}% across {} logical processors",
-        format_percent(snapshot.system.cpu_percent),
-        snapshot.system.logical_processor_count
+        "{} CPU | {} Memory | {} Disk | {} Network | {} GPU",
+        format_percent_header(Some(system.cpu_percent)),
+        format_percent_header(Some(system.memory_used_percent())),
+        format_percent_header(system.disk_busy_percent),
+        format_percent_header(system.network_percent),
+        format_percent_header(system.gpu_percent),
     );
     println!(
-        "Memory: {} used of {} ({}%)",
-        format_bytes(snapshot.system.physical_used_bytes),
-        format_bytes(snapshot.system.physical_total_bytes),
-        format_percent(snapshot.system.memory_used_percent())
-    );
-    println!(
-        "Commit: {} of {}",
-        format_bytes(snapshot.system.commit_used_bytes),
-        format_bytes(snapshot.system.commit_limit_bytes)
+        "CPU: {}% across {} logical processors | Memory: {} used of {} ({}%) | Commit: {} of {}",
+        format_percent(system.cpu_percent),
+        system.logical_processor_count,
+        format_bytes(system.physical_used_bytes),
+        format_bytes(system.physical_total_bytes),
+        format_percent(system.memory_used_percent()),
+        format_bytes(system.commit_used_bytes),
+        format_bytes(system.commit_limit_bytes),
     );
     println!(
         "Processes: {} | Threads: {} | Handles: {}",
-        snapshot.system.process_count, snapshot.system.thread_count, snapshot.system.handle_count
+        system.process_count, system.thread_count, system.handle_count
     );
     println!("\nTop processes by CPU:");
+
     println!(
-        "{:<36} {:>8} {:>8} {:>14} {:>14}",
-        "Name", "PID", "CPU %", "Working set", "Private commit"
+        "{:<30} {:<22} {:<16} {:>7} {:>11} {:>11} {:>11} {:>8}",
+        "Name", "Publisher", "Status", "CPU %", "Memory", "Disk", "Network", "GPU"
     );
-    for process in processes.iter().take(15) {
+    for process in processes.iter().take(20) {
         println!(
-            "{:<36} {:>8} {:>8} {:>14} {:>14}",
-            truncate_for_terminal(&process.name, 36),
-            process.key.pid,
+            "{:<30} {:<22} {:<16} {:>7} {:>11} {:>11} {:>11} {:>8}",
+            truncate_for_terminal(&process.name, 30),
+            truncate_for_terminal(process.publisher.as_deref().unwrap_or("—"), 22),
+            if process.efficiency_mode {
+                "Efficiency mode"
+            } else {
+                ""
+            },
             format_percent(process.cpu_percent),
             format_bytes(process.working_set_bytes),
-            format_bytes(process.private_bytes)
+            format_disk_rate(process.disk_bytes_per_sec),
+            format_network_rate(process.network_megabits_per_sec),
+            format_gpu_percent(process.gpu_percent),
         );
     }
 

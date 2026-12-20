@@ -8,18 +8,23 @@ use std::ops::Range;
 use flume::Receiver;
 use tm_core::{
     ProcessSnapshot, ProcessSort, ProcessSortColumn, Snapshot, SortDirection, format_bytes,
-    format_percent, sort_processes,
+    format_disk_rate, format_gpu_percent, format_network_rate, format_percent,
+    format_percent_header, sort_processes,
 };
 use wgpui::{
-    App, Application, Bounds, Colors, Context, FontWeight, IntoElement, Pixels, Render, RenderOnce,
-    SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px,
-    relative, size, uniform_list,
+    App, Application, Bounds, Colors, Context, Div, FontWeight, IntoElement, Pixels, Render,
+    RenderOnce, Rgba, SharedString, Stateful, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    div, prelude::*, px, size, uniform_list,
 };
 
-const COL_PID: Pixels = px(96.);
-const COL_CPU: Pixels = px(96.);
-const COL_WORKING_SET: Pixels = px(128.);
-const COL_PRIVATE: Pixels = px(136.);
+const COL_STATUS: Pixels = px(118.);
+const COL_PUBLISHER: Pixels = px(172.);
+const COL_CPU: Pixels = px(66.);
+const COL_MEMORY: Pixels = px(92.);
+const COL_DISK: Pixels = px(92.);
+const COL_NETWORK: Pixels = px(92.);
+const COL_GPU: Pixels = px(62.);
+const HEADER_HEIGHT: Pixels = px(48.);
 const ROW_HEIGHT: Pixels = px(32.);
 
 /// Open the Task Manager window and stream snapshots into it.
@@ -28,12 +33,12 @@ const ROW_HEIGHT: Pixels = px(32.);
 /// window is destroyed, the streaming task ends.
 pub fn run(snapshots: Receiver<Snapshot>) {
     Application::new().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1320.0), px(820.0)), cx);
 
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(900.0), px(560.0))),
+                window_min_size: Some(size(px(1000.0), px(560.0))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Oxet Task Manager".into()),
                     ..Default::default()
@@ -119,48 +124,21 @@ impl Render for TaskManagerApp {
         let colors = Colors::for_appearance(window);
         let ready = self.snapshot.is_some();
 
-        let (
-            sequence,
-            cpu_percent,
-            physical_used,
-            physical_total,
-            commit_used,
-            commit_limit,
-            process_count,
-            thread_count,
-            handle_count,
-            logical_processors,
-            memory_percent,
-        ) = match &self.snapshot {
-            Some(snapshot) => {
-                let system = &snapshot.system;
-                (
-                    snapshot.sequence,
-                    system.cpu_percent,
-                    system.physical_used_bytes,
-                    system.physical_total_bytes,
-                    system.commit_used_bytes,
-                    system.commit_limit_bytes,
-                    system.process_count,
-                    system.thread_count,
-                    system.handle_count,
-                    system.logical_processor_count,
-                    system.memory_used_percent(),
-                )
-            }
-            None => (0, 0.0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0),
-        };
+        let (cpu_percent, memory_percent, disk_percent, network_percent, gpu_percent) =
+            match &self.snapshot {
+                Some(snapshot) => {
+                    let system = &snapshot.system;
+                    (
+                        Some(system.cpu_percent),
+                        Some(system.memory_used_percent()),
+                        system.disk_busy_percent,
+                        system.network_percent,
+                        system.gpu_percent,
+                    )
+                }
+                None => (None, None, None, None, None),
+            };
 
-        let status_text = if ready {
-            format!("Live · sample #{sequence} · 1 s refresh")
-        } else {
-            "Starting native sampler…".to_string()
-        };
-        let status_dot_color = if ready {
-            colors.success
-        } else {
-            colors.warning
-        };
         let row_count = self.rows.len();
         let row_colors = colors.clone();
 
@@ -168,96 +146,11 @@ impl Render for TaskManagerApp {
             .id("oxet-task-manager-root")
             .flex()
             .flex_col()
-            .gap_4()
             .size_full()
-            .p_6()
+            .p_2()
             .overflow_hidden()
             .bg(colors.background)
             .text_color(colors.text)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_2xl()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(colors.text)
-                                    .child("Oxet Task Manager"),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(colors.text_muted)
-                                    .child("Native Windows process monitor · read-only M0 preview"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .px_3()
-                            .py_1p5()
-                            .rounded_full()
-                            .bg(colors.surface)
-                            .border_1()
-                            .border_color(colors.border)
-                            .child(div().size_2().rounded_full().bg(status_dot_color))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(colors.text_muted)
-                                    .child(status_text),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_4()
-                    .child(metric_card(
-                        "CPU",
-                        format!("{}%", format_percent(cpu_percent)),
-                        format!("{logical_processors} logical processors"),
-                        Some(cpu_percent / 100.0),
-                        &colors,
-                    ))
-                    .child(metric_card(
-                        "MEMORY",
-                        format_bytes(physical_used),
-                        format!(
-                            "of {} · {}%",
-                            format_bytes(physical_total),
-                            format_percent(memory_percent)
-                        ),
-                        Some(memory_percent / 100.0),
-                        &colors,
-                    ))
-                    .child(metric_card(
-                        "PROCESSES",
-                        process_count.to_string(),
-                        format!("{thread_count} threads · {handle_count} handles"),
-                        None,
-                        &colors,
-                    ))
-                    .child(metric_card(
-                        "COMMIT CHARGE",
-                        format_bytes(commit_used),
-                        format!("of {} committed", format_bytes(commit_limit)),
-                        None,
-                        &colors,
-                    )),
-            )
             .child(
                 div()
                     .flex()
@@ -265,7 +158,7 @@ impl Render for TaskManagerApp {
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_hidden()
-                    .rounded_lg()
+                    .rounded_md()
                     .border_1()
                     .border_color(colors.border)
                     .bg(colors.surface)
@@ -274,10 +167,10 @@ impl Render for TaskManagerApp {
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_3()
-                            .h(px(38.0))
+                            .gap_2()
+                            .h(HEADER_HEIGHT)
                             .flex_shrink_0()
-                            .px_4()
+                            .px_2()
                             .bg(colors.container)
                             .border_b_1()
                             .border_color(colors.border)
@@ -287,8 +180,10 @@ impl Render for TaskManagerApp {
                             .child(
                                 div()
                                     .id("sort-name")
+                                    .flex()
+                                    .items_center()
                                     .flex_1()
-                                    .min_w(px(0.0))
+                                    .min_w(px(170.0))
                                     .cursor_pointer()
                                     .hover(move |style| style.text_color(colors.text))
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -300,74 +195,74 @@ impl Render for TaskManagerApp {
                                         ProcessSortColumn::Name,
                                     )),
                             )
-                            .child(
-                                div()
-                                    .id("sort-pid")
-                                    .flex()
-                                    .justify_end()
-                                    .w(COL_PID)
-                                    .flex_shrink_0()
-                                    .cursor_pointer()
-                                    .hover(move |style| style.text_color(colors.text))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_sort(ProcessSortColumn::Pid, cx);
-                                    }))
-                                    .child(header_label("PID", self.sort, ProcessSortColumn::Pid)),
-                            )
-                            .child(
-                                div()
-                                    .id("sort-cpu")
-                                    .flex()
-                                    .justify_end()
-                                    .w(COL_CPU)
-                                    .flex_shrink_0()
-                                    .cursor_pointer()
-                                    .hover(move |style| style.text_color(colors.text))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_sort(ProcessSortColumn::CpuPercent, cx);
-                                    }))
-                                    .child(header_label(
-                                        "CPU %",
-                                        self.sort,
-                                        ProcessSortColumn::CpuPercent,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id("sort-working-set")
-                                    .flex()
-                                    .justify_end()
-                                    .w(COL_WORKING_SET)
-                                    .flex_shrink_0()
-                                    .cursor_pointer()
-                                    .hover(move |style| style.text_color(colors.text))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_sort(ProcessSortColumn::WorkingSet, cx);
-                                    }))
-                                    .child(header_label(
-                                        "Working set",
-                                        self.sort,
-                                        ProcessSortColumn::WorkingSet,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id("sort-private")
-                                    .flex()
-                                    .justify_end()
-                                    .w(COL_PRIVATE)
-                                    .flex_shrink_0()
-                                    .cursor_pointer()
-                                    .hover(move |style| style.text_color(colors.text))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_sort(ProcessSortColumn::PrivateBytes, cx);
-                                    }))
-                                    .child(header_label(
-                                        "Private commit",
-                                        self.sort,
-                                        ProcessSortColumn::PrivateBytes,
-                                    )),
-                            ),
+                            .child(text_header(
+                                "sort-status",
+                                "Status",
+                                ProcessSortColumn::Status,
+                                COL_STATUS,
+                                self.sort,
+                                &colors,
+                                cx,
+                            ))
+                            .child(text_header(
+                                "sort-publisher",
+                                "Publisher",
+                                ProcessSortColumn::Publisher,
+                                COL_PUBLISHER,
+                                self.sort,
+                                &colors,
+                                cx,
+                            ))
+                            .child(metric_header(
+                                "sort-cpu",
+                                format_percent_header(cpu_percent),
+                                "CPU",
+                                ProcessSortColumn::CpuPercent,
+                                COL_CPU,
+                                self.sort,
+                                &colors,
+                                cx,
+                            ))
+                            .child(metric_header(
+                                "sort-memory",
+                                format_percent_header(memory_percent),
+                                "Memory",
+                                ProcessSortColumn::Memory,
+                                COL_MEMORY,
+                                self.sort,
+                                &colors,
+                                cx,
+                            ))
+                            .child(metric_header(
+                                "sort-disk",
+                                format_percent_header(disk_percent),
+                                "Disk",
+                                ProcessSortColumn::Disk,
+                                COL_DISK,
+                                self.sort,
+                                &colors,
+                                cx,
+                            ))
+                            .child(metric_header(
+                                "sort-network",
+                                format_percent_header(network_percent),
+                                "Network",
+                                ProcessSortColumn::Network,
+                                COL_NETWORK,
+                                self.sort,
+                                &colors,
+                                cx,
+                            ))
+                            .child(metric_header(
+                                "sort-gpu",
+                                format_percent_header(gpu_percent),
+                                "GPU",
+                                ProcessSortColumn::Gpu,
+                                COL_GPU,
+                                self.sort,
+                                &colors,
+                                cx,
+                            )),
                     )
                     .child(
                         div()
@@ -385,7 +280,7 @@ impl Render for TaskManagerApp {
                                     .child(if ready {
                                         "No processes reported in this sample."
                                     } else {
-                                        "Waiting for the first Windows snapshot…"
+                                        "Starting native sampler…"
                                     })
                             })
                             .when(row_count > 0, |element| {
@@ -412,20 +307,70 @@ impl Render for TaskManagerApp {
                             }),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .text_color(colors.text_muted)
-                    .child(format!(
-                        "{row_count} processes shown · click a column header to sort"
-                    ))
-                    .child("Win32 counters · no webview · no telemetry"),
-            )
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn text_header(
+    id: &'static str,
+    label: &'static str,
+    column: ProcessSortColumn,
+    width: Pixels,
+    sort: ProcessSort,
+    colors: &Colors,
+    cx: &mut Context<TaskManagerApp>,
+) -> Stateful<Div> {
+    let hover_color = colors.text;
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .w(width)
+        .flex_shrink_0()
+        .cursor_pointer()
+        .hover(move |style| style.text_color(hover_color))
+        .on_click(cx.listener(move |this, _, _, cx| this.toggle_sort(column, cx)))
+        .child(header_label(label, sort, column))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn metric_header(
+    id: &'static str,
+    total: String,
+    label: &'static str,
+    column: ProcessSortColumn,
+    width: Pixels,
+    sort: ProcessSort,
+    colors: &Colors,
+    cx: &mut Context<TaskManagerApp>,
+) -> Stateful<Div> {
+    let hover_color = colors.text;
+    let label_color = colors.text_muted;
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .items_end()
+        .justify_center()
+        .gap_0p5()
+        .w(width)
+        .flex_shrink_0()
+        .cursor_pointer()
+        .hover(move |style| style.text_color(hover_color))
+        .on_click(cx.listener(move |this, _, _, cx| this.toggle_sort(column, cx)))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(colors.text)
+                .child(total),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(label_color)
+                .child(header_label(label, sort, column)),
+        )
 }
 
 fn header_label(title: &str, sort: ProcessSort, column: ProcessSortColumn) -> String {
@@ -440,77 +385,37 @@ fn header_label(title: &str, sort: ProcessSort, column: ProcessSortColumn) -> St
     format!("{title}{indicator}")
 }
 
-fn metric_card(
-    title: &'static str,
-    value: String,
-    detail: String,
-    fraction: Option<f32>,
-    colors: &Colors,
-) -> impl IntoElement {
-    let mut card = div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .flex_1()
-        .min_w(px(0.0))
-        .p_4()
-        .rounded_lg()
-        .bg(colors.surface)
-        .border_1()
-        .border_color(colors.border)
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.text_muted)
-                .child(title),
-        )
-        .child(
-            div()
-                .text_2xl()
-                .font_weight(FontWeight::BOLD)
-                .text_color(colors.text)
-                .child(value),
-        );
-
-    if let Some(fraction) = fraction {
-        card = card.child(
-            div()
-                .h(px(4.0))
-                .w_full()
-                .rounded_full()
-                .bg(colors.border)
-                .overflow_hidden()
-                .child(
-                    div()
-                        .h_full()
-                        .rounded_full()
-                        .bg(colors.accent)
-                        .w(relative(fraction.clamp(0.0, 1.0))),
-                ),
-        );
-    }
-
-    card.child(div().text_xs().text_color(colors.text_muted).child(detail))
-}
-
 #[derive(Clone)]
 struct ProcessRow {
     name: SharedString,
-    pid: SharedString,
+    status: SharedString,
+    publisher: SharedString,
     cpu: SharedString,
-    working_set: SharedString,
-    private: SharedString,
+    memory: SharedString,
+    disk: SharedString,
+    network: SharedString,
+    gpu: SharedString,
 }
 
 impl From<&ProcessSnapshot> for ProcessRow {
     fn from(process: &ProcessSnapshot) -> Self {
         Self {
             name: process.name.clone().into(),
-            pid: process.key.pid.to_string().into(),
-            cpu: format_percent(process.cpu_percent).into(),
-            working_set: format_bytes(process.working_set_bytes).into(),
-            private: format_bytes(process.private_bytes).into(),
+            status: if process.efficiency_mode {
+                "Efficiency mode".into()
+            } else {
+                "".into()
+            },
+            publisher: process
+                .publisher
+                .clone()
+                .unwrap_or_else(|| "—".into())
+                .into(),
+            cpu: format!("{}%", format_percent(process.cpu_percent)).into(),
+            memory: format_bytes(process.working_set_bytes).into(),
+            disk: format_disk_rate(process.disk_bytes_per_sec).into(),
+            network: format_network_rate(process.network_megabits_per_sec).into(),
+            gpu: format_gpu_percent(process.gpu_percent).into(),
         }
     }
 }
@@ -533,10 +438,10 @@ impl RenderOnce for ProcessTableRow {
             .flex()
             .flex_row()
             .items_center()
-            .gap_3()
+            .gap_2()
             .h(ROW_HEIGHT)
             .w_full()
-            .px_4()
+            .px_2()
             .border_b_1()
             .border_color(self.colors.border)
             .hover(move |style| style.bg(hover_background))
@@ -549,18 +454,29 @@ impl RenderOnce for ProcessTableRow {
                     .text_color(text_color)
                     .child(self.row.name),
             )
-            .child(numeric_cell(self.row.pid, COL_PID, muted_color))
+            .child(div_cell(self.row.status, COL_STATUS, text_color))
+            .child(div_cell(self.row.publisher, COL_PUBLISHER, muted_color))
             .child(numeric_cell(self.row.cpu, COL_CPU, text_color))
-            .child(numeric_cell(
-                self.row.working_set,
-                COL_WORKING_SET,
-                text_color,
-            ))
-            .child(numeric_cell(self.row.private, COL_PRIVATE, muted_color))
+            .child(numeric_cell(self.row.memory, COL_MEMORY, text_color))
+            .child(numeric_cell(self.row.disk, COL_DISK, text_color))
+            .child(numeric_cell(self.row.network, COL_NETWORK, text_color))
+            .child(numeric_cell(self.row.gpu, COL_GPU, text_color))
     }
 }
 
-fn numeric_cell(value: SharedString, width: Pixels, color: wgpui::Rgba) -> impl IntoElement {
+fn div_cell(value: SharedString, width: Pixels, color: Rgba) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .w(width)
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .truncate()
+        .text_color(color)
+        .child(value)
+}
+
+fn numeric_cell(value: SharedString, width: Pixels, color: Rgba) -> impl IntoElement {
     div()
         .flex()
         .justify_end()

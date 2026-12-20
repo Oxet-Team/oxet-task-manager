@@ -6,7 +6,10 @@ mod model;
 mod query;
 mod tracker;
 
-pub use format::{format_bytes, format_percent};
+pub use format::{
+    format_bytes, format_disk_rate, format_gpu_percent, format_network_rate, format_percent,
+    format_percent_header,
+};
 pub use model::{
     CpuTimes, ProcessKey, ProcessReading, ProcessSnapshot, Snapshot, SystemReading, SystemSnapshot,
 };

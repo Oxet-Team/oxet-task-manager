@@ -2,7 +2,7 @@
 
 A fast, native Windows process monitor built in Rust with [WGPUI](https://github.com/ks-kelleher/wgpui) and Win32.
 
-> Status: **M0 preview** — working native collector and read-only process dashboard. Private repository until launch.
+> Status: **M0/M1 preview** — native WGPUI process table with live CPU, memory, disk, network, and GPU columns. Read-only; private repository until launch.
 
 ## Non-negotiables
 
@@ -11,25 +11,40 @@ A fast, native Windows process monitor built in Rust with [WGPUI](https://github
 - **Low resource use is a feature.** No async runtime, no busy redraw loop, no background process after exit, no telemetry.
 - **One app = one repository = one folder.** Shared libraries are extracted into their own repositories only after their interfaces are proven.
 
-## What works in M0
+## What works now
 
 - Native WGPUI window with a light/dark palette that follows Windows.
-- System summary: CPU %, physical memory, commit charge, process/thread/handle counts.
-- Virtualized process table with name, PID, CPU %, working set, and private commit.
+- Dense, virtualized process table modeled on modern Task Manager:
+  - **Name**, **Status** (`Efficiency mode` when Windows EcoQoS is active), **Publisher**
+  - **CPU %** with total CPU percentage in the column header
+  - **Memory** (working set) with total memory percentage in the header
+  - **Disk** throughput with system disk-active percentage in the header
+  - **Network** Mbps with busiest-adapter link percentage in the header
+  - **GPU %** with overall GPU percentage in the header
 - Clickable column headers for sorting; the table updates once per second.
-- Native Win32 collector using `CreateToolhelp32Snapshot`, `GetSystemTimes`, `GlobalMemoryStatusEx`, `GetPerformanceInfo`, `GetProcessTimes`, and `GetProcessMemoryInfo`.
+- No title banner, summary cards, or footer chrome — the table fills the window.
+- Collectors:
+  - Toolhelp + per-process handles for CPU, memory, I/O, and image path
+  - `GetProcessInformation(ProcessPowerThrottling)` for Efficiency Mode
+  - Executable version resources (`CompanyName`) for Publisher, cached per process/path
+  - PDH counters for system disk, network link utilization, overall GPU, and per-PID GPU
+  - `GetProcessIoCounters` deltas for per-process disk throughput
+  - ETW `Microsoft-Windows-Kernel-Network` real-time session for per-process network bytes
 - Headless collector check: `oxet-task-manager --dump`.
 
-### Not in M0 yet
+### Per-process network needs elevation
+
+Windows requires Administrator or Performance Log Users membership to start a real-time ETW session. When Oxet Task Manager is not elevated, the Network **header** percentage still works through PDH, but per-process Network cells show `—`. The ETW monitor starts automatically when the process is elevated; an explicit elevation/helper flow is not built yet.
+
+### Not yet
 
 - Search and filtering, keyboard navigation, context menu, icons
 - Ending tasks and safety confirmations
 - Performance history graphs and a dedicated Performance page
-- Settings, single-instance behavior, local logging, crash handling
+- Settings, single-instance behavior, local log files, crash handling
 - Accessibility wiring and Narrator/UI Automation validation (tracking WGPUI AccessKit support)
 - Installer, signing, auto-updates, and custom titlebar
-- Per-process disk, network, and GPU usage
-- Bulk `NtQuerySystemInformation` sampling (the M0 collector opens processes individually so we can benchmark it first)
+- Bulk `NtQuerySystemInformation` sampling (the current collector opens processes individually)
 
 ## Build and run
 
@@ -77,11 +92,19 @@ tm-win collector → tm-core RateTracker → bounded snapshot channel → tm-ui 
 - `RateTracker` keys processes by `(PID, creation_time)`, so PID reuse cannot inherit CPU history.
 - Process CPU is normalized across all logical processors (`delta_process / delta_system_capacity`).
 
-## Metric labels are honest
+## Metric definitions
 
-Windows Task Manager's "Memory" column is active private working set. M0 shows **working set** and **private commit** from `GetProcessMemoryInfo`; these are different counters and should not be compared as if they were identical. Matching Task Manager's exact counter definition is a later task.
+These are our own clearly stated definitions, not exact Windows Task Manager parity:
 
-`GetProcessTimes` and `GetProcessMemoryInfo` are queried per process in M0, so protected processes are listed with zero counters when they cannot be opened. Bulk collection via `NtQuerySystemInformation` is planned once the UI and baselines exist.
+- **CPU:** per-process CPU time delta divided by total system CPU capacity delta across all logical processors; header is system busy percentage.
+- **Memory:** working set from `GetProcessMemoryInfo`; header is `(physical total - available) / physical total`. Windows Task Manager's "Memory" is active private working set, which is a different counter.
+- **Disk:** per-process bytes read plus written per second (`GetProcessIoCounters` deltas). Header is `\PhysicalDisk(_Total)\% Disk Time` via PDH, capped at 100%.
+- **Network:** per-process TCP/UDP payload bytes from ETW (`Microsoft-Windows-Kernel-Network` events 10/11/26/27/42/43/58/59), excluding loopback, converted to Mbps. Header is the busiest adapter's link utilization from PDH (`Bytes Total/sec` vs `Current Bandwidth`).
+- **GPU:** per-process sum of `\GPU Engine(*)\Utilization Percentage` across engines for its PID, capped at 100%. Header is the busiest engine's summed utilization, capped at 100%. Missing counters show `—`.
+- **Efficiency mode:** `ProcessPowerThrottling` state has `PROCESS_POWER_THROTTLING_EXECUTION_SPEED`; blank otherwise.
+- **Publisher:** `CompanyName` from the executable's version resource; `—` when unavailable or access is denied.
+
+Processes that cannot be opened are still listed, with zero counters and no publisher. CPU sampling currently opens each process every second; bulk collection via `NtQuerySystemInformation` is a planned optimization.
 
 ## Initial resource targets
 
@@ -102,8 +125,8 @@ These targets are calibrated after the first measurements and are enforced durin
 ## Roadmap
 
 - **M0 — Foundation:** repo, CI, WGPUI window, collector, process table, baseline metrics.
-- **M1 — Vertical slice:** search, icons, summary graphs, safe end-task flow, pause when minimized.
-- **M2 — V1 feature complete:** Performance page, settings, accessibility gate (WGPUI AccessKit + Windows UI Automation/Narrator), accuracy tests.
+- **M1 — Vertical slice:** table with full metric columns (done); search, icons, safe end-task flow, explicit elevation flow for network, pause when minimized.
+- **M2 — V1 feature complete:** settings, accessibility gate (WGPUI AccessKit + Windows UI Automation/Narrator), accuracy tests, memory attribution and resource optimization.
 - **M3 — Beta:** hardening, soak tests, installer, signing, update manifest, docs.
 
 See [`docs/adr/0001-native-ui-and-collector.md`](docs/adr/0001-native-ui-and-collector.md) for the architecture decision.

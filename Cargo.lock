@@ -5721,6 +5721,7 @@ dependencies = [
 name = "tm-win"
 version = "0.1.0"
 dependencies = [
+ "log",
  "thiserror 2.0.21",
  "tm-core",
  "windows",

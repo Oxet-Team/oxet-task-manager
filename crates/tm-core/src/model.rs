@@ -28,7 +28,7 @@ impl CpuTimes {
 }
 
 /// One raw collection of system-wide counters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SystemReading {
     pub cpu_times: CpuTimes,
     pub physical_total_bytes: u64,
@@ -39,16 +39,32 @@ pub struct SystemReading {
     pub thread_count: u32,
     pub handle_count: u32,
     pub logical_processor_count: u32,
+    /// Overall disk active time, when available.
+    pub disk_busy_percent: Option<f32>,
+    /// Busiest network adapter's link utilization, when available.
+    pub network_percent: Option<f32>,
+    /// Overall GPU engine utilization, when available.
+    pub gpu_percent: Option<f32>,
 }
 
-/// One raw process reading. CPU time is cumulative.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One raw process reading. Time and byte counters are cumulative.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProcessReading {
     pub key: ProcessKey,
     pub name: String,
+    /// Company name from the executable's version resource, when available.
+    pub publisher: Option<String>,
+    /// Whether Windows has placed the process in Efficiency Mode (EcoQoS).
+    pub efficiency_mode: bool,
     pub cpu_time_100ns: u64,
     pub working_set_bytes: u64,
     pub private_bytes: u64,
+    /// Cumulative bytes read from and written to storage.
+    pub disk_bytes_total: u64,
+    /// Cumulative bytes sent and received over the network, when available.
+    pub network_bytes_total: Option<u64>,
+    /// Most recent per-process GPU utilization percentage, when available.
+    pub gpu_percent: Option<f32>,
 }
 
 /// System-wide values ready for display.
@@ -64,6 +80,9 @@ pub struct SystemSnapshot {
     pub thread_count: u32,
     pub handle_count: u32,
     pub logical_processor_count: u32,
+    pub disk_busy_percent: Option<f32>,
+    pub network_percent: Option<f32>,
+    pub gpu_percent: Option<f32>,
 }
 
 impl SystemSnapshot {
@@ -81,11 +100,19 @@ impl SystemSnapshot {
 pub struct ProcessSnapshot {
     pub key: ProcessKey,
     pub name: String,
+    pub publisher: Option<String>,
+    pub efficiency_mode: bool,
     /// CPU time used during the last interval, normalized across all logical
     /// processors (`0.0..=100.0`).
     pub cpu_percent: f32,
     pub working_set_bytes: u64,
     pub private_bytes: u64,
+    /// Bytes read plus written per second over the last interval.
+    pub disk_bytes_per_sec: f64,
+    /// Network throughput in megabits per second, `None` until a baseline exists.
+    pub network_megabits_per_sec: Option<f64>,
+    /// GPU utilization percentage, `None` when GPU counters are unavailable.
+    pub gpu_percent: Option<f32>,
 }
 
 /// A complete sample produced by [`crate::RateTracker`].
