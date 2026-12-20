@@ -62,3 +62,22 @@ After removing the banner/cards/footer and adding Publisher, Efficiency mode, di
 | Idle CPU, normalized to 8 logical CPUs | 0.27% | **0.35%** |
 
 The table UI itself did not reduce memory materially. The additional collector work raised per-core CPU from about 2.2% to 2.8%, so a bulk `NtQuerySystemInformation` sampler and memory attribution are the next priorities. Per-process network via ETW was inactive in this non-elevated run; elevated measurements are still needed.
+
+## Update 2026-12-21: native Win32 UI (WGPUI removed)
+
+After ADR 0002 replaced the WGPU UI with native Win32 common controls (virtual owner-data ListView), the release exe measured on the same machine after 8 seconds idle:
+
+| Metric | WGPUI full table | Win32 native UI |
+|---|---|---|
+| Executable size | 16.15 MB | **1.66 MB** |
+| Working set | 205.3–216.9 MB | **24.3 MB** |
+| Working set – Private (Task Manager's Memory column) | 156.3 MB | **7.3 MB** |
+| Private commit | 381.1–387.7 MB | **8.3 MB** |
+| Threads | 90 | **9** |
+| Handles | 797 | **294** |
+
+Notes:
+- Win32 private working set is read via `\Process(oxet-task-manager)\Working Set - Private`.
+- The WGPUI process was measured with GPU dedicated 187.8 MB + shared 99.2 MB; the native UI uses GDI/ComCtl32 and was not GPU-counter profiled.
+- Idle CPU for the native build, low-end/VM/RDP behavior, and UI Automation/Narrator checks still need to be measured.
+- The table's Memory column still displays full working set; switching it to private working set is a pending metric fix.

@@ -1,6 +1,6 @@
 # ADR 0001: Native UI with WGPUI and an isolated Windows collector
 
-- **Status:** Accepted (provisional UI dependency; see review gate)
+- **Status:** Superseded by ADR 0002 for the UI framework; collector/domain decisions remain accepted
 - **Date:** 2026-12-20
 - **App:** Oxet Task Manager
 

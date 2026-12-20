@@ -1,19 +1,19 @@
 # Oxet Task Manager
 
-A fast, native Windows process monitor built in Rust with [WGPUI](https://github.com/ks-kelleher/wgpui) and Win32.
+A fast, native Windows process monitor built in Rust with Win32 common controls and native collectors.
 
-> Status: **M0/M1 preview** — native WGPUI process table with live CPU, memory, disk, network, and GPU columns. Read-only; private repository until launch.
+> Status: **interactive preview** — native Win32 process table with live CPU, memory, disk, network, and GPU columns, grouped categories, search, context menu, and process actions. Private repository until launch.
 
 ## Non-negotiables
 
-- **No webview, browser engine, or embedded language runtime.** Every Oxet app is a native Rust binary.
-- **WGPUI for visible app windows only.** Windows integration stays in native Win32 code.
-- **Low resource use is a feature.** No async runtime, no busy redraw loop, no background process after exit, no telemetry.
+- **No webview, browser engine, embedded language runtime, or GPU UI renderer.** Every Oxet app is a native Rust binary.
+- **Native Win32 controls for visible windows.** Windows integration and UI stay in native code; the former WGPUI layer was removed in ADR 0002 after measuring its memory floor.
+- **Low resource use is a feature.** No async runtime, no busy redraw loop, no background process after exit, no telemetry. Current release baseline: **24.3 MB working set / 7.3 MB private working set**, 9 threads, 1.66 MB executable.
 - **One app = one repository = one folder.** Shared libraries are extracted into their own repositories only after their interfaces are proven.
 
 ## What works now
 
-- Native WGPUI window with a light/dark palette that follows Windows.
+- Native Win32 window using common controls (ListView in virtual owner-data mode, Edit, Button, Static) with a classic message loop and 120 ms snapshot polling timer.
 - Dense, virtualized process table modeled on modern Task Manager:
   - **Name**, **Status** (`Efficiency mode` when Windows EcoQoS is active), **Publisher**
   - **CPU %** with total CPU percentage in the column header
@@ -25,11 +25,11 @@ A fast, native Windows process monitor built in Rust with [WGPUI](https://github
 - No title banner, summary cards, or footer chrome — the toolbar and table fill the window.
 - **Processes toolbar:** title, search box (`name`, `publisher`, or PID), and **Run new task**, **End task**, **Efficiency mode** actions.
 - **Grouped categories:** `Apps (N)`, `Background processes (N)`, and `Windows processes (N)` sections. Same-name children (for example Firefox helpers) and helpers launched by a windowed app (for example Discord helpers) collapse under their app row with an aggregate resource row; child rows indent underneath. Children of Explorer are deliberately not absorbed into Explorer.
-- **Selection and expansion:** click a row to select it, click the chevron to expand/collapse a group, or right-click a row for the context menu.
-- **Context menu:** Expand/Collapse, End task, Efficiency mode / Turn off efficiency mode, Open file location, and Copy details.
-- **End task flow:** confirmation dialog; revalidates PID + creation time before terminating; blocks PID 0/4, self, and processes Windows marks critical; reports access-denied errors without auto-elevating.
-- **Run new task dialog:** type a program, folder, document, or URL; Windows resolves and launches it through the shell. Escape/Enter/Backspace and text input work in the dialog and search box.
-- **Efficiency mode toggle:** uses `SetProcessInformation(ProcessPowerThrottling)`; group rows apply it to every process in the group. Native action results and errors appear in a dismissible toast.
+- **Selection and expansion:** click a row to select it; click the `▾`/`▸` area (or double-click / press Space/Enter on a group row) to expand or collapse it. Category headers are not selectable.
+- **Context menu:** native popup menu with Expand/Collapse, End task, Efficiency mode / Turn off efficiency mode, Open file location, and Copy details. Actions resolve the target by PID + creation time, never by row index.
+- **End task flow:** native confirmation dialog; revalidates PID + creation time before terminating; blocks PID 0/4, self, and processes Windows marks critical; reports access-denied errors without auto-elevating.
+- **Run new task:** opens the native Windows Run dialog, which launches programs, folders, documents, or URLs.
+- **Efficiency mode toggle:** uses `SetProcessInformation(ProcessPowerThrottling)`; group rows apply it to every process in the group. Action errors appear in a native message box; successful actions are reflected by the next snapshot.
 - Collectors:
   - Toolhelp + per-process handles for CPU, memory, I/O, and image path
   - `GetProcessInformation(ProcessPowerThrottling)` for Efficiency Mode
@@ -48,11 +48,11 @@ Windows requires Administrator or Performance Log Users membership to start a re
 - Icons, keyboard navigation/accelerators, multi-select, and "Go to details"/Properties
 - Performance history graphs and a dedicated Performance page
 - Persisted settings, single-instance behavior, local log files, crash handling
-- Accessibility wiring and Narrator/UI Automation validation (tracking WGPUI AccessKit support)
-- Installer, signing, auto-updates, and custom titlebar
+- Explicit Narrator/UI Automation validation pass (native controls provide the standard UIA providers but we still need to test them)
+- Installer, signing, auto-updates, dark titlebar/theme polish
 - Bulk `NtQuerySystemInformation` sampling (the current collector opens processes individually)
-- Rich search input behavior (selection, clipboard paste, IME composition); basic typing/backspace/space/escape work
 - Grouping is heuristic (same image name + windowed-app helpers), not Windows' exact AppUserModelID grouping
+- Our Memory column still shows working set rather than private working set; Windows Task Manager uses private working set
 
 ## Build and run
 
@@ -83,7 +83,7 @@ oxet-task-manager/
 ├─ crates/
 │  ├─ tm-core/      # pure domain model, rate math, sorting/filtering, formatting
 │  ├─ tm-win/       # Windows data collection (the only crate with Win32 FFI)
-│  ├─ tm-ui/        # the only crate allowed to import wgpui
+│  ├─ tm-ui/        # native Win32 controls + virtual ListView UI
 │  └─ tm-app/       # executable, sampler thread, CLI modes
 ├─ docs/adr/        # architecture decisions
 └─ .github/         # CI
@@ -116,7 +116,7 @@ Processes that cannot be opened are still listed, with zero counters and no publ
 
 ## Initial resource targets
 
-> **Baseline warning:** the latest release build (full table + new collectors) measured **205.3 MB working set / 381.1 MB private bytes** at idle, versus the 50 MB target. Idle CPU was 0.35% normalized across 8 logical processors (2.81% of one core). The earlier M0 build measured 221.7 MB / 377.5 MB. See [`docs/measurements/m0-baseline.md`](docs/measurements/m0-baseline.md). The WGPUI review gate is not passed; memory attribution and collector optimization remain required.
+> **Native UI baseline:** after replacing WGPUI/WGPU with native Win32 common controls, the release build measured **24.3 MB working set / 7.3 MB private working set / 8.3 MB private commit**, 9 threads, 294 handles, and a **1.66 MB** executable. The same machine with WGPUI measured 205.3 MB working set / 381.1 MB private bytes, 90 threads, and a 16.15 MB executable. Memory target is now met on this desktop; idle CPU and VM/RDP/low-end hardware measurements are still pending. See [`docs/measurements/m0-baseline.md`](docs/measurements/m0-baseline.md).
 
 These targets are calibrated after the first measurements and are enforced during M2/M3 hardening.
 
@@ -134,7 +134,7 @@ These targets are calibrated after the first measurements and are enforced durin
 
 - **M0 — Foundation:** repo, CI, WGPUI window, collector, process table, baseline metrics.
 - **M1 — Vertical slice:** table with full metric columns, categories/groups, selection, search, toolbar actions, context menu, safe end-task flow, and Efficiency mode toggle (done); icons, explicit elevation flow for network, pause when minimized.
-- **M2 — V1 feature complete:** settings, accessibility gate (WGPUI AccessKit + Windows UI Automation/Narrator), accuracy tests, memory attribution and resource optimization.
+- **M2 — V1 feature complete:** settings, UIA/Narrator validation passes, accuracy tests, idle CPU/VM/low-end hardware baselines, private-working-set Memory column.
 - **M3 — Beta:** hardening, soak tests, installer, signing, update manifest, docs.
 
 See [`docs/adr/0001-native-ui-and-collector.md`](docs/adr/0001-native-ui-and-collector.md) for the architecture decision.

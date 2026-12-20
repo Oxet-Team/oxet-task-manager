@@ -1,10 +1,16 @@
-//! WGPUI presentation layer for Oxet Task Manager.
+//! Native Win32 presentation layer for Oxet Task Manager.
 //!
-//! Everything that touches `wgpui` lives in this crate. Application code talks
-//! to it through [`run`] and plain `tm-core` snapshot/command types.
+//! This crate uses only Win32 common controls (ListView, Edit, Button, Static)
+//! and a classic message loop. There is no webview, GPU renderer, or embedded
+//! runtime. `tm-core` and `tm-win` remain unchanged from the previous UI.
 
+#![cfg_attr(not(windows), allow(unused))]
+
+use std::cell::RefCell;
 use std::collections::HashSet;
-use std::ops::Range;
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::process::Command;
 
 use flume::{Receiver, Sender};
 use tm_core::{
@@ -13,88 +19,251 @@ use tm_core::{
     format_disk_rate, format_gpu_percent, format_network_rate, format_percent,
     format_percent_header,
 };
-use wgpui::{
-    App, Application, Bounds, ClipboardItem, Colors, Context, Div, Entity, FocusHandle, FontWeight,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Render, Rgba, SharedString,
-    Stateful, TitlebarOptions, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgba,
-    size, uniform_list,
+use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateFontW, DEFAULT_GUI_FONT, DeleteObject, FONT_CHARSET, FONT_CLIP_PRECISION,
+    FONT_OUTPUT_PRECISION, FONT_QUALITY, GetStockObject, HFONT, HGDIOBJ,
 };
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::UI::Controls::{
+    ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LIST_VIEW_ITEM_STATE_FLAGS,
+    LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW,
+    LVCOLUMNW_FORMAT, LVCOLUMNW_MASK, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_GETNEXTITEM,
+    LVM_INSERTCOLUMNW, LVM_SETCOLUMNW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMCOUNT,
+    LVM_SETITEMSTATE, LVN_COLUMNCLICK, LVN_GETDISPINFOW, LVN_ITEMCHANGED, LVN_KEYDOWN,
+    LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP, LVS_OWNERDATA,
+    LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, NM_CLICK, NM_DBLCLK, NM_RCLICK, NMHDR,
+    NMITEMACTIVATE, NMLISTVIEW, NMLVDISPINFOW, NMLVKEYDOWN,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DispatchMessageW, GetClientRect, GetMessageW, GetSystemMetrics, GetWindowTextLengthW,
+    GetWindowTextW, HMENU, IDC_ARROW, LoadCursorW, MENU_ITEM_FLAGS, MESSAGEBOX_STYLE, MessageBoxW,
+    MoveWindow, PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SendMessageW,
+    SetForegroundWindow, SetTimer, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSEXW,
+    WS_OVERLAPPEDWINDOW,
+};
+use windows::core::{PCWSTR, PWSTR};
 
-const COL_STATUS: Pixels = px(118.);
-const COL_PUBLISHER: Pixels = px(172.);
-const COL_CPU: Pixels = px(66.);
-const COL_MEMORY: Pixels = px(92.);
-const COL_DISK: Pixels = px(92.);
-const COL_NETWORK: Pixels = px(92.);
-const COL_GPU: Pixels = px(62.);
-const HEADER_HEIGHT: Pixels = px(48.);
-const ROW_HEIGHT: Pixels = px(32.);
+const ITEM_STATE_SELECTED_FOCUSED: LIST_VIEW_ITEM_STATE_FLAGS =
+    LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
 
-/// Open the Task Manager window and stream snapshots/actions through it.
+// Child control IDs.
+const IDC_TITLE: usize = 101;
+const IDC_SEARCH: usize = 102;
+const IDC_RUN_TASK: usize = 103;
+const IDC_END_TASK: usize = 104;
+const IDC_EFFICIENCY: usize = 105;
+const IDC_LIST: usize = 106;
+
+const TIMER_POLL: usize = 1;
+
+// Menu commands.
+const CMD_EXPAND: usize = 1;
+const CMD_END_TASK: usize = 2;
+const CMD_EFFICIENCY: usize = 3;
+const CMD_OPEN_LOCATION: usize = 4;
+const CMD_COPY_DETAILS: usize = 5;
+
+const IDYES: i32 = 6;
+
+// Window messages.
+const WM_DESTROY: u32 = 0x0002;
+const WM_SIZE: u32 = 0x0005;
+const WM_COMMAND: u32 = 0x0111;
+const WM_NOTIFY: u32 = 0x004E;
+const WM_TIMER: u32 = 0x0113;
+const WM_SETFONT: u32 = 0x0030;
+
+// Control messages.
+const EM_SETCUEBANNER: u32 = 0x1501;
+const EN_CHANGE: u16 = 0x0300;
+
+// Window/control styles (numeric to keep bindings independent).
+const WS_CHILD: u32 = 0x4000_0000;
+const WS_VISIBLE: u32 = 0x1000_0000;
+const WS_TABSTOP: u32 = 0x0001_0000;
+const WS_BORDER: u32 = 0x0080_0000;
+const ES_AUTOHSCROLL: u32 = 0x0080;
+const BS_PUSHBUTTON: u32 = 0x0000_0000;
+const SS_LEFT: u32 = 0x0000_0000;
+
+// Menu flags.
+const MF_STRING: u32 = 0x0000;
+const MF_GRAYED: u32 = 0x0001;
+const MF_SEPARATOR: u32 = 0x0800;
+
+// ListView extended style combination.
+const EXT_LIST_STYLE: u32 = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP;
+
+// MessageBox flags.
+const MB_OK: u32 = 0;
+const MB_YESNO: u32 = 4;
+const MB_ICONERROR: u32 = 0x10;
+const MB_ICONWARNING: u32 = 0x30;
+const MB_DEFBUTTON2: u32 = 0x100;
+
+macro_rules! wide {
+    ($s:expr) => {{
+        let mut v: Vec<u16> = $s.encode_utf16().collect();
+        v.push(0);
+        v
+    }};
+}
+
+thread_local! {
+    static STATE: RefCell<Option<UiState>> = const { RefCell::new(None) };
+}
+
+/// Open the native Task Manager window and pump snapshots/action results.
 pub fn run(
     snapshots: Receiver<Snapshot>,
     commands: Sender<AppCommand>,
     action_results: Receiver<ActionResult>,
 ) {
-    Application::new().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1320.0), px(820.0)), cx);
+    unsafe {
+        let icc = INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_LISTVIEW_CLASSES,
+        };
+        let _ = InitCommonControlsEx(&icc);
 
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(1060.0), px(560.0))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Oxet Task Manager".into()),
-                    ..Default::default()
-                }),
-                focus: true,
-                ..Default::default()
-            },
-            |_, cx| cx.new(|cx| TaskManagerApp::new(snapshots, commands, action_results, cx)),
-        )
-        .expect("failed to open the Oxet Task Manager window");
+        let module = GetModuleHandleW(None).unwrap_or_default();
+        let instance = HINSTANCE(module.0);
+        let class_name = wide!("OxetTaskManagerWindow");
+        let window_title = wide!("Oxet Task Manager");
 
-        cx.activate(true);
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-    });
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: windows::Win32::UI::WindowsAndMessaging::WNDCLASS_STYLES(0),
+            lpfnWndProc: Some(wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: instance,
+            hIcon: Default::default(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(
+                (windows::Win32::Graphics::Gdi::COLOR_WINDOW.0 + 1) as isize as *mut c_void,
+            ),
+            lpszMenuName: PCWSTR::null(),
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            hIconSm: Default::default(),
+        };
+        let _ = RegisterClassExW(&wc);
+
+        let style = WS_OVERLAPPEDWINDOW;
+        let ex_style = WINDOW_EX_STYLE(0);
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 1320,
+            bottom: 820,
+        };
+        let _ = AdjustWindowRectEx(&mut rect, style, false, ex_style);
+        let win_w = rect.right - rect.left;
+        let win_h = rect.bottom - rect.top;
+        let screen_w = GetSystemMetrics(SM_CXSCREEN);
+        let screen_h = GetSystemMetrics(SM_CYSCREEN);
+        let x = ((screen_w - win_w) / 2).max(0);
+        let y = ((screen_h - win_h) / 2).max(0);
+
+        let hwnd = match CreateWindowExW(
+            ex_style,
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(window_title.as_ptr()),
+            style,
+            x,
+            y,
+            win_w,
+            win_h,
+            None,
+            None,
+            Some(instance),
+            None,
+        ) {
+            Ok(hwnd) => hwnd,
+            Err(_) => return,
+        };
+
+        let state = UiState::new(hwnd, instance, snapshots, commands, action_results);
+        STATE.with(|cell| *cell.borrow_mut() = Some(state));
+
+        layout_children(hwnd);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
+
+        let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
 }
 
-#[derive(Clone)]
-struct Notice {
-    message: String,
-    is_error: bool,
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let destroying = msg == WM_DESTROY;
+    let state = STATE.with(|cell| cell.borrow_mut().take());
+
+    if let Some(mut state) = state {
+        let result = state.handle_message(hwnd, msg, wparam, lparam);
+        if !destroying {
+            STATE.with(|cell| *cell.borrow_mut() = Some(state));
+        }
+        result
+    } else {
+        // SAFETY: Window procedure forwarding to the default handler.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
 }
 
-#[derive(Clone)]
-struct ContextMenuState {
-    left: Pixels,
-    top: Pixels,
-    target_key: ProcessKey,
-    group_root: ProcessKey,
-    group_has_children: bool,
-    group_expanded: bool,
-    targets: Vec<ProcessTarget>,
-    display_name: String,
-    path: Option<String>,
-    efficiency_enabled: bool,
-    details: String,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Column {
+    Name = 0,
+    Status = 1,
+    Publisher = 2,
+    Cpu = 3,
+    Memory = 4,
+    Disk = 5,
+    Network = 6,
+    Gpu = 7,
 }
 
-#[derive(Clone)]
-enum ModalState {
-    None,
-    EndTask {
-        label: String,
-        targets: Vec<ProcessTarget>,
-    },
-    RunNewTask {
-        input: String,
-    },
+impl Column {
+    const COUNT: usize = 8;
+
+    fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::Name),
+            1 => Some(Self::Status),
+            2 => Some(Self::Publisher),
+            3 => Some(Self::Cpu),
+            4 => Some(Self::Memory),
+            5 => Some(Self::Disk),
+            6 => Some(Self::Network),
+            7 => Some(Self::Gpu),
+            _ => None,
+        }
+    }
+
+    fn sort_column(self) -> Option<ProcessSortColumn> {
+        match self {
+            Self::Name => Some(ProcessSortColumn::Name),
+            Self::Status => Some(ProcessSortColumn::Status),
+            Self::Publisher => Some(ProcessSortColumn::Publisher),
+            Self::Cpu => Some(ProcessSortColumn::CpuPercent),
+            Self::Memory => Some(ProcessSortColumn::Memory),
+            Self::Disk => Some(ProcessSortColumn::Disk),
+            Self::Network => Some(ProcessSortColumn::Network),
+            Self::Gpu => Some(ProcessSortColumn::Gpu),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -106,172 +275,327 @@ struct ProcessRowData {
     has_children: bool,
     expanded: bool,
     targets: Vec<ProcessTarget>,
-    depth: usize,
 }
 
 #[derive(Clone)]
-enum FlatRowKind {
-    Section { title: String },
-    Process(ProcessRowData),
+struct DisplayRow {
+    data: Option<ProcessRowData>,
+    cells: [Vec<u16>; Column::COUNT],
 }
 
-#[derive(Clone)]
-struct FlatRow {
-    kind: FlatRowKind,
-}
-
-impl FlatRow {
+impl DisplayRow {
     fn section(title: String) -> Self {
-        Self {
-            kind: FlatRowKind::Section { title },
-        }
+        let mut cells: [Vec<u16>; Column::COUNT] = std::array::from_fn(|_| vec![0]);
+        cells[0] = wide!(title.as_str());
+        Self { data: None, cells }
     }
 
-    fn process_row(data: ProcessRowData) -> Self {
+    fn process(data: ProcessRowData) -> Self {
+        let process = &data.process;
+        let display_name = if data.is_root && data.has_children {
+            format!(
+                "{} {} ({})",
+                if data.expanded { "▾" } else { "▸" },
+                process.name,
+                data.group_size
+            )
+        } else if data.is_root {
+            format!("   {}", process.name)
+        } else {
+            format!("      {}", process.name)
+        };
+        let cells: [Vec<u16>; Column::COUNT] = [
+            wide!(display_name.as_str()),
+            wide!(if process.efficiency_mode {
+                "Efficiency mode"
+            } else {
+                ""
+            }),
+            wide!(process.publisher.as_deref().unwrap_or("—")),
+            wide!(format!("{}%", format_percent(process.cpu_percent)).as_str()),
+            wide!(format_bytes(process.working_set_bytes).as_str()),
+            wide!(format_disk_rate(process.disk_bytes_per_sec).as_str()),
+            wide!(format_network_rate(process.network_megabits_per_sec).as_str()),
+            wide!(format_gpu_percent(process.gpu_percent).as_str()),
+        ];
         Self {
-            kind: FlatRowKind::Process(data),
+            data: Some(data),
+            cells,
         }
     }
 
     fn process_key(&self) -> Option<ProcessKey> {
-        self.process().map(|data| data.process.key)
-    }
-
-    fn process(&self) -> Option<&ProcessRowData> {
-        match &self.kind {
-            FlatRowKind::Section { .. } => None,
-            FlatRowKind::Process(data) => Some(data),
-        }
+        self.data.as_ref().map(|data| data.process.key)
     }
 }
 
-struct TaskManagerApp {
+struct UiState {
+    hwnd: HWND,
+    list: HWND,
+    search: HWND,
+    run_button: HWND,
+    end_button: HWND,
+    efficiency_button: HWND,
+    title: HWND,
+    title_font: HFONT,
+    snapshots: Receiver<Snapshot>,
+    commands: Sender<AppCommand>,
+    results: Receiver<ActionResult>,
     snapshot: Option<Snapshot>,
-    sort: ProcessSort,
     processes: Vec<ProcessSnapshot>,
-    flat_rows: Vec<FlatRow>,
+    sort: ProcessSort,
+    rows: Vec<DisplayRow>,
     expanded: HashSet<ProcessKey>,
     selected: Option<ProcessKey>,
     search_query: String,
-    search_focus: FocusHandle,
-    modal_focus: FocusHandle,
-    context_menu: Option<ContextMenuState>,
-    modal: ModalState,
-    notice: Option<Notice>,
-    command_sender: Sender<AppCommand>,
 }
 
-impl TaskManagerApp {
+impl UiState {
     fn new(
+        hwnd: HWND,
+        instance: HINSTANCE,
         snapshots: Receiver<Snapshot>,
-        command_sender: Sender<AppCommand>,
-        action_results: Receiver<ActionResult>,
-        cx: &mut Context<Self>,
+        commands: Sender<AppCommand>,
+        results: Receiver<ActionResult>,
     ) -> Self {
-        cx.spawn(async move |this, cx| {
-            loop {
-                let receiver = snapshots.clone();
-                let next = cx
-                    .background_spawn(async move { receiver.recv_async().await.ok() })
-                    .await;
+        let default_font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
+        let title_font_name = wide!("Segoe UI");
+        let title_font = unsafe {
+            CreateFontW(
+                -18,
+                0,
+                0,
+                0,
+                700,
+                0,
+                0,
+                0,
+                FONT_CHARSET(1),
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                FONT_QUALITY(5),
+                0,
+                PCWSTR(title_font_name.as_ptr()),
+            )
+        };
 
-                let Some(snapshot) = next else {
-                    break;
-                };
+        let title = create_control(
+            "STATIC",
+            "Processes",
+            WS_CHILD | WS_VISIBLE | SS_LEFT,
+            12,
+            10,
+            110,
+            28,
+            hwnd,
+            IDC_TITLE,
+            instance,
+        );
+        let search = create_control(
+            "EDIT",
+            "",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
+            250,
+            10,
+            360,
+            26,
+            hwnd,
+            IDC_SEARCH,
+            instance,
+        );
+        let run_button = create_control(
+            "BUTTON",
+            "Run new task",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            800,
+            10,
+            110,
+            28,
+            hwnd,
+            IDC_RUN_TASK,
+            instance,
+        );
+        let end_button = create_control(
+            "BUTTON",
+            "End task",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            916,
+            10,
+            86,
+            28,
+            hwnd,
+            IDC_END_TASK,
+            instance,
+        );
+        let efficiency_button = create_control(
+            "BUTTON",
+            "Efficiency mode",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            1008,
+            10,
+            120,
+            28,
+            hwnd,
+            IDC_EFFICIENCY,
+            instance,
+        );
 
-                let updated = this.update(cx, |this, cx| {
-                    this.apply_snapshot(snapshot);
-                    cx.notify();
-                });
+        let list_style = WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | WS_BORDER
+            | LVS_REPORT
+            | LVS_SINGLESEL
+            | LVS_SHOWSELALWAYS
+            | LVS_OWNERDATA;
+        let list = create_control(
+            "SysListView32",
+            "",
+            list_style,
+            12,
+            48,
+            1000,
+            500,
+            hwnd,
+            IDC_LIST,
+            instance,
+        );
 
-                if updated.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
+        for control in [title, search, run_button, end_button, efficiency_button] {
+            set_font(control, default_font);
+        }
+        set_font(list, default_font);
+        set_font(title, HGDIOBJ(title_font.0));
 
-        cx.spawn(async move |this, cx| {
-            loop {
-                let receiver = action_results.clone();
-                let next = cx
-                    .background_spawn(async move { receiver.recv_async().await.ok() })
-                    .await;
+        // Search cue banner.
+        let cue = wide!("Type a name, publisher, or PID to search");
+        send(search, EM_SETCUEBANNER, 0, cue.as_ptr() as isize);
 
-                let Some(result) = next else {
-                    break;
-                };
+        // Extended ListView styles.
+        send(
+            list,
+            LVM_SETEXTENDEDLISTVIEWSTYLE,
+            0,
+            EXT_LIST_STYLE as isize,
+        );
+        let columns: [(&str, i32, LVCOLUMNW_FORMAT); Column::COUNT] = [
+            ("Name", 380, LVCFMT_LEFT),
+            ("Status", 125, LVCFMT_LEFT),
+            ("Publisher", 170, LVCFMT_LEFT),
+            ("CPU", 85, LVCFMT_RIGHT),
+            ("Memory", 95, LVCFMT_RIGHT),
+            ("Disk", 95, LVCFMT_RIGHT),
+            ("Network", 95, LVCFMT_RIGHT),
+            ("GPU", 65, LVCFMT_RIGHT),
+        ];
+        for (index, (text, width, format)) in columns.iter().enumerate() {
+            insert_column(list, index as i32, text, *width, *format);
+        }
 
-                let updated = this.update(cx, |this, cx| {
-                    this.notice = Some(Notice {
-                        message: result.message,
-                        is_error: !result.ok,
-                    });
-                    cx.notify();
-                });
-
-                if updated.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-
-        Self {
+        let mut state = Self {
+            hwnd,
+            list,
+            search,
+            run_button,
+            end_button,
+            efficiency_button,
+            title,
+            title_font,
+            snapshots,
+            commands,
+            results,
             snapshot: None,
-            sort: ProcessSort::default(),
             processes: Vec::new(),
-            flat_rows: Vec::new(),
+            sort: ProcessSort::default(),
+            rows: Vec::new(),
             expanded: HashSet::new(),
             selected: None,
             search_query: String::new(),
-            search_focus: cx.focus_handle(),
-            modal_focus: cx.focus_handle(),
-            context_menu: None,
-            modal: ModalState::None,
-            notice: None,
-            command_sender,
+        };
+        let _ = &mut state;
+        state.sync_buttons();
+        unsafe {
+            SetTimer(Some(hwnd), TIMER_POLL, 120, None);
+        }
+        state
+    }
+
+    fn handle_message(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        match msg {
+            WM_SIZE => {
+                layout_children(hwnd);
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == TIMER_POLL => {
+                self.poll_background();
+                LRESULT(0)
+            }
+            WM_COMMAND => {
+                let id = wparam.0 & 0xFFFF;
+                let code = ((wparam.0 >> 16) & 0xFFFF) as u16;
+                match id {
+                    IDC_SEARCH if code == EN_CHANGE => {
+                        self.search_query = get_window_text(self.search);
+                        self.rebuild_rows();
+                        self.sync_list();
+                    }
+                    IDC_RUN_TASK => self.open_run_dialog(),
+                    IDC_END_TASK => self.request_end_selected(),
+                    IDC_EFFICIENCY => self.toggle_selected_efficiency(),
+                    _ => {
+                        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_NOTIFY => self.handle_notify(hwnd, lparam),
+            WM_DESTROY => {
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(self.title_font.0));
+                    PostQuitMessage(0);
+                }
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    fn poll_background(&mut self) {
+        let mut latest = None;
+        while let Ok(snapshot) = self.snapshots.try_recv() {
+            latest = Some(snapshot);
+        }
+        if let Some(snapshot) = latest {
+            self.apply_snapshot(snapshot);
+        }
+        while let Ok(result) = self.results.try_recv() {
+            if !result.ok {
+                show_message(
+                    self.hwnd,
+                    &result.message,
+                    "Oxet Task Manager",
+                    MB_OK | MB_ICONERROR,
+                );
+            }
         }
     }
 
     fn apply_snapshot(&mut self, snapshot: Snapshot) {
         self.processes.clear();
         self.processes.extend(snapshot.processes.iter().cloned());
-        self.rebuild_view();
         self.snapshot = Some(snapshot);
+        self.rebuild_rows();
+        self.sync_list();
     }
 
-    fn toggle_sort(&mut self, column: ProcessSortColumn, cx: &mut Context<Self>) {
-        self.sort = self.sort.toggled(column);
-        self.context_menu = None;
-        self.rebuild_view();
-        cx.notify();
-    }
-
-    fn toggle_group(&mut self, root: ProcessKey, cx: &mut Context<Self>) {
-        if !self.expanded.remove(&root) {
-            self.expanded.insert(root);
-        }
-        self.context_menu = None;
-        self.rebuild_view();
-        cx.notify();
-    }
-
-    fn select_row(&mut self, key: ProcessKey, cx: &mut Context<Self>) {
-        if self.selected != Some(key) {
-            self.selected = Some(key);
-            cx.notify();
-        }
-    }
-
-    fn rebuild_view(&mut self) {
+    fn rebuild_rows(&mut self) {
         let groups = build_process_groups(&self.processes, self.sort);
         let query = self.search_query.trim().to_lowercase();
         let searching = !query.is_empty();
+        let mut rows: Vec<DisplayRow> = Vec::new();
 
-        let mut flat = Vec::new();
         for category in ProcessCategory::ALL {
-            let mut category_rows = Vec::new();
+            let mut category_rows: Vec<DisplayRow> = Vec::new();
             let mut group_count = 0usize;
 
             for group in groups.iter().filter(|group| group.category == category) {
@@ -279,7 +603,6 @@ impl TaskManagerApp {
                     continue;
                 }
                 group_count += 1;
-
                 let has_children = group.members.len() > 1;
                 let expanded = has_children && (searching || self.expanded.contains(&group.root));
                 let targets: Vec<ProcessTarget> = group
@@ -292,7 +615,7 @@ impl TaskManagerApp {
                     })
                     .collect();
 
-                category_rows.push(FlatRow::process_row(ProcessRowData {
+                category_rows.push(DisplayRow::process(ProcessRowData {
                     process: group.aggregate.clone(),
                     group_root: group.root,
                     group_size: group.members.len(),
@@ -300,7 +623,6 @@ impl TaskManagerApp {
                     has_children,
                     expanded,
                     targets,
-                    depth: 0,
                 }));
 
                 if expanded {
@@ -308,7 +630,7 @@ impl TaskManagerApp {
                         if searching && !matches_query(child, &query) {
                             continue;
                         }
-                        category_rows.push(FlatRow::process_row(ProcessRowData {
+                        category_rows.push(DisplayRow::process(ProcessRowData {
                             process: child.clone(),
                             group_root: group.root,
                             group_size: group.members.len(),
@@ -320,177 +642,319 @@ impl TaskManagerApp {
                                 name: child.name.clone(),
                                 efficiency_mode: child.efficiency_mode,
                             }],
-                            depth: 1,
                         }));
                     }
                 }
             }
 
             if group_count > 0 {
-                flat.push(FlatRow::section(format!(
+                rows.push(DisplayRow::section(format!(
                     "{} ({group_count})",
                     category.title()
                 )));
-                flat.extend(category_rows);
+                rows.extend(category_rows);
             }
         }
 
-        self.flat_rows = flat;
-
+        self.rows = rows;
         if let Some(selected) = self.selected
             && !self
-                .flat_rows
+                .rows
                 .iter()
                 .any(|row| row.process_key() == Some(selected))
         {
             self.selected = None;
         }
-        if let Some(menu) = &self.context_menu
-            && !self
-                .flat_rows
+    }
+
+    fn sync_list(&self) {
+        let count = self.rows.len();
+        send(self.list, LVM_SETITEMCOUNT, count, 0);
+
+        let mut clear = LVITEMW {
+            stateMask: ITEM_STATE_SELECTED_FOCUSED,
+            state: Default::default(),
+            ..Default::default()
+        };
+        send(
+            self.list,
+            LVM_SETITEMSTATE,
+            usize::MAX,
+            &mut clear as *mut LVITEMW as isize,
+        );
+
+        if let Some(selected) = self.selected
+            && let Some(index) = self
+                .rows
                 .iter()
-                .any(|row| row.process_key() == Some(menu.target_key))
+                .position(|row| row.process_key() == Some(selected))
         {
-            self.context_menu = None;
+            let mut item = LVITEMW {
+                stateMask: ITEM_STATE_SELECTED_FOCUSED,
+                state: ITEM_STATE_SELECTED_FOCUSED,
+                ..Default::default()
+            };
+            send(
+                self.list,
+                LVM_SETITEMSTATE,
+                index,
+                &mut item as *mut LVITEMW as isize,
+            );
+        }
+
+        self.update_headers();
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.list), None, false);
         }
     }
 
-    fn selected_row(&self) -> Option<FlatRow> {
-        let key = self.selected?;
-        self.flat_rows
-            .iter()
-            .find(|row| row.process_key() == Some(key))
-            .cloned()
+    fn update_headers(&self) {
+        let (cpu, memory, disk, network, gpu) = match &self.snapshot {
+            Some(snapshot) => {
+                let system = &snapshot.system;
+                (
+                    Some(system.cpu_percent),
+                    Some(system.memory_used_percent()),
+                    system.disk_busy_percent,
+                    system.network_percent,
+                    system.gpu_percent,
+                )
+            }
+            None => (None, None, None, None, None),
+        };
+        let arrow = |column: Column| -> &'static str {
+            let Some(sort_column) = column.sort_column() else {
+                return "";
+            };
+            if self.sort.column != sort_column {
+                return "";
+            }
+            match self.sort.direction {
+                SortDirection::Ascending => " ↑",
+                SortDirection::Descending => " ↓",
+            }
+        };
+        let labels = [
+            format!("Name{}", arrow(Column::Name)),
+            format!("Status{}", arrow(Column::Status)),
+            format!("Publisher{}", arrow(Column::Publisher)),
+            format!("CPU {}{}", format_percent_header(cpu), arrow(Column::Cpu)),
+            format!(
+                "Memory {}{}",
+                format_percent_header(memory),
+                arrow(Column::Memory)
+            ),
+            format!(
+                "Disk {}{}",
+                format_percent_header(disk),
+                arrow(Column::Disk)
+            ),
+            format!(
+                "Network {}{}",
+                format_percent_header(network),
+                arrow(Column::Network)
+            ),
+            format!("GPU {}{}", format_percent_header(gpu), arrow(Column::Gpu)),
+        ];
+        for (index, label) in labels.iter().enumerate() {
+            let mut text = wide!(label.as_str());
+            let column = LVCOLUMNW {
+                mask: LVCF_TEXT,
+                pszText: PWSTR(text.as_mut_ptr()),
+                ..Default::default()
+            };
+            send(
+                self.list,
+                LVM_SETCOLUMNW,
+                index,
+                &column as *const LVCOLUMNW as isize,
+            );
+        }
     }
 
-    fn on_search_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let keystroke = &event.keystroke;
-        match keystroke.key.as_str() {
-            "escape" => {
-                if !self.search_query.is_empty() {
-                    self.search_query.clear();
-                    self.rebuild_view();
-                    cx.notify();
-                } else {
-                    window.focus(&self.modal_focus, cx);
+    fn handle_notify(&mut self, hwnd: HWND, lparam: LPARAM) -> LRESULT {
+        let header = unsafe { &*(lparam.0 as *const NMHDR) };
+        if header.hwndFrom != self.list {
+            return unsafe { DefWindowProcW(hwnd, WM_NOTIFY, WPARAM(0), lparam) };
+        }
+
+        match header.code {
+            LVN_GETDISPINFOW => {
+                let info = unsafe { &mut *(lparam.0 as *mut NMLVDISPINFOW) };
+                let row_index = info.item.iItem as usize;
+                let sub_index = info.item.iSubItem as usize;
+                let cell = self
+                    .rows
+                    .get_mut(row_index)
+                    .and_then(|row| row.cells.get_mut(sub_index));
+                if let Some(cell) = cell {
+                    info.item.pszText = PWSTR(cell.as_mut_ptr());
+                    info.item.cchTextMax = cell.len() as i32;
                 }
-                return;
+                LRESULT(0)
             }
-            "backspace" => {
-                if self.search_query.pop().is_some() {
-                    self.rebuild_view();
-                    cx.notify();
-                }
-                return;
-            }
-            _ => {}
-        }
-
-        if keystroke.modifiers.control || keystroke.modifiers.platform || keystroke.modifiers.alt {
-            return;
-        }
-        if let Some(text) = keystroke.key_char.as_ref() {
-            self.search_query.push_str(text);
-            self.rebuild_view();
-            cx.notify();
-        } else if keystroke.key == "space" {
-            self.search_query.push(' ');
-            self.rebuild_view();
-            cx.notify();
-        }
-    }
-
-    fn on_modal_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let keystroke = &event.keystroke;
-        match keystroke.key.as_str() {
-            "escape" => {
-                self.close_modal(window, cx);
-                return;
-            }
-            "enter" => {
-                self.confirm_modal(window, cx);
-                return;
-            }
-            "backspace" => {
-                if let ModalState::RunNewTask { input } = &mut self.modal
-                    && input.pop().is_some()
+            LVN_COLUMNCLICK => {
+                let info = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
+                if let Some(column) = Column::from_index(info.iSubItem as usize)
+                    && let Some(sort_column) = column.sort_column()
                 {
-                    cx.notify();
+                    self.sort = self.sort.toggled(sort_column);
+                    self.rebuild_rows();
+                    self.sync_list();
                 }
-                return;
+                LRESULT(0)
             }
-            _ => {}
-        }
-
-        if keystroke.modifiers.control || keystroke.modifiers.platform || keystroke.modifiers.alt {
-            return;
-        }
-        let editor = match &mut self.modal {
-            ModalState::RunNewTask { input } => Some(input),
-            _ => None,
-        };
-        if let Some(input) = editor {
-            if let Some(text) = keystroke.key_char.as_ref() {
-                input.push_str(text);
-                cx.notify();
-            } else if keystroke.key == "space" {
-                input.push(' ');
-                cx.notify();
+            LVN_ITEMCHANGED => {
+                let info = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
+                let selected_now = info.uNewState & LVIS_SELECTED.0 != 0;
+                let selected_before = info.uOldState & LVIS_SELECTED.0 != 0;
+                if selected_now && !selected_before && info.iItem >= 0 {
+                    let index = info.iItem as usize;
+                    if self.rows.get(index).is_some_and(|row| row.data.is_none()) {
+                        // Category headers are not processes: clear selection.
+                        let mut item = LVITEMW {
+                            stateMask: ITEM_STATE_SELECTED_FOCUSED,
+                            state: Default::default(),
+                            ..Default::default()
+                        };
+                        send(
+                            self.list,
+                            LVM_SETITEMSTATE,
+                            index,
+                            &mut item as *mut LVITEMW as isize,
+                        );
+                        self.selected = None;
+                        self.sync_buttons();
+                    } else {
+                        self.set_selected_index(index, false);
+                    }
+                } else if selected_before && !selected_now && info.iItem >= 0 {
+                    let current = self.current_selected_index();
+                    if let Some(index) = current {
+                        self.set_selected_index(index as usize, false);
+                    } else {
+                        self.selected = None;
+                        self.sync_buttons();
+                    }
+                }
+                LRESULT(0)
             }
+            NM_CLICK | NM_DBLCLK => {
+                let info = unsafe { &*(lparam.0 as *const NMITEMACTIVATE) };
+                if info.iItem >= 0 {
+                    let index = info.iItem as usize;
+                    let row = self.rows.get(index);
+                    let toggle_area =
+                        header.code == NM_DBLCLK || info.iSubItem == 0 && info.ptAction.x < 44;
+                    if toggle_area {
+                        let target = row.and_then(|row| {
+                            row.data.as_ref().and_then(|data| {
+                                (data.is_root && data.has_children).then_some(data.group_root)
+                            })
+                        });
+                        if let Some(group_root) = target {
+                            self.expanded_toggle(group_root, index);
+                            return LRESULT(0);
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            NM_RCLICK => {
+                let info = unsafe { &*(lparam.0 as *const NMITEMACTIVATE) };
+                if info.iItem >= 0 {
+                    self.show_context_menu(info.iItem as usize);
+                }
+                LRESULT(0)
+            }
+            LVN_KEYDOWN => {
+                let info = unsafe { &*(lparam.0 as *const NMLVKEYDOWN) };
+                if (info.wVKey == 0x20 || info.wVKey == 0x0D)
+                    && let Some(index) = self.current_selected_index()
+                {
+                    let target = self.rows.get(index as usize).and_then(|row| {
+                        row.data.as_ref().and_then(|data| {
+                            (data.is_root && data.has_children)
+                                .then_some((data.group_root, index as usize))
+                        })
+                    });
+                    if let Some((root, idx)) = target {
+                        self.expanded_toggle(root, idx);
+                    }
+                }
+                LRESULT(0)
+            }
+            _ => LRESULT(0),
         }
     }
 
-    fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.modal = ModalState::None;
-        window.focus(&self.search_focus, cx);
-        cx.notify();
+    fn current_selected_index(&self) -> Option<i32> {
+        let result = send(
+            self.list,
+            LVM_GETNEXTITEM,
+            usize::MAX,
+            LVNI_SELECTED as isize,
+        );
+        (result.0 >= 0).then_some(result.0 as i32)
     }
 
-    fn open_run_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.context_menu = None;
-        self.notice = None;
-        self.modal = ModalState::RunNewTask {
-            input: String::new(),
-        };
-        window.focus(&self.modal_focus, cx);
-        cx.notify();
-    }
-
-    fn request_end_targets(
-        &mut self,
-        targets: &[ProcessTarget],
-        label: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if targets.is_empty() {
-            return;
+    fn set_selected_index(&mut self, index: usize, focus_list: bool) {
+        if focus_list {
+            // Native selection via LVM_SETITEMSTATE below; focus not required.
         }
-        self.context_menu = None;
-        self.notice = None;
-        self.modal = ModalState::EndTask {
-            label: label.to_string(),
-            targets: targets.to_vec(),
-        };
-        window.focus(&self.modal_focus, cx);
-        cx.notify();
+        self.selected = self.rows.get(index).and_then(|row| row.process_key());
+        self.sync_buttons();
     }
 
-    fn request_end_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(row) = self.selected_row() else {
+    fn sync_buttons(&self) {
+        let has_selection = self
+            .selected
+            .is_some_and(|key| self.rows.iter().any(|row| row.process_key() == Some(key)));
+        unsafe {
+            let _ = EnableWindow(self.end_button, has_selection);
+            let _ = EnableWindow(self.efficiency_button, has_selection);
+        }
+    }
+
+    fn expanded_toggle(&mut self, group_root: ProcessKey, selected_index: usize) {
+        self.selected = self
+            .rows
+            .get(selected_index)
+            .and_then(|row| row.process_key())
+            .or(Some(group_root));
+        if !self.expanded.remove(&group_root) {
+            self.expanded.insert(group_root);
+        }
+        self.rebuild_rows();
+        self.sync_list();
+        self.sync_buttons();
+    }
+
+    fn selected_row(&self) -> Option<&DisplayRow> {
+        let key = self.selected?;
+        self.rows.iter().find(|row| row.process_key() == Some(key))
+    }
+
+    fn open_run_dialog(&self) {
+        match Command::new("rundll32.exe")
+            .args(["shell32.dll,#61"])
+            .spawn()
+        {
+            Ok(_) => {}
+            Err(error) => show_message(
+                self.hwnd,
+                &format!("Could not open the Run dialog: {error}"),
+                "Oxet Task Manager",
+                MB_OK | MB_ICONERROR,
+            ),
+        }
+    }
+
+    fn request_end_selected(&mut self) {
+        let Some(row) = self.selected_row().cloned() else {
             return;
         };
-        let Some(data) = row.process() else {
+        let Some(data) = row.data else {
             return;
         };
         let label = if data.is_root && data.group_size > 1 {
@@ -498,994 +962,307 @@ impl TaskManagerApp {
         } else {
             format!("{} (PID {})", data.process.name, data.process.key.pid)
         };
-        self.request_end_targets(&data.targets, &label, window, cx);
-    }
-
-    fn toggle_targets_efficiency(&mut self, targets: Vec<ProcessTarget>, cx: &mut Context<Self>) {
-        if targets.is_empty() {
-            return;
-        }
-        let enabled = !targets.iter().all(|target| target.efficiency_mode);
-        self.send_command(AppCommand::SetEfficiencyMode { targets, enabled }, cx);
-    }
-
-    fn toggle_selected_efficiency(&mut self, cx: &mut Context<Self>) {
-        let Some(row) = self.selected_row() else {
-            return;
+        let message = format!("End {label}? Unsaved data may be lost.");
+        let answer = unsafe {
+            MessageBoxW(
+                Some(self.hwnd),
+                PCWSTR(wide!(message.as_str()).as_ptr()),
+                PCWSTR(wide!("End task").as_ptr()),
+                MESSAGEBOX_STYLE(MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2),
+            )
         };
-        let Some(data) = row.process() else {
-            return;
-        };
-        self.toggle_targets_efficiency(data.targets.clone(), cx);
-    }
-
-    fn confirm_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let modal = std::mem::replace(&mut self.modal, ModalState::None);
-        match modal {
-            ModalState::None => {}
-            ModalState::EndTask { targets, .. } => {
-                self.send_command(AppCommand::EndTask { targets }, cx);
-            }
-            ModalState::RunNewTask { input } => {
-                let command = input.trim().to_string();
-                if command.is_empty() {
-                    self.notice = Some(Notice {
-                        message: "Type a program, folder, document, or Internet resource to run."
-                            .to_string(),
-                        is_error: true,
-                    });
-                    self.modal = ModalState::RunNewTask { input };
-                } else {
-                    self.send_command(AppCommand::RunNewTask { command }, cx);
-                }
-            }
-        }
-        window.focus(&self.search_focus, cx);
-        cx.notify();
-    }
-
-    fn send_command(&mut self, command: AppCommand, cx: &mut Context<Self>) {
-        self.context_menu = None;
-        self.notice = None;
-        if self.command_sender.send(command).is_err() {
-            self.notice = Some(Notice {
-                message: "The action worker is not available.".to_string(),
-                is_error: true,
+        if answer.0 == IDYES {
+            self.send_command(AppCommand::EndTask {
+                targets: data.targets,
             });
         }
-        cx.notify();
     }
 
-    fn open_context_menu(
-        &mut self,
-        key: ProcessKey,
-        position: wgpui::Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(row) = self
-            .flat_rows
+    fn toggle_selected_efficiency(&mut self) {
+        let Some(row) = self.selected_row().cloned() else {
+            return;
+        };
+        let Some(data) = row.data else {
+            return;
+        };
+        let enabled = !data.targets.iter().all(|target| target.efficiency_mode);
+        self.send_command(AppCommand::SetEfficiencyMode {
+            targets: data.targets,
+            enabled,
+        });
+    }
+
+    fn send_command(&self, command: AppCommand) {
+        if self.commands.send(command).is_err() {
+            show_message(
+                self.hwnd,
+                "The action worker is not available.",
+                "Oxet Task Manager",
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+
+    fn show_context_menu(&mut self, index: usize) {
+        let Some(clicked_key) = self.rows.get(index).and_then(|row| row.process_key()) else {
+            return;
+        };
+        self.selected = Some(clicked_key);
+
+        // Resolve the row by identity at action time. The snapshot timer may
+        // rebuild/reorder rows while the menu is open, so indices are never
+        // trusted for actions.
+        let Some(current_index) = self
+            .rows
             .iter()
-            .find(|row| row.process_key() == Some(key))
-            .cloned()
+            .position(|row| row.process_key() == Some(clicked_key))
         else {
             return;
         };
-        let Some(data) = row.process() else {
+        let Some(data) = self.rows[current_index].data.clone() else {
             return;
         };
 
-        self.selected = Some(key);
-        self.notice = None;
-
-        let bounds = window.bounds().size;
-        let left = (position.x - px(8.0)).clamp(px(8.0), (bounds.width - px(238.0)).max(px(8.0)));
-        let top = (position.y - px(8.0)).clamp(px(8.0), (bounds.height - px(344.0)).max(px(8.0)));
-        log::debug!("context menu: event={position:?} bounds={bounds:?} left={left:?} top={top:?}");
-        let group_expanded = self.expanded.contains(&data.group_root);
-
-        self.context_menu = Some(ContextMenuState {
-            left,
-            top,
-            target_key: key,
-            group_root: data.group_root,
-            group_has_children: data.is_root && data.has_children,
-            group_expanded,
-            targets: data.targets.clone(),
-            display_name: data.process.name.clone(),
-            path: data.process.executable_path.clone(),
-            efficiency_enabled: !data.targets.iter().all(|target| target.efficiency_mode),
-            details: process_details(&data.process),
-        });
-        cx.notify();
-    }
-
-    fn close_context_menu(&mut self, cx: &mut Context<Self>) {
-        if self.context_menu.take().is_some() {
-            cx.notify();
-        }
-    }
-
-    fn copy_details(&mut self, details: String, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(details));
-        self.context_menu = None;
-        self.notice = Some(Notice {
-            message: "Process details copied to the clipboard.".to_string(),
-            is_error: false,
-        });
-        cx.notify();
-    }
-}
-
-impl Render for TaskManagerApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = Colors::for_appearance(window);
-        let ready = self.snapshot.is_some();
-        let (cpu_percent, memory_percent, disk_percent, network_percent, gpu_percent) =
-            match &self.snapshot {
-                Some(snapshot) => {
-                    let system = &snapshot.system;
-                    (
-                        Some(system.cpu_percent),
-                        Some(system.memory_used_percent()),
-                        system.disk_busy_percent,
-                        system.network_percent,
-                        system.gpu_percent,
-                    )
-                }
-                None => (None, None, None, None, None),
-            };
-
-        let selected_row = self.selected_row();
-        let has_selection = selected_row.is_some();
-        let search_focused = self.search_focus.is_focused(window);
-        let search_text = if self.search_query.is_empty() {
-            "Type a name, publisher, or PID to search".to_string()
-        } else {
-            self.search_query.clone()
+        let mut item = LVITEMW {
+            stateMask: ITEM_STATE_SELECTED_FOCUSED,
+            state: ITEM_STATE_SELECTED_FOCUSED,
+            ..Default::default()
         };
-        let search_color = if self.search_query.is_empty() {
-            colors.text_muted
-        } else {
-            colors.text
-        };
-        let row_count = self.flat_rows.len();
-        let row_colors = colors.clone();
-        let entity = cx.entity();
+        send(
+            self.list,
+            LVM_SETITEMSTATE,
+            current_index,
+            &mut item as *mut LVITEMW as isize,
+        );
+        self.sync_buttons();
 
-        let toolbar = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_3()
-            .px_3()
-            .pt_2()
-            .pb_2()
-            .flex_shrink_0()
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(colors.text)
-                    .child("Processes"),
-            )
-            .child(
-                div().flex().flex_1().justify_center().child(
-                    div()
-                        .id("search-box")
-                        .track_focus(&self.search_focus)
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .w(px(360.0))
-                        .h(px(30.0))
-                        .px_3()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(if search_focused {
-                            colors.accent
-                        } else {
-                            colors.border
-                        })
-                        .bg(colors.surface)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            window.focus(&this.search_focus, cx);
-                            cx.notify();
-                        }))
-                        .on_key_down(cx.listener(Self::on_search_key_down))
-                        .child(
-                            div()
-                                .text_sm()
-                                .whitespace_nowrap()
-                                .text_color(search_color)
-                                .child(search_text),
-                        ),
-                ),
-            )
-            .child(
-                toolbar_button("run-new-task", "Run new task", true, &colors)
-                    .on_click(cx.listener(|this, _, window, cx| this.open_run_dialog(window, cx))),
-            )
-            .child(
-                toolbar_button("end-task", "End task", has_selection, &colors).on_click(
-                    cx.listener(|this, _, window, cx| this.request_end_selected(window, cx)),
-                ),
-            )
-            .child(
-                toolbar_button("efficiency-mode", "Efficiency mode", has_selection, &colors)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_selected_efficiency(cx))),
-            );
-
-        let mut root = div()
-            .id("oxet-task-manager-root")
-            .relative()
-            .flex()
-            .flex_col()
-            .size_full()
-            .overflow_hidden()
-            .bg(colors.background)
-            .text_color(colors.text)
-            .child(toolbar)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .mx_2()
-                    .mb_2()
-                    .overflow_hidden()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.surface)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .h(HEADER_HEIGHT)
-                            .flex_shrink_0()
-                            .px_2()
-                            .bg(colors.container)
-                            .border_b_1()
-                            .border_color(colors.border)
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(colors.text_muted)
-                            .child(
-                                div()
-                                    .id("sort-name")
-                                    .flex()
-                                    .items_center()
-                                    .flex_1()
-                                    .min_w(px(170.0))
-                                    .cursor_pointer()
-                                    .hover(move |style| style.text_color(colors.text))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_sort(ProcessSortColumn::Name, cx);
-                                    }))
-                                    .child(header_label(
-                                        "Name",
-                                        self.sort,
-                                        ProcessSortColumn::Name,
-                                    )),
-                            )
-                            .child(text_header(
-                                "sort-status",
-                                "Status",
-                                ProcessSortColumn::Status,
-                                COL_STATUS,
-                                self.sort,
-                                &colors,
-                                cx,
-                            ))
-                            .child(text_header(
-                                "sort-publisher",
-                                "Publisher",
-                                ProcessSortColumn::Publisher,
-                                COL_PUBLISHER,
-                                self.sort,
-                                &colors,
-                                cx,
-                            ))
-                            .child(metric_header(
-                                "sort-cpu",
-                                format_percent_header(cpu_percent),
-                                "CPU",
-                                ProcessSortColumn::CpuPercent,
-                                COL_CPU,
-                                self.sort,
-                                &colors,
-                                cx,
-                            ))
-                            .child(metric_header(
-                                "sort-memory",
-                                format_percent_header(memory_percent),
-                                "Memory",
-                                ProcessSortColumn::Memory,
-                                COL_MEMORY,
-                                self.sort,
-                                &colors,
-                                cx,
-                            ))
-                            .child(metric_header(
-                                "sort-disk",
-                                format_percent_header(disk_percent),
-                                "Disk",
-                                ProcessSortColumn::Disk,
-                                COL_DISK,
-                                self.sort,
-                                &colors,
-                                cx,
-                            ))
-                            .child(metric_header(
-                                "sort-network",
-                                format_percent_header(network_percent),
-                                "Network",
-                                ProcessSortColumn::Network,
-                                COL_NETWORK,
-                                self.sort,
-                                &colors,
-                                cx,
-                            ))
-                            .child(metric_header(
-                                "sort-gpu",
-                                format_percent_header(gpu_percent),
-                                "GPU",
-                                ProcessSortColumn::Gpu,
-                                COL_GPU,
-                                self.sort,
-                                &colors,
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .overflow_hidden()
-                            .when(row_count == 0, |element| {
-                                element
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_sm()
-                                    .text_color(colors.text_muted)
-                                    .child(if !ready {
-                                        "Starting native sampler…".to_string()
-                                    } else if self.search_query.trim().is_empty() {
-                                        "No processes reported in this sample.".to_string()
-                                    } else {
-                                        "No processes match your search.".to_string()
-                                    })
-                            })
-                            .when(row_count > 0, |element| {
-                                element.child(
-                                    uniform_list(
-                                        "process-list",
-                                        row_count,
-                                        cx.processor(move |this, range: Range<usize>, _, _| {
-                                            range
-                                                .filter_map(|index| {
-                                                    this.flat_rows.get(index).map(|row| {
-                                                        render_flat_row(
-                                                            index,
-                                                            row,
-                                                            this.selected == row.process_key(),
-                                                            row_colors.clone(),
-                                                            entity.clone(),
-                                                        )
-                                                    })
-                                                })
-                                                .collect::<Vec<_>>()
-                                        }),
-                                    )
-                                    .size_full(),
-                                )
-                            }),
-                    ),
-            );
-
-        if let Some(notice) = self.notice.clone() {
-            let border_color = if notice.is_error {
-                colors.error
-            } else {
-                colors.success
-            };
-            root = root.child(
-                div()
-                    .id("notice-toast")
-                    .absolute()
-                    .right(px(14.0))
-                    .bottom(px(14.0))
-                    .max_w(px(440.0))
-                    .occlude()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_4()
-                    .py_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(border_color)
-                    .bg(colors.surface)
-                    .shadow_lg()
-                    .text_sm()
-                    .text_color(colors.text)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.notice = None;
-                        cx.notify();
-                    }))
-                    .child(notice.message),
-            );
+        let mut point = POINT::default();
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) };
+        let menu = unsafe { CreatePopupMenu() }.unwrap_or_default();
+        if menu.0.is_null() {
+            return;
         }
 
-        if let Some(menu) = self.context_menu.clone() {
-            root = root.child(
-                div()
-                    .id("context-menu-backdrop")
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .occlude()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| this.close_context_menu(cx)),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|this, _, _, cx| this.close_context_menu(cx)),
-                    ),
+        if data.group_size > 1 {
+            let expanded =
+                self.expanded.contains(&data.group_root) || !self.search_query.trim().is_empty();
+            menu_append(
+                menu,
+                if expanded { "Collapse" } else { "Expand" },
+                CMD_EXPAND,
+                true,
             );
-
-            let separator = || div().h(px(1.0)).w_full().my_1().bg(colors.border);
-
-            let mut menu_el = div()
-                .id("context-menu")
-                .absolute()
-                .left(menu.left)
-                .top(menu.top)
-                .w(px(230.0))
-                .occlude()
-                .flex()
-                .flex_col()
-                .py_1()
-                .rounded_md()
-                .border_1()
-                .border_color(colors.border)
-                .bg(colors.surface)
-                .shadow_lg()
-                .text_sm()
-                .text_color(colors.text);
-
-            if menu.group_has_children {
-                let group_root = menu.group_root;
-                menu_el = menu_el.child(
-                    context_item(
-                        "ctx-expand",
-                        if menu.group_expanded {
-                            "Collapse"
-                        } else {
-                            "Expand"
-                        },
-                        true,
-                        &colors,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_group(group_root, cx);
-                    })),
-                );
-            }
-
-            let end_targets = menu.targets.clone();
-            let end_label = if menu.group_has_children {
-                format!("{} ({} processes)", menu.display_name, menu.targets.len())
-            } else {
-                format!("{} (PID {})", menu.display_name, menu.target_key.pid)
-            };
-            menu_el = menu_el.child(
-                context_item("ctx-end-task", "End task", true, &colors).on_click(cx.listener(
-                    move |this, _, window, cx| {
-                        this.request_end_targets(&end_targets, &end_label, window, cx);
-                    },
-                )),
-            );
-
-            let eff_targets = menu.targets.clone();
-            menu_el = menu_el.child(
-                context_item(
-                    "ctx-efficiency",
-                    if menu.efficiency_enabled {
-                        "Efficiency mode"
-                    } else {
-                        "Turn off efficiency mode"
-                    },
-                    true,
-                    &colors,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle_targets_efficiency(eff_targets.clone(), cx);
-                })),
-            );
-
-            menu_el = menu_el.child(separator());
-
-            match menu.path.clone() {
-                Some(path) => {
-                    let display_name = menu.display_name.clone();
-                    menu_el = menu_el.child(
-                        context_item("ctx-open-location", "Open file location", true, &colors)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.send_command(
-                                    AppCommand::OpenFileLocation {
-                                        display_name: display_name.clone(),
-                                        path: path.clone(),
-                                    },
-                                    cx,
-                                );
-                            })),
-                    );
-                }
-                None => {
-                    menu_el = menu_el.child(context_item(
-                        "ctx-open-location",
-                        "Open file location",
-                        false,
-                        &colors,
-                    ));
-                }
-            }
-
-            let details = menu.details.clone();
-            menu_el = menu_el.child(
-                context_item("ctx-copy-details", "Copy details", true, &colors).on_click(
-                    cx.listener(move |this, _, _, cx| this.copy_details(details.clone(), cx)),
-                ),
-            );
-
-            root = root.child(menu_el);
+            menu_separator(menu);
         }
-
-        match self.modal.clone() {
-            ModalState::None => {}
-            ModalState::EndTask { label, .. } => {
-                root = root.child(
-                    div()
-                        .id("modal-backdrop")
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .occlude()
-                        .bg(rgba(0x00000080))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
-                        ),
-                );
-                let card = div()
-                    .id("end-task-modal")
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .w(px(430.0))
-                    .p_5()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.surface)
-                    .shadow_lg()
-                    .track_focus(&self.modal_focus)
-                    .on_key_down(cx.listener(Self::on_modal_key_down))
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(colors.text)
-                            .child("End task"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(colors.text_muted)
-                            .child(format!("End {label}? Unsaved data may be lost.")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                dialog_button("end-cancel", "Cancel", false, &colors).on_click(
-                                    cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
-                                ),
-                            )
-                            .child(
-                                dialog_button("end-confirm", "End task", true, &colors).on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.confirm_modal(window, cx)
-                                    }),
-                                ),
-                            ),
-                    );
-                root = root.child(modal_layer(card));
-            }
-            ModalState::RunNewTask { input } => {
-                root = root.child(
-                    div()
-                        .id("modal-backdrop")
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .occlude()
-                        .bg(rgba(0x00000080))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
-                        ),
-                );
-                let has_input = !input.is_empty();
-                let card = div()
-                    .id("run-task-modal")
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .w(px(500.0))
-                    .p_5()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.surface)
-                    .shadow_lg()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(colors.text)
-                            .child("Create new task"),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(colors.text_muted)
-                            .child(
-                                "Type the name of a program, folder, document, or Internet resource, and Windows will open it for you.",
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("run-task-input")
-                            .track_focus(&self.modal_focus)
-                            .flex()
-                            .items_center()
-                            .h(px(32.0))
-                            .w_full()
-                            .px_3()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(colors.accent)
-                            .bg(colors.container)
-                            .text_sm()
-                            .text_color(if has_input {
-                                colors.text
-                            } else {
-                                colors.text_muted
-                            })
-                            .on_key_down(cx.listener(Self::on_modal_key_down))
-                            .child(if has_input {
-                                input.clone()
-                            } else {
-                                "Type a program, folder, document, or URL".to_string()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                dialog_button("run-cancel", "Cancel", false, &colors).on_click(
-                                    cx.listener(|this, _, window, cx| this.close_modal(window, cx)),
-                                ),
-                            )
-                            .child(
-                                dialog_button("run-confirm", "OK", true, &colors).on_click(
-                                    cx.listener(|this, _, window, cx| this.confirm_modal(window, cx)),
-                                ),
-                            ),
-                    );
-                root = root.child(modal_layer(card));
-            }
-        }
-
-        let _ = selected_row;
-        root
-    }
-}
-
-fn modal_layer(card: Stateful<Div>) -> Stateful<Div> {
-    div()
-        .id("modal-layer")
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(card)
-}
-
-fn toolbar_button(
-    id: &'static str,
-    label: &'static str,
-    enabled: bool,
-    colors: &Colors,
-) -> Stateful<Div> {
-    let hover_background = colors.surface_hover;
-    let border = colors.border;
-    let text = colors.text;
-    let disabled_text = colors.disabled;
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .h(px(30.0))
-        .px_3()
-        .rounded_md()
-        .border_1()
-        .border_color(border)
-        .bg(colors.surface)
-        .text_sm()
-        .text_color(if enabled { text } else { disabled_text })
-        .when(enabled, |element| {
-            element
-                .cursor_pointer()
-                .hover(move |style| style.bg(hover_background))
-        })
-        .when(!enabled, |element| element.opacity(0.55))
-        .child(label)
-}
-
-fn dialog_button(
-    id: &'static str,
-    label: &'static str,
-    primary: bool,
-    colors: &Colors,
-) -> Stateful<Div> {
-    let hover_background = if primary {
-        colors.accent_hover
-    } else {
-        colors.surface_hover
-    };
-    let background = if primary {
-        colors.accent
-    } else {
-        colors.surface
-    };
-    let text_color = if primary {
-        colors.selected_text
-    } else {
-        colors.text
-    };
-    let border = if primary {
-        colors.accent
-    } else {
-        colors.border
-    };
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .h(px(30.0))
-        .px_4()
-        .rounded_md()
-        .border_1()
-        .border_color(border)
-        .bg(background)
-        .text_sm()
-        .text_color(text_color)
-        .cursor_pointer()
-        .hover(move |style| style.bg(hover_background))
-        .child(label)
-}
-
-fn context_item(
-    id: &'static str,
-    label: &'static str,
-    enabled: bool,
-    colors: &Colors,
-) -> Stateful<Div> {
-    let hover_background = colors.surface_hover;
-    let text = colors.text;
-    let disabled = colors.disabled;
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .h(px(30.0))
-        .w_full()
-        .px_3()
-        .text_sm()
-        .text_color(if enabled { text } else { disabled })
-        .when(enabled, |element| {
-            element
-                .cursor_pointer()
-                .hover(move |style| style.bg(hover_background))
-        })
-        .when(!enabled, |element| element.opacity(0.5))
-        .child(label)
-}
-
-fn render_flat_row(
-    index: usize,
-    row: &FlatRow,
-    selected: bool,
-    colors: Colors,
-    entity: Entity<TaskManagerApp>,
-) -> Stateful<Div> {
-    match &row.kind {
-        FlatRowKind::Section { title } => div()
-            .id(("section-row", index))
-            .flex()
-            .items_center()
-            .h(ROW_HEIGHT)
-            .w_full()
-            .px_3()
-            .bg(colors.container)
-            .border_b_1()
-            .border_color(colors.border)
-            .text_sm()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(colors.text)
-            .child(title.clone()),
-        FlatRowKind::Process(data) => {
-            let key = data.process.key;
-            let group_root = data.group_root;
-            let selected_background = colors.surface_hover;
-            let hover_background = colors.surface_hover;
-            let border_color = colors.border;
-            let text_color = colors.text;
-            let muted_color = colors.text_muted;
-            let accent_color = colors.accent;
-
-            let display_name = if data.is_root && data.has_children {
-                format!("{} ({})", data.process.name, data.group_size)
+        menu_append(menu, "End task", CMD_END_TASK, true);
+        let all_efficiency = data.targets.iter().all(|target| target.efficiency_mode);
+        menu_append(
+            menu,
+            if all_efficiency {
+                "Turn off efficiency mode"
             } else {
-                data.process.name.clone()
-            };
-            let chevron = if data.is_root && data.has_children {
-                if data.expanded { "▾" } else { "▸" }
-            } else {
-                ""
-            };
-
-            let can_toggle = data.is_root && data.has_children;
-            let toggle_entity = entity.clone();
-            let chevron_el = div()
-                .id(("toggle-row", index))
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(16.0))
-                .flex_shrink_0()
-                .text_color(muted_color)
-                .when(can_toggle, move |element| {
-                    element
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            toggle_entity.update(cx, |this, cx| {
-                                this.toggle_group(group_root, cx);
-                            });
-                        })
-                })
-                .child(chevron);
-
-            let name_text = div()
-                .whitespace_nowrap()
-                .truncate()
-                .text_color(text_color)
-                .child(display_name);
-
-            let left_entity = entity.clone();
-            let right_entity = entity.clone();
-
-            let status = if data.process.efficiency_mode {
                 "Efficiency mode"
-            } else {
-                ""
-            };
-            let publisher = data.process.publisher.as_deref().unwrap_or("—");
+            },
+            CMD_EFFICIENCY,
+            true,
+        );
+        menu_separator(menu);
+        menu_append(
+            menu,
+            "Open file location",
+            CMD_OPEN_LOCATION,
+            data.process.executable_path.is_some(),
+        );
+        menu_append(menu, "Copy details", CMD_COPY_DETAILS, true);
 
-            div()
-                .id(("process-row", index))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .h(ROW_HEIGHT)
-                .w_full()
-                .px_2()
-                .border_b_1()
-                .border_color(border_color)
-                .when(selected, |element| element.bg(selected_background))
-                .when(!selected, |element| {
-                    element.hover(move |style| style.bg(hover_background))
-                })
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    left_entity.update(cx, |this, cx| this.select_row(key, cx));
-                })
-                .on_mouse_down(
-                    MouseButton::Right,
-                    move |event: &MouseDownEvent, window: &mut Window, cx: &mut App| {
-                        right_entity.update(cx, |this, cx| {
-                            this.open_context_menu(key, event.position, window, cx);
-                        });
-                    },
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .when(selected, |element| element.text_color(accent_color))
-                        .child(chevron_el)
-                        .child(
-                            div()
-                                .pl(px(if data.depth > 0 { 22.0 } else { 0.0 }))
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .when(data.depth > 0, |element| {
-                                    element.font_weight(FontWeight::NORMAL)
-                                })
-                                .child(name_text),
-                        ),
-                )
-                .child(div_cell(status.into(), COL_STATUS, text_color))
-                .child(div_cell(
-                    publisher.to_string().into(),
-                    COL_PUBLISHER,
-                    muted_color,
-                ))
-                .child(numeric_cell(
-                    format!("{}%", format_percent(data.process.cpu_percent)).into(),
-                    COL_CPU,
-                    text_color,
-                ))
-                .child(numeric_cell(
-                    format_bytes(data.process.working_set_bytes).into(),
-                    COL_MEMORY,
-                    text_color,
-                ))
-                .child(numeric_cell(
-                    format_disk_rate(data.process.disk_bytes_per_sec).into(),
-                    COL_DISK,
-                    text_color,
-                ))
-                .child(numeric_cell(
-                    format_network_rate(data.process.network_megabits_per_sec).into(),
-                    COL_NETWORK,
-                    text_color,
-                ))
-                .child(numeric_cell(
-                    format_gpu_percent(data.process.gpu_percent).into(),
-                    COL_GPU,
-                    text_color,
-                ))
+        let command = unsafe {
+            TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN,
+                point.x,
+                point.y,
+                None,
+                self.hwnd,
+                None,
+            )
         }
+        .0 as usize;
+        unsafe {
+            let _ = DestroyMenu(menu);
+        }
+
+        match command {
+            CMD_EXPAND => {
+                let root = data.group_root;
+                self.selected = Some(data.process.key);
+                if !self.expanded.remove(&root) {
+                    self.expanded.insert(root);
+                }
+                self.rebuild_rows();
+                self.sync_list();
+                self.sync_buttons();
+            }
+            CMD_END_TASK => self.request_end_selected(),
+            CMD_EFFICIENCY => self.toggle_selected_efficiency(),
+            CMD_OPEN_LOCATION => {
+                if let Some(path) = data.process.executable_path {
+                    self.send_command(AppCommand::OpenFileLocation {
+                        display_name: data.process.name,
+                        path,
+                    });
+                }
+            }
+            CMD_COPY_DETAILS => {
+                let details = process_details(&data.process);
+                if copy_to_clipboard(self.hwnd, &details) {
+                    // Successful copy is silent, like native Task Manager.
+                } else {
+                    show_message(
+                        self.hwnd,
+                        "Could not copy process details to the clipboard.",
+                        "Oxet Task Manager",
+                        MB_OK | MB_ICONERROR,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_control(
+    class: &str,
+    text: &str,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    parent: HWND,
+    id: usize,
+    instance: HINSTANCE,
+) -> HWND {
+    let class = wide!(class);
+    let text = wide!(text);
+    unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class.as_ptr()),
+            PCWSTR(text.as_ptr()),
+            WINDOW_STYLE(style),
+            x,
+            y,
+            width,
+            height,
+            Some(parent),
+            Some(HMENU(id as *mut c_void)),
+            Some(instance),
+            None,
+        )
+        .unwrap_or_default()
+    }
+}
+
+fn set_font(control: HWND, font: HGDIOBJ) {
+    send(control, WM_SETFONT, font.0 as usize, 1);
+}
+
+fn insert_column(list: HWND, index: i32, text: &str, width: i32, format: LVCOLUMNW_FORMAT) {
+    let mut text = wide!(text);
+    let column = LVCOLUMNW {
+        mask: LVCOLUMNW_MASK(LVCF_TEXT.0 | LVCF_WIDTH.0 | LVCF_FMT.0 | LVCF_SUBITEM.0),
+        fmt: format,
+        cx: width,
+        pszText: PWSTR(text.as_mut_ptr()),
+        iSubItem: index,
+        ..Default::default()
+    };
+    send(
+        list,
+        LVM_INSERTCOLUMNW,
+        index as usize,
+        &column as *const LVCOLUMNW as isize,
+    );
+}
+
+fn layout_children(hwnd: HWND) {
+    STATE.with(|cell| {
+        let borrow = cell.borrow();
+        let Some(state) = borrow.as_ref() else {
+            return;
+        };
+        let mut rect = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut rect);
+        }
+        let width = (rect.right - rect.left).max(800);
+        let height = (rect.bottom - rect.top).max(400);
+        unsafe {
+            let _ = MoveWindow(state.title, 14, 10, 110, 28, true);
+            let buttons_w = 112 + 8 + 88 + 8 + 128;
+            let buttons_x = (width - 14 - buttons_w).max(400);
+            let _ = MoveWindow(
+                state.efficiency_button,
+                buttons_x + 112 + 8 + 88 + 8,
+                10,
+                128,
+                28,
+                true,
+            );
+            let _ = MoveWindow(state.end_button, buttons_x + 112 + 8, 10, 88, 28, true);
+            let _ = MoveWindow(state.run_button, buttons_x, 10, 112, 28, true);
+            let search_w = 360.min((buttons_x - 230).max(160));
+            let _ = MoveWindow(state.search, 132, 10, search_w, 26, true);
+            let _ = MoveWindow(state.list, 12, 48, width - 24, height - 60, true);
+        }
+    });
+}
+
+fn send(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> LRESULT {
+    unsafe { SendMessageW(hwnd, msg, Some(WPARAM(wparam)), Some(LPARAM(lparam))) }
+}
+
+fn get_window_text(hwnd: HWND) -> String {
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buffer = vec![0u16; len as usize + 1];
+    let copied = unsafe { GetWindowTextW(hwnd, &mut buffer) };
+    if copied <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buffer[..copied as usize])
+}
+
+fn menu_append(menu: HMENU, label: &str, id: usize, enabled: bool) {
+    let text = wide!(label);
+    let mut flags = MF_STRING;
+    if !enabled {
+        flags |= MF_GRAYED;
+    }
+    unsafe {
+        let _ = AppendMenuW(menu, MENU_ITEM_FLAGS(flags), id, PCWSTR(text.as_ptr()));
+    }
+}
+
+fn menu_separator(menu: HMENU) {
+    unsafe {
+        let _ = AppendMenuW(menu, MENU_ITEM_FLAGS(MF_SEPARATOR), 0, PCWSTR::null());
+    }
+}
+
+fn show_message(hwnd: HWND, message: &str, title: &str, flags: u32) {
+    let message = wide!(message);
+    let title = wide!(title);
+    unsafe {
+        let _ = MessageBoxW(
+            Some(hwnd),
+            PCWSTR(message.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MESSAGEBOX_STYLE(flags),
+        );
     }
 }
 
@@ -1500,7 +1277,7 @@ fn matches_query(process: &ProcessSnapshot, query: &str) -> bool {
 
 fn process_details(process: &ProcessSnapshot) -> String {
     format!(
-        "{} (PID {})\nPublisher: {}\nStatus: {}\nCPU: {}%\nMemory: {}\nDisk: {}\nNetwork: {}\nGPU: {}\nPath: {}",
+        "{} (PID {})\r\nPublisher: {}\r\nStatus: {}\r\nCPU: {}%\r\nMemory: {}\r\nDisk: {}\r\nNetwork: {}\r\nGPU: {}\r\nPath: {}",
         process.name,
         process.key.pid,
         process.publisher.as_deref().unwrap_or("—"),
@@ -1518,100 +1295,28 @@ fn process_details(process: &ProcessSnapshot) -> String {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn text_header(
-    id: &'static str,
-    label: &'static str,
-    column: ProcessSortColumn,
-    width: Pixels,
-    sort: ProcessSort,
-    colors: &Colors,
-    cx: &mut Context<TaskManagerApp>,
-) -> Stateful<Div> {
-    let hover_color = colors.text;
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .w(width)
-        .flex_shrink_0()
-        .cursor_pointer()
-        .hover(move |style| style.text_color(hover_color))
-        .on_click(cx.listener(move |this, _, _, cx| this.toggle_sort(column, cx)))
-        .child(header_label(label, sort, column))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn metric_header(
-    id: &'static str,
-    total: String,
-    label: &'static str,
-    column: ProcessSortColumn,
-    width: Pixels,
-    sort: ProcessSort,
-    colors: &Colors,
-    cx: &mut Context<TaskManagerApp>,
-) -> Stateful<Div> {
-    let hover_color = colors.text;
-    let label_color = colors.text_muted;
-    div()
-        .id(id)
-        .flex()
-        .flex_col()
-        .items_end()
-        .justify_center()
-        .gap_0p5()
-        .w(width)
-        .flex_shrink_0()
-        .cursor_pointer()
-        .hover(move |style| style.text_color(hover_color))
-        .on_click(cx.listener(move |this, _, _, cx| this.toggle_sort(column, cx)))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(colors.text)
-                .child(total),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(label_color)
-                .child(header_label(label, sort, column)),
-        )
-}
-
-fn header_label(title: &str, sort: ProcessSort, column: ProcessSortColumn) -> String {
-    let indicator = if sort.column == column {
-        match sort.direction {
-            SortDirection::Ascending => " ↑",
-            SortDirection::Descending => " ↓",
+fn copy_to_clipboard(hwnd: HWND, text: &str) -> bool {
+    let data: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = data.len() * size_of::<u16>();
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return false;
         }
-    } else {
-        ""
-    };
-    format!("{title}{indicator}")
-}
-
-fn div_cell(value: SharedString, width: Pixels, color: Rgba) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .w(width)
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .truncate()
-        .text_color(color)
-        .child(value)
-}
-
-fn numeric_cell(value: SharedString, width: Pixels, color: Rgba) -> impl IntoElement {
-    div()
-        .flex()
-        .justify_end()
-        .w(width)
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .text_color(color)
-        .child(value)
+        let _ = EmptyClipboard();
+        let Ok(handle) = GlobalAlloc(GMEM_MOVEABLE, bytes) else {
+            let _ = CloseClipboard();
+            return false;
+        };
+        let pointer = GlobalLock(handle);
+        if pointer.is_null() {
+            let _ = CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(data.as_ptr() as *const u8, pointer as *mut u8, bytes);
+        let _ = GlobalUnlock(handle);
+        // CF_UNICODETEXT = 13.
+        let success = SetClipboardData(13, Some(HANDLE(handle.0))).is_ok();
+        let _ = CloseClipboard();
+        success
+    }
 }
