@@ -1,0 +1,22 @@
+[package]
+name = "tm-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "oxet-task-manager"
+path = "src/main.rs"
+
+[dependencies]
+env_logger.workspace = true
+flume.workspace = true
+log.workspace = true
+tm-core.workspace = true
+tm-ui.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+tm-win.workspace = true

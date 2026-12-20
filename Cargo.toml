@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/tm-core",
+    "crates/tm-win",
+    "crates/tm-ui",
+    "crates/tm-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Oxet-Team/oxet-task-manager"
+authors = ["Oxet Team"]
+
+[workspace.dependencies]
+tm-core = { path = "crates/tm-core" }
+tm-win = { path = "crates/tm-win" }
+tm-ui = { path = "crates/tm-ui" }
+
+env_logger = "0.11"
+flume = "0.12"
+log = "0.4"
+thiserror = "2"
+wgpui = "=0.4.1"
+windows = "0.62.2"
+
+[profile.dev.package.wgpui]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

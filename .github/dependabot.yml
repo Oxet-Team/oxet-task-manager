@@ -1,0 +1,24 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      rust-dependencies:
+        patterns:
+          - "*"
+    ignore:
+      # WGPUI is pinned deliberately; review upgrades manually against the
+      # accessibility and resource-budget gates in ADR 0001.
+      - dependency-name: wgpui
+      - dependency-name: wgpui_derive
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns:
+          - "*"
