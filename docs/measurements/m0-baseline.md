@@ -81,3 +81,18 @@ Notes:
 - The WGPUI process was measured with GPU dedicated 187.8 MB + shared 99.2 MB; the native UI uses GDI/ComCtl32 and was not GPU-counter profiled.
 - Idle CPU for the native build, low-end/VM/RDP behavior, and UI Automation/Narrator checks still need to be measured.
 - The table's Memory column still displays full working set; switching it to private working set is a pending metric fix.
+
+## Update 2026-12-21: dark Task Manager-style theme
+
+After adding the dark DWM title bar, custom-drawn two-line header, owner-drawn virtual ListView rows, owner-drawn rounded buttons, and custom search border, the release build measured:
+
+| Metric | Native light | Native dark |
+|---|---|---|
+| Working set | 24.3 MB | **22.1 MB** |
+| Working set – Private | 7.3 MB | **7.3 MB** |
+| Private commit | 8.3 MB | **8.3 MB** |
+| Threads | 9 | **9** |
+| Handles | 294 | **269** |
+| Executable | 1.66 MB | **1.67 MB** |
+
+The dark visual layer added no measurable memory cost.

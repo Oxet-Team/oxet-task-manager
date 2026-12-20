@@ -19,10 +19,16 @@ use tm_core::{
     format_disk_rate, format_gpu_percent, format_network_rate, format_percent,
     format_percent_header,
 };
-use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, DEFAULT_GUI_FONT, DeleteObject, FONT_CHARSET, FONT_CLIP_PRECISION,
-    FONT_OUTPUT_PRECISION, FONT_QUALITY, GetStockObject, HFONT, HGDIOBJ,
+    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FONT_CHARSET,
+    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, FillRect, HBRUSH, HDC, HFONT,
+    HGDIOBJ, HPEN, InvalidateRect, PAINTSTRUCT, PS_SOLID, RestoreDC, RoundRect, SaveDC,
+    SelectObject, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT, UpdateWindow,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -30,14 +36,18 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::UI::Controls::{
-    ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LIST_VIEW_ITEM_STATE_FLAGS,
+    CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW, CDRF_SKIPDEFAULT,
+    DRAWITEMSTRUCT, HIMAGELIST, ICC_LISTVIEW_CLASSES, ILC_COLOR32, INITCOMMONCONTROLSEX,
+    ImageList_Create, ImageList_Destroy, InitCommonControlsEx, LIST_VIEW_ITEM_STATE_FLAGS,
     LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW,
     LVCOLUMNW_FORMAT, LVCOLUMNW_MASK, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_GETNEXTITEM,
-    LVM_INSERTCOLUMNW, LVM_SETCOLUMNW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMCOUNT,
-    LVM_SETITEMSTATE, LVN_COLUMNCLICK, LVN_GETDISPINFOW, LVN_ITEMCHANGED, LVN_KEYDOWN,
-    LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP, LVS_OWNERDATA,
-    LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, NM_CLICK, NM_DBLCLK, NM_RCLICK, NMHDR,
-    NMITEMACTIVATE, NMLISTVIEW, NMLVDISPINFOW, NMLVKEYDOWN,
+    LVM_INSERTCOLUMNW, LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
+    LVM_SETIMAGELIST, LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
+    LVN_COLUMNCLICK, LVN_GETDISPINFOW, LVN_ITEMCHANGED, LVN_KEYDOWN, LVNI_SELECTED,
+    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP, LVS_NOCOLUMNHEADER, LVS_OWNERDATA,
+    LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, LVSIL_SMALL, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK,
+    NM_RCLICK, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVKEYDOWN,
+    SetWindowTheme,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -76,10 +86,44 @@ const IDYES: i32 = 6;
 // Window messages.
 const WM_DESTROY: u32 = 0x0002;
 const WM_SIZE: u32 = 0x0005;
+const WM_PAINT: u32 = 0x000F;
+const WM_ERASEBKGND: u32 = 0x0014;
+const WM_DRAWITEM: u32 = 0x002B;
 const WM_COMMAND: u32 = 0x0111;
 const WM_NOTIFY: u32 = 0x004E;
 const WM_TIMER: u32 = 0x0113;
 const WM_SETFONT: u32 = 0x0030;
+const WM_CTLCOLOREDIT: u32 = 0x0133;
+const WM_CTLCOLORSTATIC: u32 = 0x0138;
+const WM_LBUTTONDOWN: u32 = 0x0201;
+
+// Owner-draw button states.
+const ODS_SELECTED: u32 = 0x0001;
+const ODS_DISABLED: u32 = 0x0004;
+
+// Dark theme palette (COLORREF is 0x00BBGGRR).
+const C_BG: COLORREF = COLORREF(0x001C1C1C);
+const C_TABLE_BG: COLORREF = COLORREF(0x001A1A1A);
+const C_HEADER_BG: COLORREF = COLORREF(0x00242424);
+const C_SECTION_BG: COLORREF = COLORREF(0x00222222);
+const C_SELECTED_BG: COLORREF = COLORREF(0x00633D2B);
+const C_TEXT: COLORREF = COLORREF(0x00F0F0F0);
+const C_MUTED: COLORREF = COLORREF(0x00B8B8B8);
+const C_DIM: COLORREF = COLORREF(0x008E8E8E);
+const C_ACCENT: COLORREF = COLORREF(0x00FFC24C);
+const C_GREEN: COLORREF = COLORREF(0x008FD87B);
+const C_BUTTON_BG: COLORREF = COLORREF(0x002B2B2B);
+const C_BUTTON_DISABLED: COLORREF = COLORREF(0x00232323);
+const C_BUTTON_PRESSED: COLORREF = COLORREF(0x00363636);
+const C_BORDER: COLORREF = COLORREF(0x00363636);
+const C_SEARCH_BG: COLORREF = COLORREF(0x00282828);
+const C_SEPARATOR: COLORREF = COLORREF(0x002A2A2A);
+
+// Fixed column widths; Name takes the remaining width.
+const COLUMN_WIDTHS: [i32; 8] = [0, 124, 170, 76, 88, 88, 88, 66];
+
+const CDDS_PREPAINT_STAGE: u32 = CDDS_PREPAINT.0;
+const CDDS_ITEMPREPAINT_STAGE: u32 = CDDS_ITEMPREPAINT.0;
 
 // Control messages.
 const EM_SETCUEBANNER: u32 = 0x1501;
@@ -89,9 +133,8 @@ const EN_CHANGE: u16 = 0x0300;
 const WS_CHILD: u32 = 0x4000_0000;
 const WS_VISIBLE: u32 = 0x1000_0000;
 const WS_TABSTOP: u32 = 0x0001_0000;
-const WS_BORDER: u32 = 0x0080_0000;
 const ES_AUTOHSCROLL: u32 = 0x0080;
-const BS_PUSHBUTTON: u32 = 0x0000_0000;
+const BS_OWNERDRAW: u32 = 0x0000_000B;
 const SS_LEFT: u32 = 0x0000_0000;
 
 // Menu flags.
@@ -148,9 +191,7 @@ pub fn run(
             hInstance: instance,
             hIcon: Default::default(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(
-                (windows::Win32::Graphics::Gdi::COLOR_WINDOW.0 + 1) as isize as *mut c_void,
-            ),
+            hbrBackground: HBRUSH(std::ptr::null_mut()),
             lpszMenuName: PCWSTR::null(),
             lpszClassName: PCWSTR(class_name.as_ptr()),
             hIconSm: Default::default(),
@@ -191,13 +232,29 @@ pub fn run(
             Err(_) => return,
         };
 
+        // Dark Windows 11 title bar and rounded corners.
+        let dark = 1i32;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(20),
+            &dark as *const i32 as *const c_void,
+            size_of::<i32>() as u32,
+        );
+        let corners = 2i32;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWINDOWATTRIBUTE(33),
+            &corners as *const i32 as *const c_void,
+            size_of::<i32>() as u32,
+        );
+
         let state = UiState::new(hwnd, instance, snapshots, commands, action_results);
         STATE.with(|cell| *cell.borrow_mut() = Some(state));
 
         layout_children(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
-        let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
+        let _ = UpdateWindow(hwnd);
 
         let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -337,7 +394,28 @@ struct UiState {
     end_button: HWND,
     efficiency_button: HWND,
     title: HWND,
-    title_font: HFONT,
+    image_list: HIMAGELIST,
+    brush_bg: HBRUSH,
+    brush_table: HBRUSH,
+    brush_header: HBRUSH,
+    brush_section: HBRUSH,
+    brush_selected: HBRUSH,
+    brush_button: HBRUSH,
+    brush_button_disabled: HBRUSH,
+    brush_button_pressed: HBRUSH,
+    brush_search: HBRUSH,
+    pen_border: HPEN,
+    pen_separator: HPEN,
+    font_title: HFONT,
+    font_cell: HFONT,
+    font_bold: HFONT,
+    font_header_value: HFONT,
+    font_header_label: HFONT,
+    font_button: HFONT,
+    col_widths: [i32; Column::COUNT],
+    header_rect: RECT,
+    search_rect: RECT,
+    list_width: i32,
     snapshots: Receiver<Snapshot>,
     commands: Sender<AppCommand>,
     results: Receiver<ActionResult>,
@@ -350,6 +428,39 @@ struct UiState {
     search_query: String,
 }
 
+impl Drop for UiState {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ImageList_Destroy(Some(self.image_list));
+            for font in [
+                self.font_title,
+                self.font_cell,
+                self.font_bold,
+                self.font_header_value,
+                self.font_header_label,
+                self.font_button,
+            ] {
+                let _ = DeleteObject(HGDIOBJ(font.0));
+            }
+            for brush in [
+                self.brush_bg,
+                self.brush_table,
+                self.brush_header,
+                self.brush_section,
+                self.brush_selected,
+                self.brush_button,
+                self.brush_button_disabled,
+                self.brush_button_pressed,
+                self.brush_search,
+            ] {
+                let _ = DeleteObject(HGDIOBJ(brush.0));
+            }
+            let _ = DeleteObject(HGDIOBJ(self.pen_border.0));
+            let _ = DeleteObject(HGDIOBJ(self.pen_separator.0));
+        }
+    }
+}
+
 impl UiState {
     fn new(
         hwnd: HWND,
@@ -358,35 +469,33 @@ impl UiState {
         commands: Sender<AppCommand>,
         results: Receiver<ActionResult>,
     ) -> Self {
-        let default_font = unsafe { GetStockObject(DEFAULT_GUI_FONT) };
-        let title_font_name = wide!("Segoe UI");
-        let title_font = unsafe {
-            CreateFontW(
-                -18,
-                0,
-                0,
-                0,
-                700,
-                0,
-                0,
-                0,
-                FONT_CHARSET(1),
-                FONT_OUTPUT_PRECISION(0),
-                FONT_CLIP_PRECISION(0),
-                FONT_QUALITY(5),
-                0,
-                PCWSTR(title_font_name.as_ptr()),
-            )
-        };
+        let font_title = make_font(-28, 600);
+        let font_cell = make_font(-14, 400);
+        let font_bold = make_font(-14, 600);
+        let font_header_value = make_font(-15, 600);
+        let font_header_label = make_font(-12, 400);
+        let font_button = make_font(-14, 600);
+
+        let brush_bg = make_brush(C_BG);
+        let brush_table = make_brush(C_TABLE_BG);
+        let brush_header = make_brush(C_HEADER_BG);
+        let brush_section = make_brush(C_SECTION_BG);
+        let brush_selected = make_brush(C_SELECTED_BG);
+        let brush_button = make_brush(C_BUTTON_BG);
+        let brush_button_disabled = make_brush(C_BUTTON_DISABLED);
+        let brush_button_pressed = make_brush(C_BUTTON_PRESSED);
+        let brush_search = make_brush(C_SEARCH_BG);
+        let pen_border = make_pen(C_BORDER);
+        let pen_separator = make_pen(C_SEPARATOR);
 
         let title = create_control(
             "STATIC",
             "Processes",
             WS_CHILD | WS_VISIBLE | SS_LEFT,
+            20,
             12,
-            10,
-            110,
-            28,
+            140,
+            34,
             hwnd,
             IDC_TITLE,
             instance,
@@ -394,9 +503,9 @@ impl UiState {
         let search = create_control(
             "EDIT",
             "",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
             250,
-            10,
+            14,
             360,
             26,
             hwnd,
@@ -406,11 +515,11 @@ impl UiState {
         let run_button = create_control(
             "BUTTON",
             "Run new task",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
             800,
-            10,
-            110,
-            28,
+            12,
+            124,
+            30,
             hwnd,
             IDC_RUN_TASK,
             instance,
@@ -418,11 +527,11 @@ impl UiState {
         let end_button = create_control(
             "BUTTON",
             "End task",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-            916,
-            10,
-            86,
-            28,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            920,
+            12,
+            96,
+            30,
             hwnd,
             IDC_END_TASK,
             instance,
@@ -430,11 +539,11 @@ impl UiState {
         let efficiency_button = create_control(
             "BUTTON",
             "Efficiency mode",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-            1008,
-            10,
-            120,
-            28,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+            1020,
+            12,
+            136,
+            30,
             hwnd,
             IDC_EFFICIENCY,
             instance,
@@ -443,17 +552,17 @@ impl UiState {
         let list_style = WS_CHILD
             | WS_VISIBLE
             | WS_TABSTOP
-            | WS_BORDER
             | LVS_REPORT
             | LVS_SINGLESEL
             | LVS_SHOWSELALWAYS
-            | LVS_OWNERDATA;
+            | LVS_OWNERDATA
+            | LVS_NOCOLUMNHEADER;
         let list = create_control(
             "SysListView32",
             "",
             list_style,
-            12,
-            48,
+            16,
+            100,
             1000,
             500,
             hwnd,
@@ -461,38 +570,61 @@ impl UiState {
             instance,
         );
 
-        for control in [title, search, run_button, end_button, efficiency_button] {
-            set_font(control, default_font);
+        set_font(search, HGDIOBJ(font_cell.0));
+        set_font(list, HGDIOBJ(font_cell.0));
+        set_font(title, HGDIOBJ(font_title.0));
+
+        // Dark theme for native controls where Windows supports it.
+        let dark_cfd = wide!("DarkMode_CFD");
+        let dark_explorer = wide!("DarkMode_Explorer");
+        unsafe {
+            let _ = SetWindowTheme(search, PCWSTR(dark_cfd.as_ptr()), None);
+            let _ = SetWindowTheme(list, PCWSTR(dark_explorer.as_ptr()), None);
         }
-        set_font(list, default_font);
-        set_font(title, HGDIOBJ(title_font.0));
 
         // Search cue banner.
         let cue = wide!("Type a name, publisher, or PID to search");
-        send(search, EM_SETCUEBANNER, 0, cue.as_ptr() as isize);
+        send(search, EM_SETCUEBANNER, 1, cue.as_ptr() as isize);
+        // EM_SETMARGINS: 10 px horizontal padding on both sides.
+        send(search, 0x00D3, 0, (10 | (10 << 16)) as isize);
 
-        // Extended ListView styles.
+        // Extended ListView styles and dark palette.
         send(
             list,
             LVM_SETEXTENDEDLISTVIEWSTYLE,
             0,
             EXT_LIST_STYLE as isize,
         );
-        let columns: [(&str, i32, LVCOLUMNW_FORMAT); Column::COUNT] = [
-            ("Name", 380, LVCFMT_LEFT),
-            ("Status", 125, LVCFMT_LEFT),
-            ("Publisher", 170, LVCFMT_LEFT),
-            ("CPU", 85, LVCFMT_RIGHT),
-            ("Memory", 95, LVCFMT_RIGHT),
-            ("Disk", 95, LVCFMT_RIGHT),
-            ("Network", 95, LVCFMT_RIGHT),
-            ("GPU", 65, LVCFMT_RIGHT),
-        ];
-        for (index, (text, width, format)) in columns.iter().enumerate() {
-            insert_column(list, index as i32, text, *width, *format);
+        send(list, LVM_SETBKCOLOR, 0, C_TABLE_BG.0 as isize);
+        send(list, LVM_SETTEXTBKCOLOR, 0, C_TABLE_BG.0 as isize);
+        send(list, LVM_SETTEXTCOLOR, 0, C_TEXT.0 as isize);
+
+        // Row height comes from the small image list height.
+        let image_list = unsafe { ImageList_Create(1, 32, ILC_COLOR32, 1, 0) };
+        send(
+            list,
+            LVM_SETIMAGELIST,
+            LVSIL_SMALL as usize,
+            image_list.0 as isize,
+        );
+
+        // Columns exist for hit-testing/scroll geometry; the header is drawn by us.
+        for (index, width) in COLUMN_WIDTHS.iter().enumerate() {
+            let format = if index >= 3 {
+                LVCFMT_RIGHT
+            } else {
+                LVCFMT_LEFT
+            };
+            insert_column(
+                list,
+                index as i32,
+                "",
+                if *width == 0 { 400 } else { *width },
+                format,
+            );
         }
 
-        let mut state = Self {
+        let state = Self {
             hwnd,
             list,
             search,
@@ -500,7 +632,28 @@ impl UiState {
             end_button,
             efficiency_button,
             title,
-            title_font,
+            image_list,
+            brush_bg,
+            brush_table,
+            brush_header,
+            brush_section,
+            brush_selected,
+            brush_button,
+            brush_button_disabled,
+            brush_button_pressed,
+            brush_search,
+            pen_border,
+            pen_separator,
+            font_title,
+            font_cell,
+            font_bold,
+            font_header_value,
+            font_header_label,
+            font_button,
+            col_widths: COLUMN_WIDTHS,
+            header_rect: RECT::default(),
+            search_rect: RECT::default(),
+            list_width: 1000,
             snapshots,
             commands,
             results,
@@ -512,7 +665,6 @@ impl UiState {
             selected: None,
             search_query: String::new(),
         };
-        let _ = &mut state;
         state.sync_buttons();
         unsafe {
             SetTimer(Some(hwnd), TIMER_POLL, 120, None);
@@ -523,7 +675,51 @@ impl UiState {
     fn handle_message(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         match msg {
             WM_SIZE => {
-                layout_children(hwnd);
+                self.layout(hwnd);
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => {
+                let hdc = HDC(wparam.0 as *mut c_void);
+                let mut rect = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(hwnd, &mut rect);
+                    FillRect(hdc, &rect, self.brush_bg);
+                }
+                LRESULT(1)
+            }
+            WM_PAINT => {
+                let mut paint = PAINTSTRUCT::default();
+                let hdc = unsafe { BeginPaint(hwnd, &mut paint) };
+                self.paint_main(hdc);
+                unsafe {
+                    let _ = EndPaint(hwnd, &paint);
+                }
+                LRESULT(0)
+            }
+            WM_CTLCOLORSTATIC => {
+                let hdc = HDC(wparam.0 as *mut c_void);
+                unsafe {
+                    SetTextColor(hdc, C_TEXT);
+                    SetBkColor(hdc, C_BG);
+                    SetBkMode(hdc, TRANSPARENT);
+                }
+                LRESULT(self.brush_bg.0 as isize)
+            }
+            WM_CTLCOLOREDIT => {
+                let hdc = HDC(wparam.0 as *mut c_void);
+                unsafe {
+                    SetTextColor(hdc, C_TEXT);
+                    SetBkColor(hdc, C_SEARCH_BG);
+                }
+                LRESULT(self.brush_search.0 as isize)
+            }
+            WM_DRAWITEM => {
+                let item = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
+                self.draw_button(item);
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                self.on_header_click(lparam);
                 LRESULT(0)
             }
             WM_TIMER if wparam.0 == TIMER_POLL => {
@@ -550,10 +746,7 @@ impl UiState {
             }
             WM_NOTIFY => self.handle_notify(hwnd, lparam),
             WM_DESTROY => {
-                unsafe {
-                    let _ = DeleteObject(HGDIOBJ(self.title_font.0));
-                    PostQuitMessage(0);
-                }
+                unsafe { PostQuitMessage(0) };
                 LRESULT(0)
             }
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -702,73 +895,15 @@ impl UiState {
             );
         }
 
-        self.update_headers();
+        self.redraw_header();
         unsafe {
-            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.list), None, false);
+            let _ = InvalidateRect(Some(self.list), None, false);
         }
     }
 
-    fn update_headers(&self) {
-        let (cpu, memory, disk, network, gpu) = match &self.snapshot {
-            Some(snapshot) => {
-                let system = &snapshot.system;
-                (
-                    Some(system.cpu_percent),
-                    Some(system.memory_used_percent()),
-                    system.disk_busy_percent,
-                    system.network_percent,
-                    system.gpu_percent,
-                )
-            }
-            None => (None, None, None, None, None),
-        };
-        let arrow = |column: Column| -> &'static str {
-            let Some(sort_column) = column.sort_column() else {
-                return "";
-            };
-            if self.sort.column != sort_column {
-                return "";
-            }
-            match self.sort.direction {
-                SortDirection::Ascending => " ↑",
-                SortDirection::Descending => " ↓",
-            }
-        };
-        let labels = [
-            format!("Name{}", arrow(Column::Name)),
-            format!("Status{}", arrow(Column::Status)),
-            format!("Publisher{}", arrow(Column::Publisher)),
-            format!("CPU {}{}", format_percent_header(cpu), arrow(Column::Cpu)),
-            format!(
-                "Memory {}{}",
-                format_percent_header(memory),
-                arrow(Column::Memory)
-            ),
-            format!(
-                "Disk {}{}",
-                format_percent_header(disk),
-                arrow(Column::Disk)
-            ),
-            format!(
-                "Network {}{}",
-                format_percent_header(network),
-                arrow(Column::Network)
-            ),
-            format!("GPU {}{}", format_percent_header(gpu), arrow(Column::Gpu)),
-        ];
-        for (index, label) in labels.iter().enumerate() {
-            let mut text = wide!(label.as_str());
-            let column = LVCOLUMNW {
-                mask: LVCF_TEXT,
-                pszText: PWSTR(text.as_mut_ptr()),
-                ..Default::default()
-            };
-            send(
-                self.list,
-                LVM_SETCOLUMNW,
-                index,
-                &column as *const LVCOLUMNW as isize,
-            );
+    fn redraw_header(&self) {
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), Some(&self.header_rect), false);
         }
     }
 
@@ -779,6 +914,23 @@ impl UiState {
         }
 
         match header.code {
+            NM_CUSTOMDRAW => {
+                let custom = unsafe { &mut *(lparam.0 as *mut NMLVCUSTOMDRAW) };
+                let stage = custom.nmcd.dwDrawStage.0;
+                if stage == CDDS_PREPAINT_STAGE {
+                    LRESULT(CDRF_NOTIFYITEMDRAW as isize)
+                } else if stage == CDDS_ITEMPREPAINT_STAGE {
+                    self.draw_row(
+                        custom.nmcd.hdc,
+                        custom.nmcd.dwItemSpec,
+                        custom.nmcd.rc,
+                        custom.nmcd.uItemState.0,
+                    );
+                    LRESULT(CDRF_SKIPDEFAULT as isize)
+                } else {
+                    LRESULT(CDRF_DODEFAULT as isize)
+                }
+            }
             LVN_GETDISPINFOW => {
                 let info = unsafe { &mut *(lparam.0 as *mut NMLVDISPINFOW) };
                 let row_index = info.item.iItem as usize;
@@ -828,6 +980,9 @@ impl UiState {
                     } else {
                         self.set_selected_index(index, false);
                     }
+                    unsafe {
+                        let _ = InvalidateRect(Some(self.list), None, false);
+                    }
                 } else if selected_before && !selected_now && info.iItem >= 0 {
                     let current = self.current_selected_index();
                     if let Some(index) = current {
@@ -835,6 +990,9 @@ impl UiState {
                     } else {
                         self.selected = None;
                         self.sync_buttons();
+                    }
+                    unsafe {
+                        let _ = InvalidateRect(Some(self.list), None, false);
                     }
                 }
                 LRESULT(0)
@@ -1130,6 +1288,421 @@ impl UiState {
     }
 }
 
+impl UiState {
+    fn layout(&mut self, hwnd: HWND) {
+        let mut rect = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut rect);
+        }
+        let width = (rect.right - rect.left).max(840);
+        let height = (rect.bottom - rect.top).max(460);
+
+        let run_w = 124;
+        let end_w = 96;
+        let eff_w = 136;
+        let gap = 8;
+        let buttons_total = run_w + gap + end_w + gap + eff_w;
+        let buttons_x = (width - 20 - buttons_total).max(500);
+        let search_w = 380.min((buttons_x - 150 - 12).max(160));
+        let search_x = 150 + ((buttons_x - 150 - search_w) / 2).max(0);
+        let title_w = 130;
+
+        self.search_rect = RECT {
+            left: search_x - 2,
+            top: 12,
+            right: search_x + search_w + 2,
+            bottom: 44,
+        };
+        unsafe {
+            let _ = MoveWindow(self.title, 20, 10, title_w, 36, true);
+            let _ = MoveWindow(self.search, search_x, 15, search_w, 26, true);
+            let _ = MoveWindow(self.run_button, buttons_x, 12, run_w, 30, true);
+            let _ = MoveWindow(
+                self.end_button,
+                buttons_x + run_w + gap,
+                12,
+                end_w,
+                30,
+                true,
+            );
+            let _ = MoveWindow(
+                self.efficiency_button,
+                buttons_x + run_w + gap + end_w + gap,
+                12,
+                eff_w,
+                30,
+                true,
+            );
+        }
+
+        self.header_rect = RECT {
+            left: 16,
+            top: 52,
+            right: width - 16,
+            bottom: 100,
+        };
+        let list_w = (width - 32).max(400);
+        let list_h = (height - 116).max(120);
+        unsafe {
+            let _ = MoveWindow(self.list, 16, 100, list_w, list_h, true);
+        }
+        self.list_width = (list_w - 2).max(300);
+
+        let fixed: i32 = COLUMN_WIDTHS[1..].iter().sum();
+        self.col_widths = COLUMN_WIDTHS;
+        self.col_widths[0] = (self.list_width - fixed - 6).max(240);
+        for (index, width) in self.col_widths.iter().enumerate() {
+            send(self.list, LVM_SETCOLUMNWIDTH, index, *width as isize);
+        }
+
+        self.redraw_header();
+        unsafe {
+            let _ = InvalidateRect(Some(self.list), None, false);
+        }
+    }
+
+    fn header_metrics(&self) -> [String; 5] {
+        match &self.snapshot {
+            Some(snapshot) => {
+                let system = &snapshot.system;
+                [
+                    format_percent_header(Some(system.cpu_percent)),
+                    format_percent_header(Some(system.memory_used_percent())),
+                    format_percent_header(system.disk_busy_percent),
+                    format_percent_header(system.network_percent),
+                    format_percent_header(system.gpu_percent),
+                ]
+            }
+            None => std::array::from_fn(|_| "—".to_string()),
+        }
+    }
+
+    fn paint_main(&self, hdc: HDC) {
+        let mut rect = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rect);
+            FillRect(hdc, &rect, self.brush_bg);
+            let _ = SaveDC(hdc);
+            let old_brush = SelectObject(hdc, HGDIOBJ(self.brush_header.0));
+            let old_pen = SelectObject(hdc, HGDIOBJ(self.pen_border.0));
+            let header = self.header_rect;
+            let _ = RoundRect(
+                hdc,
+                header.left,
+                header.top,
+                header.right,
+                header.bottom,
+                10,
+                10,
+            );
+            SelectObject(hdc, HGDIOBJ(self.brush_search.0));
+            let search = self.search_rect;
+            let _ = RoundRect(
+                hdc,
+                search.left,
+                search.top,
+                search.right,
+                search.bottom,
+                10,
+                10,
+            );
+            SelectObject(hdc, old_brush);
+            SelectObject(hdc, old_pen);
+            let _ = RestoreDC(hdc, -1);
+        }
+        self.draw_header(hdc);
+    }
+
+    fn draw_header(&self, hdc: HDC) {
+        let labels = [
+            "Name",
+            "Status",
+            "Publisher",
+            "CPU",
+            "Memory",
+            "Disk",
+            "Network",
+            "GPU",
+        ];
+        let metrics = self.header_metrics();
+        let sort_arrow = |column: Column| -> &'static str {
+            let Some(sort_column) = column.sort_column() else {
+                return "";
+            };
+            if self.sort.column != sort_column {
+                return "";
+            }
+            match self.sort.direction {
+                SortDirection::Ascending => " ↑",
+                SortDirection::Descending => " ↓",
+            }
+        };
+
+        let mut x = self.header_rect.left;
+        for index in 0..Column::COUNT {
+            let width = self.col_widths[index];
+            let column = Column::from_index(index).unwrap_or(Column::Name);
+            let active = column
+                .sort_column()
+                .is_some_and(|sort_column| self.sort.column == sort_column);
+            let cell = RECT {
+                left: x + 10,
+                top: self.header_rect.top + 3,
+                right: x + width - 10,
+                bottom: self.header_rect.bottom - 3,
+            };
+            unsafe {
+                let _ = SaveDC(hdc);
+                SetBkMode(hdc, TRANSPARENT);
+                if index >= 3 {
+                    let mut percent = wide!(metrics[index - 3].as_str());
+                    let mut top_rect = RECT {
+                        top: cell.top + 1,
+                        bottom: cell.top + 22,
+                        ..cell
+                    };
+                    SelectObject(hdc, HGDIOBJ(self.font_header_value.0));
+                    SetTextColor(hdc, C_TEXT);
+                    DrawTextW(
+                        hdc,
+                        &mut percent,
+                        &mut top_rect,
+                        windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(
+                            DT_RIGHT.0 | DT_SINGLELINE.0 | DT_VCENTER.0,
+                        ),
+                    );
+                    let mut label_text =
+                        wide!(format!("{}{}", labels[index], sort_arrow(column)).as_str());
+                    let mut bottom_rect = RECT {
+                        top: cell.top + 21,
+                        bottom: self.header_rect.bottom - 2,
+                        ..cell
+                    };
+                    SelectObject(hdc, HGDIOBJ(self.font_header_label.0));
+                    SetTextColor(hdc, if active { C_ACCENT } else { C_MUTED });
+                    DrawTextW(
+                        hdc,
+                        &mut label_text,
+                        &mut bottom_rect,
+                        windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(
+                            DT_RIGHT.0 | DT_SINGLELINE.0 | DT_VCENTER.0,
+                        ),
+                    );
+                } else {
+                    let mut label_text =
+                        wide!(format!("{}{}", labels[index], sort_arrow(column)).as_str());
+                    let mut text_rect = RECT {
+                        top: self.header_rect.top,
+                        bottom: self.header_rect.bottom,
+                        ..cell
+                    };
+                    SelectObject(hdc, HGDIOBJ(self.font_bold.0));
+                    SetTextColor(hdc, if active { C_ACCENT } else { C_MUTED });
+                    DrawTextW(
+                        hdc,
+                        &mut label_text,
+                        &mut text_rect,
+                        windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(
+                            DT_LEFT.0 | DT_SINGLELINE.0 | DT_VCENTER.0,
+                        ),
+                    );
+                }
+                let _ = RestoreDC(hdc, -1);
+            }
+            x += width;
+        }
+    }
+
+    fn on_header_click(&mut self, lparam: LPARAM) {
+        let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+        let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+        if x < self.header_rect.left
+            || x >= self.header_rect.right
+            || y < self.header_rect.top
+            || y >= self.header_rect.bottom
+        {
+            return;
+        }
+        let mut column_x = self.header_rect.left;
+        for index in 0..Column::COUNT {
+            let width = self.col_widths[index];
+            if x >= column_x && x < column_x + width {
+                if let Some(column) = Column::from_index(index)
+                    && let Some(sort_column) = column.sort_column()
+                {
+                    self.sort = self.sort.toggled(sort_column);
+                    self.rebuild_rows();
+                    self.sync_list();
+                }
+                return;
+            }
+            column_x += width;
+        }
+    }
+
+    fn draw_button(&self, item: &DRAWITEMSTRUCT) {
+        let label = match item.CtlID as usize {
+            IDC_RUN_TASK => "Run new task",
+            IDC_END_TASK => "End task",
+            IDC_EFFICIENCY => "Efficiency mode",
+            _ => return,
+        };
+        let disabled = (item.itemState.0 & ODS_DISABLED) != 0;
+        let pressed = (item.itemState.0 & ODS_SELECTED) != 0;
+        let brush = if disabled {
+            self.brush_button_disabled
+        } else if pressed {
+            self.brush_button_pressed
+        } else {
+            self.brush_button
+        };
+        unsafe {
+            let _ = SaveDC(item.hDC);
+            let old_brush = SelectObject(item.hDC, HGDIOBJ(brush.0));
+            let old_pen = SelectObject(item.hDC, HGDIOBJ(self.pen_border.0));
+            let rc = item.rcItem;
+            let _ = RoundRect(item.hDC, rc.left, rc.top, rc.right, rc.bottom, 10, 10);
+            SelectObject(item.hDC, old_brush);
+            SelectObject(item.hDC, old_pen);
+            SetBkMode(item.hDC, TRANSPARENT);
+            SelectObject(item.hDC, HGDIOBJ(self.font_button.0));
+            SetTextColor(item.hDC, if disabled { C_DIM } else { C_TEXT });
+            let mut text = wide!(label);
+            let mut text_rect = rc;
+            DrawTextW(
+                item.hDC,
+                &mut text,
+                &mut text_rect,
+                windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(
+                    DT_CENTER.0 | DT_SINGLELINE.0 | DT_VCENTER.0,
+                ),
+            );
+            let _ = RestoreDC(item.hDC, -1);
+        }
+    }
+
+    #[allow(clippy::unnecessary_unwrap)]
+    fn draw_row(&self, hdc: HDC, row_index: usize, item_rect: RECT, _item_state: u32) {
+        let Some(row) = self.rows.get(row_index) else {
+            return;
+        };
+        let top = item_rect.top;
+        let bottom = item_rect.bottom;
+        unsafe {
+            let _ = SaveDC(hdc);
+            SetBkMode(hdc, TRANSPARENT);
+
+            if row.data.is_none() {
+                let bg = RECT {
+                    left: 0,
+                    top,
+                    right: self.list_width,
+                    bottom: bottom + 1,
+                };
+                FillRect(hdc, &bg, self.brush_section);
+                SelectObject(hdc, HGDIOBJ(self.font_bold.0));
+                SetTextColor(hdc, C_MUTED);
+                let mut text = row.cells[0].clone();
+                let mut text_rect = RECT {
+                    left: 12,
+                    top,
+                    right: self.list_width - 12,
+                    bottom,
+                };
+                DrawTextW(
+                    hdc,
+                    &mut text,
+                    &mut text_rect,
+                    windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(
+                        DT_LEFT.0 | DT_SINGLELINE.0 | DT_VCENTER.0 | DT_END_ELLIPSIS.0,
+                    ),
+                );
+            } else {
+                let selected = row
+                    .process_key()
+                    .is_some_and(|key| self.selected == Some(key));
+                let bg = RECT {
+                    left: 0,
+                    top,
+                    right: self.list_width,
+                    bottom: bottom + 1,
+                };
+                FillRect(
+                    hdc,
+                    &bg,
+                    if selected {
+                        self.brush_selected
+                    } else {
+                        self.brush_table
+                    },
+                );
+                let data = row.data.as_ref().expect("process row");
+
+                let mut x = 0;
+                for index in 0..Column::COUNT {
+                    let width = self.col_widths[index];
+                    let cell = row.cells[index].clone();
+                    if cell.len() > 1 {
+                        let (font, color, align) = match index {
+                            0 => (
+                                if data.is_root && data.has_children {
+                                    self.font_bold
+                                } else {
+                                    self.font_cell
+                                },
+                                C_TEXT,
+                                DT_LEFT.0,
+                            ),
+                            1 => (
+                                self.font_cell,
+                                if selected { C_TEXT } else { C_GREEN },
+                                DT_LEFT.0,
+                            ),
+                            2 => (
+                                self.font_cell,
+                                if selected { C_TEXT } else { C_MUTED },
+                                DT_LEFT.0,
+                            ),
+                            _ => {
+                                let empty_value = cell.len() == 2 && cell[0] == 0x2014;
+                                (
+                                    self.font_cell,
+                                    if empty_value && !selected {
+                                        C_DIM
+                                    } else {
+                                        C_TEXT
+                                    },
+                                    DT_RIGHT.0,
+                                )
+                            }
+                        };
+                        SelectObject(hdc, HGDIOBJ(font.0));
+                        SetTextColor(hdc, color);
+                        let mut text = cell;
+                        let mut text_rect = RECT {
+                            left: x + (if index >= 3 { 6 } else { 10 }),
+                            top,
+                            right: x + width - (if index >= 3 { 10 } else { 6 }),
+                            bottom,
+                        };
+                        DrawTextW(
+                            hdc,
+                            &mut text,
+                            &mut text_rect,
+                            windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(
+                                align | DT_SINGLELINE.0 | DT_VCENTER.0 | DT_END_ELLIPSIS.0,
+                            ),
+                        );
+                    }
+                    x += width;
+                }
+            }
+
+            let _ = RestoreDC(hdc, -1);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_control(
     class: &str,
@@ -1187,36 +1760,44 @@ fn insert_column(list: HWND, index: i32, text: &str, width: i32, format: LVCOLUM
 }
 
 fn layout_children(hwnd: HWND) {
-    STATE.with(|cell| {
-        let borrow = cell.borrow();
-        let Some(state) = borrow.as_ref() else {
-            return;
-        };
-        let mut rect = RECT::default();
-        unsafe {
-            let _ = GetClientRect(hwnd, &mut rect);
-        }
-        let width = (rect.right - rect.left).max(800);
-        let height = (rect.bottom - rect.top).max(400);
-        unsafe {
-            let _ = MoveWindow(state.title, 14, 10, 110, 28, true);
-            let buttons_w = 112 + 8 + 88 + 8 + 128;
-            let buttons_x = (width - 14 - buttons_w).max(400);
-            let _ = MoveWindow(
-                state.efficiency_button,
-                buttons_x + 112 + 8 + 88 + 8,
-                10,
-                128,
-                28,
-                true,
-            );
-            let _ = MoveWindow(state.end_button, buttons_x + 112 + 8, 10, 88, 28, true);
-            let _ = MoveWindow(state.run_button, buttons_x, 10, 112, 28, true);
-            let search_w = 360.min((buttons_x - 230).max(160));
-            let _ = MoveWindow(state.search, 132, 10, search_w, 26, true);
-            let _ = MoveWindow(state.list, 12, 48, width - 24, height - 60, true);
-        }
-    });
+    // Take the state out while layout sends window messages; ListView can
+    // synchronously notify the parent, and the wndproc must never observe a
+    // borrowed RefCell.
+    let state = STATE.with(|cell| cell.borrow_mut().take());
+    if let Some(mut state) = state {
+        state.layout(hwnd);
+        STATE.with(|cell| *cell.borrow_mut() = Some(state));
+    }
+}
+
+fn make_font(height: i32, weight: i32) -> HFONT {
+    let face = wide!("Segoe UI");
+    unsafe {
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            FONT_CHARSET(1),
+            FONT_OUTPUT_PRECISION(0),
+            FONT_CLIP_PRECISION(0),
+            FONT_QUALITY(5),
+            0,
+            PCWSTR(face.as_ptr()),
+        )
+    }
+}
+
+fn make_brush(color: COLORREF) -> HBRUSH {
+    unsafe { CreateSolidBrush(color) }
+}
+
+fn make_pen(color: COLORREF) -> HPEN {
+    unsafe { CreatePen(PS_SOLID, 1, color) }
 }
 
 fn send(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> LRESULT {

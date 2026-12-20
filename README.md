@@ -8,7 +8,8 @@ A fast, native Windows process monitor built in Rust with Win32 common controls 
 
 - **No webview, browser engine, embedded language runtime, or GPU UI renderer.** Every Oxet app is a native Rust binary.
 - **Native Win32 controls for visible windows.** Windows integration and UI stay in native code; the former WGPUI layer was removed in ADR 0002 after measuring its memory floor.
-- **Low resource use is a feature.** No async runtime, no busy redraw loop, no background process after exit, no telemetry. Current release baseline: **24.3 MB working set / 7.3 MB private working set**, 9 threads, 1.66 MB executable.
+- **Low resource use is a feature.** No async runtime, no busy redraw loop, no background process after exit, no telemetry. Current dark-theme release baseline: **22.1 MB working set / 7.3 MB private working set**, 9 threads, 1.67 MB executable.
+- **Dark, Task Manager-style presentation:** DWM dark title bar, custom-drawn header with total `%` above each metric label, owner-drawn virtual ListView rows with grouped sections, green Efficiency mode text, rounded dark buttons/search field, and column sorting via the custom header.
 - **One app = one repository = one folder.** Shared libraries are extracted into their own repositories only after their interfaces are proven.
 
 ## What works now
