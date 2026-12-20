@@ -108,7 +108,7 @@ Processes that cannot be opened are still listed, with zero counters and no publ
 
 ## Initial resource targets
 
-> **M0 baseline warning:** the first release build measured **221.7 MB working set / 377.5 MB private bytes** with the window open at idle, versus the 50 MB target. Idle CPU was 0.27% normalized across 8 logical processors (2.19% of one core). See [`docs/measurements/m0-baseline.md`](docs/measurements/m0-baseline.md). The WGPUI review gate is not passed; memory attribution and collector optimization come before more UI work.
+> **Baseline warning:** the latest release build (full table + new collectors) measured **205.3 MB working set / 381.1 MB private bytes** at idle, versus the 50 MB target. Idle CPU was 0.35% normalized across 8 logical processors (2.81% of one core). The earlier M0 build measured 221.7 MB / 377.5 MB. See [`docs/measurements/m0-baseline.md`](docs/measurements/m0-baseline.md). The WGPUI review gate is not passed; memory attribution and collector optimization remain required.
 
 These targets are calibrated after the first measurements and are enforced during M2/M3 hardening.
 

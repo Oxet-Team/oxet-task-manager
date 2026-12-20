@@ -48,4 +48,17 @@ Hypotheses to test before assuming all memory is framework overhead:
 4. Measure GPU counters and repeat on a low-end laptop and a VM/RDP session.
 5. If a simple WGPUI window cannot get near the memory budget after investigation, escalate the UI-framework decision per ADR 0001 instead of building more screens on top of it.
 
-**Decision status:** M0 foundation is complete, but the WGPUI review gate is **not passed**. Do not treat 220–380 MB as acceptable for an Oxet system utility.
+**Decision status:** M0 foundation is complete, but the WGPUI review gate is **not passed**. Do not treat 200–380 MB as acceptable for an Oxet system utility.
+
+## Update 2026-12-21: full metric table and collectors
+
+After removing the banner/cards/footer and adding Publisher, Efficiency mode, disk, GPU, network-headers, and PDH/ETW collectors, the release build (same machine and 10-second method) measured:
+
+| Metric | M0 dashboard | Full metric table |
+|---|---|---|
+| Working set, idle | 221.7 MB | **205.3 MB** |
+| Private bytes, idle | 377.5 MB | **381.1 MB** |
+| Idle CPU, one core | 2.19% | **2.81%** |
+| Idle CPU, normalized to 8 logical CPUs | 0.27% | **0.35%** |
+
+The table UI itself did not reduce memory materially. The additional collector work raised per-core CPU from about 2.2% to 2.8%, so a bulk `NtQuerySystemInformation` sampler and memory attribution are the next priorities. Per-process network via ETW was inactive in this non-elevated run; elevated measurements are still needed.
