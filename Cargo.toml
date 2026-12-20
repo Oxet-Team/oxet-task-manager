@@ -25,7 +25,7 @@ flume = "0.12"
 log = "0.4"
 thiserror = "2"
 wgpui = "=0.4.1"
-windows = "0.62.2"
+windows = "0.101.0"
 
 [profile.dev.package.wgpui]
 opt-level = 1
