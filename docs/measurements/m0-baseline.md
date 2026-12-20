@@ -1,0 +1,51 @@
+# M0 resource baseline
+
+- **Date:** 2026-12-20
+- **Build:** `cargo build --release --bin oxet-task-manager` (thin LTO, `codegen-units = 1`, symbols stripped)
+- **Executable size:** 16.15 MB
+- **Machine:** Windows 11 IoT Enterprise LTSC, build 26100, AMD Ryzen 5 3400G (4 cores / 8 logical processors, Radeon Vega integrated graphics), 16 GB RAM
+
+## Method
+
+1. Started `target/release/oxet-task-manager.exe` from PowerShell.
+2. Waited 6 seconds, then read `WorkingSet64`, `PrivateMemorySize64`, and `TotalProcessorTime`.
+3. Waited another 10 seconds and read them again.
+4. Idle CPU is `delta(TotalProcessorTime) / 10 s`, shown both as a percentage of one core and normalized across 8 logical processors.
+5. Visually checked the window (191 processes listed, live sample counter advancing at 1 Hz).
+
+This is a quick single-run baseline, not a statistically rigorous benchmark. The machine is a mainstream desktop, not the low-end reference machine or VM/RDP session required by the plan.
+
+## Results
+
+| Metric | Initial target | M0 release | Status |
+|---|---|---|---|
+| Executable size | Track from baseline | 16.15 MB | Recorded |
+| Working set, idle visible | ≤50 MB target | **221.7 MB** | Missed (~4.4× target) |
+| Private bytes, idle visible | Part of the memory target | **377.5 MB** | Missed |
+| Idle CPU, normalized to 8 logical CPUs | <0.5% | **0.27%** | Passes normalized target |
+| Idle CPU, percentage of one core | — | **2.19%** | Higher than desired |
+| Window behavior | Opens, updates | Opens, sampling at 1 Hz, responds | Passes |
+| GPU use between updates | No continuous redraw | Not measured with a GPU counter yet | Unverified |
+
+For reference, the `dev` build measured 386 MB working set / 544 MB private bytes, but debug numbers are not representative of release behavior.
+
+## Interpretation
+
+The first release baseline **fails the memory target by a wide margin**. The idle CPU target passes only when normalized across the system; the app is consuming roughly 2.2% of one logical processor while sitting open at 1 Hz.
+
+Hypotheses to test before assuming all memory is framework overhead:
+
+- WGPU/D3D12 device, swapchain, and graphics driver allocations dominate private bytes.
+- WGPUI startup assets and font/text services contribute to working set.
+- The M0 sampler opens processes individually once per second, which may explain most of the per-core CPU cost.
+- The visible window and Radeon Vega driver may reserve memory differently from the eventual reference laptop.
+
+## Required follow-up before M1 expands
+
+1. Measure an empty WGPUI window and a no-sampler variant to attribute the memory.
+2. Inspect WGPU backend/feature choices (Windows backend, surface configuration, unnecessary features or embedded HTTP/asset stacks).
+3. Replace per-process handle sampling with a bulk `NtQuerySystemInformation` provider and measure CPU again.
+4. Measure GPU counters and repeat on a low-end laptop and a VM/RDP session.
+5. If a simple WGPUI window cannot get near the memory budget after investigation, escalate the UI-framework decision per ADR 0001 instead of building more screens on top of it.
+
+**Decision status:** M0 foundation is complete, but the WGPUI review gate is **not passed**. Do not treat 220–380 MB as acceptable for an Oxet system utility.

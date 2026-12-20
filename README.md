@@ -85,6 +85,8 @@ Windows Task Manager's "Memory" column is active private working set. M0 shows *
 
 ## Initial resource targets
 
+> **M0 baseline warning:** the first release build measured **221.7 MB working set / 377.5 MB private bytes** with the window open at idle, versus the 50 MB target. Idle CPU was 0.27% normalized across 8 logical processors (2.19% of one core). See [`docs/measurements/m0-baseline.md`](docs/measurements/m0-baseline.md). The WGPUI review gate is not passed; memory attribution and collector optimization come before more UI work.
+
 These targets are calibrated after the first measurements and are enforced during M2/M3 hardening.
 
 | Metric | Target |

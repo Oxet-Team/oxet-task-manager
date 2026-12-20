@@ -34,6 +34,10 @@ Candidates considered for the UI were GPUI (Zed) and WGPUI (community fork of GP
 
 M0 enumerates processes with `CreateToolhelp32Snapshot`, then opens each process with `PROCESS_QUERY_LIMITED_INFORMATION` to call `GetProcessTimes` and `GetProcessMemoryInfo`. This is a baseline for correctness and measurement. If the sampler costs too much or misses too many protected processes, replace it behind the same interface with bulk `NtQuerySystemInformation(SystemProcessInformation)` sampling and parity tests.
 
+## M0 baseline note
+
+The first release build measured 221.7 MB working set and 377.5 MB private bytes at idle, against a 50 MB memory target. This is recorded in `docs/measurements/m0-baseline.md`. The framework gate below is still open; memory attribution must happen before additional UI screens are built.
+
 ## Review gate
 
 WGPUI remains the selected UI framework only if, by the two-week review checkpoint:
