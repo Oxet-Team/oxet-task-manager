@@ -167,6 +167,7 @@ mod tests {
             executable_path: None,
             is_windows_image: false,
             has_window: false,
+            app_id: None,
             publisher: Some(format!("Publisher {pid}")),
             efficiency_mode: false,
             cpu_percent: cpu,

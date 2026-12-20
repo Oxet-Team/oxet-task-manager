@@ -60,6 +60,8 @@ pub struct ProcessReading {
     pub is_windows_image: bool,
     /// True when the process owns a visible, titled top-level app window.
     pub has_window: bool,
+    /// AppUserModelID for packaged processes, when Windows exposes one.
+    pub app_id: Option<String>,
     /// Company name from the executable's version resource, when available.
     pub publisher: Option<String>,
     /// Whether Windows has placed the process in Efficiency Mode (EcoQoS).
@@ -112,6 +114,7 @@ pub struct ProcessSnapshot {
     pub executable_path: Option<String>,
     pub is_windows_image: bool,
     pub has_window: bool,
+    pub app_id: Option<String>,
     pub publisher: Option<String>,
     pub efficiency_mode: bool,
     /// CPU time used during the last interval, normalized across all logical

@@ -8,6 +8,7 @@ use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
+use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -217,6 +218,9 @@ impl WindowsCollector {
             executable_path,
             is_windows_image,
             has_window,
+            app_id: opened
+                .as_ref()
+                .and_then(|handle| query_app_user_model_id(handle.0)),
             publisher,
             efficiency_mode: counters.efficiency_mode,
             cpu_time_100ns: counters.cpu_time_100ns,
@@ -227,6 +231,28 @@ impl WindowsCollector {
             gpu_percent: pdh.gpu_percent_by_pid.get(&pid).copied(),
         }
     }
+}
+
+fn query_app_user_model_id(handle: HANDLE) -> Option<String> {
+    let mut length = 0u32;
+    // SAFETY: The first call queries the required buffer length.
+    let status = unsafe { GetApplicationUserModelId(handle, &mut length, None) };
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    if status.0 != ERROR_INSUFFICIENT_BUFFER || length == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; length as usize];
+    // SAFETY: The buffer has capacity for `length` UTF-16 units.
+    let status =
+        unsafe { GetApplicationUserModelId(handle, &mut length, Some(PWSTR(buffer.as_mut_ptr()))) };
+    if status.0 != 0 {
+        return None;
+    }
+    let length = (length as usize).min(buffer.len());
+    let value = String::from_utf16_lossy(&buffer[..length])
+        .trim_end_matches('\0')
+        .to_string();
+    (!value.is_empty()).then_some(value)
 }
 
 fn collect_window_pids() -> HashSet<u32> {

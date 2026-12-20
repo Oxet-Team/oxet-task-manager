@@ -7,7 +7,7 @@
 #![cfg_attr(not(windows), allow(unused))]
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::process::Command;
@@ -40,24 +40,26 @@ use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, HIMAGELIST, ICC_LISTVIEW_CLASSES, ILC_COLOR32, INITCOMMONCONTROLSEX,
     ImageList_Create, ImageList_Destroy, InitCommonControlsEx, LIST_VIEW_ITEM_STATE_FLAGS,
     LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW,
-    LVCOLUMNW_FORMAT, LVCOLUMNW_MASK, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_GETNEXTITEM,
-    LVM_INSERTCOLUMNW, LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
-    LVM_SETIMAGELIST, LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
-    LVN_COLUMNCLICK, LVN_GETDISPINFOW, LVN_ITEMCHANGED, LVN_KEYDOWN, LVNI_SELECTED,
-    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP, LVS_NOCOLUMNHEADER, LVS_OWNERDATA,
-    LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, LVSIL_SMALL, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK,
-    NM_RCLICK, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVKEYDOWN,
-    SetWindowTheme,
+    LVCOLUMNW_FORMAT, LVCOLUMNW_MASK, LVHITTESTINFO, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
+    LVM_GETNEXTITEM, LVM_HITTEST, LVM_INSERTCOLUMNW, LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMCOUNT, LVM_SETITEMSTATE,
+    LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVN_COLUMNCLICK, LVN_GETDISPINFOW, LVN_ITEMCHANGED,
+    LVN_KEYDOWN, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP,
+    LVS_NOCOLUMNHEADER, LVS_OWNERDATA, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, LVSIL_SMALL,
+    NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_RCLICK, NMHDR, NMITEMACTIVATE, NMLISTVIEW,
+    NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVKEYDOWN, SetWindowTheme,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, ReleaseCapture, SetCapture};
+use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGetFileInfoW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DispatchMessageW, GetClientRect, GetMessageW, GetSystemMetrics, GetWindowTextLengthW,
-    GetWindowTextW, HMENU, IDC_ARROW, LoadCursorW, MENU_ITEM_FLAGS, MESSAGEBOX_STYLE, MessageBoxW,
-    MoveWindow, PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SendMessageW,
-    SetForegroundWindow, SetTimer, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSEXW,
-    WS_OVERLAPPEDWINDOW,
+    AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExW, DI_NORMAL, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DispatchMessageW, DrawIconEx, GetClientRect, GetCursorPos,
+    GetMessageW, GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, HICON, HMENU, IDC_ARROW,
+    IDC_SIZEWE, IDI_APPLICATION, LoadCursorW, LoadIconW, MENU_ITEM_FLAGS, MESSAGEBOX_STYLE,
+    MessageBoxW, MoveWindow, PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW,
+    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, ShowWindow, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WindowFromPoint,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -96,6 +98,10 @@ const WM_SETFONT: u32 = 0x0030;
 const WM_CTLCOLOREDIT: u32 = 0x0133;
 const WM_CTLCOLORSTATIC: u32 = 0x0138;
 const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_SETCURSOR: u32 = 0x0020;
+const WM_CAPTURECHANGED: u32 = 0x0215;
 
 // Owner-draw button states.
 const ODS_SELECTED: u32 = 0x0001;
@@ -106,7 +112,10 @@ const C_BG: COLORREF = COLORREF(0x001C1C1C);
 const C_TABLE_BG: COLORREF = COLORREF(0x001A1A1A);
 const C_HEADER_BG: COLORREF = COLORREF(0x00242424);
 const C_SECTION_BG: COLORREF = COLORREF(0x00222222);
-const C_SELECTED_BG: COLORREF = COLORREF(0x00633D2B);
+const C_SELECTED_BG: COLORREF = COLORREF(0x003C3833);
+const C_HEAT_BASE: COLORREF = COLORREF(0x00402E1F);
+const C_HEAT_TOP: COLORREF = COLORREF(0x00B56D2D);
+const C_CELL_LINE: COLORREF = COLORREF(0x00383838);
 const C_TEXT: COLORREF = COLORREF(0x00F0F0F0);
 const C_MUTED: COLORREF = COLORREF(0x00B8B8B8);
 const C_DIM: COLORREF = COLORREF(0x008E8E8E);
@@ -121,6 +130,7 @@ const C_SEPARATOR: COLORREF = COLORREF(0x002A2A2A);
 
 // Fixed column widths; Name takes the remaining width.
 const COLUMN_WIDTHS: [i32; 8] = [0, 124, 170, 76, 88, 88, 88, 66];
+const MIN_WIDTHS: [i32; 8] = [220, 104, 120, 68, 76, 76, 76, 60];
 
 const CDDS_PREPAINT_STAGE: u32 = CDDS_PREPAINT.0;
 const CDDS_ITEMPREPAINT_STAGE: u32 = CDDS_ITEMPREPAINT.0;
@@ -338,28 +348,26 @@ struct ProcessRowData {
 struct DisplayRow {
     data: Option<ProcessRowData>,
     cells: [Vec<u16>; Column::COUNT],
+    icon: Option<HICON>,
 }
 
 impl DisplayRow {
     fn section(title: String) -> Self {
         let mut cells: [Vec<u16>; Column::COUNT] = std::array::from_fn(|_| vec![0]);
         cells[0] = wide!(title.as_str());
-        Self { data: None, cells }
+        Self {
+            data: None,
+            cells,
+            icon: None,
+        }
     }
 
     fn process(data: ProcessRowData) -> Self {
         let process = &data.process;
         let display_name = if data.is_root && data.has_children {
-            format!(
-                "{} {} ({})",
-                if data.expanded { "▾" } else { "▸" },
-                process.name,
-                data.group_size
-            )
-        } else if data.is_root {
-            format!("   {}", process.name)
+            format!("{} ({})", process.name, data.group_size)
         } else {
-            format!("      {}", process.name)
+            process.name.clone()
         };
         let cells: [Vec<u16>; Column::COUNT] = [
             wide!(display_name.as_str()),
@@ -378,6 +386,7 @@ impl DisplayRow {
         Self {
             data: Some(data),
             cells,
+            icon: None,
         }
     }
 
@@ -404,6 +413,13 @@ struct UiState {
     brush_button_disabled: HBRUSH,
     brush_button_pressed: HBRUSH,
     brush_search: HBRUSH,
+    brush_line: HBRUSH,
+    icon_font: HFONT,
+    default_icon: HICON,
+    icon_cache: HashMap<String, HICON>,
+    hovered_row: Option<usize>,
+    hovered_button: Option<u32>,
+    resize: Option<ResizeState>,
     pen_border: HPEN,
     pen_separator: HPEN,
     font_title: HFONT,
@@ -428,10 +444,23 @@ struct UiState {
     search_query: String,
 }
 
+#[derive(Clone, Copy)]
+struct ResizeState {
+    boundary: usize,
+    start_x: i32,
+    left_width: i32,
+    right_width: i32,
+}
+
 impl Drop for UiState {
     fn drop(&mut self) {
         unsafe {
+            for (_, icon) in self.icon_cache.drain() {
+                let _ = DestroyIcon(icon);
+            }
             let _ = ImageList_Destroy(Some(self.image_list));
+            let _ = DeleteObject(HGDIOBJ(self.icon_font.0));
+            let _ = DeleteObject(HGDIOBJ(self.brush_line.0));
             for font in [
                 self.font_title,
                 self.font_cell,
@@ -485,6 +514,9 @@ impl UiState {
         let brush_button_disabled = make_brush(C_BUTTON_DISABLED);
         let brush_button_pressed = make_brush(C_BUTTON_PRESSED);
         let brush_search = make_brush(C_SEARCH_BG);
+        let brush_line = make_brush(C_CELL_LINE);
+        let icon_font = make_font_face(-17, 400, "Segoe Fluent Icons");
+        let default_icon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
         let pen_border = make_pen(C_BORDER);
         let pen_separator = make_pen(C_SEPARATOR);
 
@@ -642,6 +674,13 @@ impl UiState {
             brush_button_disabled,
             brush_button_pressed,
             brush_search,
+            brush_line,
+            icon_font,
+            default_icon,
+            icon_cache: HashMap::new(),
+            hovered_row: None,
+            hovered_button: None,
+            resize: None,
             pen_border,
             pen_separator,
             font_title,
@@ -650,7 +689,7 @@ impl UiState {
             font_header_value,
             font_header_label,
             font_button,
-            col_widths: COLUMN_WIDTHS,
+            col_widths: [0; Column::COUNT],
             header_rect: RECT::default(),
             search_rect: RECT::default(),
             list_width: 1000,
@@ -719,8 +758,31 @@ impl UiState {
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
-                self.on_header_click(lparam);
+                self.on_header_mouse_down(hwnd, lparam);
                 LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                self.on_header_mouse_move(lparam);
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                if self.resize.take().is_some() {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                self.resize = None;
+                LRESULT(0)
+            }
+            WM_SETCURSOR => {
+                if self.on_set_cursor(hwnd) {
+                    LRESULT(1)
+                } else {
+                    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+                }
             }
             WM_TIMER if wparam.0 == TIMER_POLL => {
                 self.poll_background();
@@ -753,7 +815,60 @@ impl UiState {
         }
     }
 
+    fn update_hover(&mut self) {
+        let mut point = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut point);
+        }
+        let target = unsafe { WindowFromPoint(point) };
+
+        let row = if target == self.list {
+            let mut client_point = point;
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(self.list, &mut client_point);
+            }
+            let mut hit = LVHITTESTINFO {
+                pt: client_point,
+                ..Default::default()
+            };
+            send(
+                self.list,
+                LVM_HITTEST,
+                0,
+                &mut hit as *mut LVHITTESTINFO as isize,
+            );
+            (hit.iItem >= 0).then_some(hit.iItem as usize)
+        } else {
+            None
+        };
+        if row != self.hovered_row {
+            self.hovered_row = row;
+            unsafe {
+                let _ = InvalidateRect(Some(self.list), None, false);
+            }
+        }
+
+        let button = if target == self.run_button {
+            Some(IDC_RUN_TASK as u32)
+        } else if target == self.end_button {
+            Some(IDC_END_TASK as u32)
+        } else if target == self.efficiency_button {
+            Some(IDC_EFFICIENCY as u32)
+        } else {
+            None
+        };
+        if button != self.hovered_button {
+            self.hovered_button = button;
+            for control in [self.run_button, self.end_button, self.efficiency_button] {
+                unsafe {
+                    let _ = InvalidateRect(Some(control), None, false);
+                }
+            }
+        }
+    }
+
     fn poll_background(&mut self) {
+        self.update_hover();
         let mut latest = None;
         while let Ok(snapshot) = self.snapshots.try_recv() {
             latest = Some(snapshot);
@@ -849,7 +964,19 @@ impl UiState {
             }
         }
 
+        for row in &mut rows {
+            if let Some(data) = &row.data {
+                let path = data.process.executable_path.clone();
+                row.icon = Some(self.resolve_icon(path.as_deref()));
+            }
+        }
         self.rows = rows;
+        if self
+            .hovered_row
+            .is_some_and(|index| index >= self.rows.len())
+        {
+            self.hovered_row = None;
+        }
         if let Some(selected) = self.selected
             && !self
                 .rows
@@ -899,6 +1026,30 @@ impl UiState {
         unsafe {
             let _ = InvalidateRect(Some(self.list), None, false);
         }
+    }
+
+    fn resolve_icon(&mut self, path: Option<&str>) -> HICON {
+        if let Some(path) = path {
+            if let Some(icon) = self.icon_cache.get(path) {
+                return *icon;
+            }
+            let mut info = SHFILEINFOW::default();
+            let wide = wide!(path);
+            let result = unsafe {
+                SHGetFileInfoW(
+                    PCWSTR(wide.as_ptr()),
+                    Default::default(),
+                    Some(&mut info),
+                    size_of::<SHFILEINFOW>() as u32,
+                    SHGFI_ICON | SHGFI_SMALLICON,
+                )
+            };
+            if result != 0 && !info.hIcon.0.is_null() {
+                self.icon_cache.insert(path.to_string(), info.hIcon);
+                return info.hIcon;
+            }
+        }
+        self.default_icon
     }
 
     fn redraw_header(&self) {
@@ -1346,11 +1497,16 @@ impl UiState {
         unsafe {
             let _ = MoveWindow(self.list, 16, 100, list_w, list_h, true);
         }
-        self.list_width = (list_w - 2).max(300);
-
-        let fixed: i32 = COLUMN_WIDTHS[1..].iter().sum();
-        self.col_widths = COLUMN_WIDTHS;
-        self.col_widths[0] = (self.list_width - fixed - 6).max(240);
+        let new_list_width = (list_w - 2).max(300);
+        if self.col_widths[0] == 0 {
+            self.col_widths = COLUMN_WIDTHS;
+            let fixed: i32 = COLUMN_WIDTHS[1..].iter().sum();
+            self.col_widths[0] = (new_list_width - fixed - 6).max(MIN_WIDTHS[0]);
+        } else {
+            let delta = new_list_width - self.list_width;
+            self.col_widths[0] = (self.col_widths[0] + delta).max(MIN_WIDTHS[0]);
+        }
+        self.list_width = new_list_width;
         for (index, width) in self.col_widths.iter().enumerate() {
             send(self.list, LVM_SETCOLUMNWIDTH, index, *width as isize);
         }
@@ -1508,8 +1664,97 @@ impl UiState {
                     );
                 }
                 let _ = RestoreDC(hdc, -1);
+                if index < Column::COUNT - 1 {
+                    let line = RECT {
+                        left: x + width - 1,
+                        top: self.header_rect.top + 1,
+                        right: x + width,
+                        bottom: self.header_rect.bottom - 1,
+                    };
+                    FillRect(hdc, &line, self.brush_line);
+                }
             }
             x += width;
+        }
+    }
+
+    fn header_boundary_at(&self, x: i32, y: i32) -> Option<usize> {
+        if x < self.header_rect.left
+            || x >= self.header_rect.right
+            || y < self.header_rect.top
+            || y >= self.header_rect.bottom
+        {
+            return None;
+        }
+        let mut boundary = self.header_rect.left;
+        for (index, width) in self.col_widths[..Column::COUNT - 1].iter().enumerate() {
+            boundary += *width;
+            if (x - boundary).abs() <= 5 {
+                return Some(index + 1);
+            }
+        }
+        None
+    }
+
+    fn on_header_mouse_down(&mut self, _hwnd: HWND, lparam: LPARAM) {
+        let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+        let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+        if let Some(boundary) = self.header_boundary_at(x, y) {
+            self.resize = Some(ResizeState {
+                boundary,
+                start_x: x,
+                left_width: self.col_widths[boundary - 1],
+                right_width: self.col_widths[boundary],
+            });
+            unsafe {
+                SetCapture(self.hwnd);
+                SetCursor(Some(LoadCursorW(None, IDC_SIZEWE).unwrap_or_default()));
+            }
+            return;
+        }
+        self.on_header_click(lparam);
+    }
+
+    fn on_header_mouse_move(&mut self, lparam: LPARAM) {
+        let Some(resize) = self.resize else {
+            return;
+        };
+        let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+        let dx = x - resize.start_x;
+        let total = resize.left_width + resize.right_width;
+        let left_min = MIN_WIDTHS[resize.boundary - 1];
+        let right_min = MIN_WIDTHS[resize.boundary];
+        let left_new = (resize.left_width + dx).clamp(left_min, total - right_min);
+        let right_new = total - left_new;
+        if self.col_widths[resize.boundary - 1] != left_new {
+            self.col_widths[resize.boundary - 1] = left_new;
+            self.col_widths[resize.boundary] = right_new;
+            // Name takes the remaining width so the table always fits the list.
+            let others: i32 = self.col_widths[1..].iter().sum();
+            self.col_widths[0] = (self.list_width - others).max(MIN_WIDTHS[0]);
+            for (index, width) in self.col_widths.iter().enumerate() {
+                send(self.list, LVM_SETCOLUMNWIDTH, index, *width as isize);
+            }
+            unsafe {
+                let _ = InvalidateRect(Some(self.list), None, false);
+            }
+            self.redraw_header();
+        }
+    }
+
+    fn on_set_cursor(&self, hwnd: HWND) -> bool {
+        let mut point = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut point);
+            let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point);
+        }
+        if self.header_boundary_at(point.x, point.y).is_some() {
+            unsafe {
+                SetCursor(Some(LoadCursorW(None, IDC_SIZEWE).unwrap_or_default()));
+            }
+            true
+        } else {
+            false
         }
     }
 
@@ -1541,47 +1786,96 @@ impl UiState {
     }
 
     fn draw_button(&self, item: &DRAWITEMSTRUCT) {
-        let label = match item.CtlID as usize {
-            IDC_RUN_TASK => "Run new task",
-            IDC_END_TASK => "End task",
-            IDC_EFFICIENCY => "Efficiency mode",
+        let (label, glyph): (&str, &str) = match item.CtlID as usize {
+            IDC_RUN_TASK => ("Run new task", "\u{E710}"),
+            IDC_END_TASK => ("End task", "\u{E733}"),
+            IDC_EFFICIENCY => ("Efficiency mode", "\u{F1E8}"),
             _ => return,
         };
         let disabled = (item.itemState.0 & ODS_DISABLED) != 0;
         let pressed = (item.itemState.0 & ODS_SELECTED) != 0;
-        let brush = if disabled {
-            self.brush_button_disabled
-        } else if pressed {
-            self.brush_button_pressed
-        } else {
-            self.brush_button
-        };
+        let hovered = self.hovered_button == Some(item.CtlID);
         unsafe {
             let _ = SaveDC(item.hDC);
-            let old_brush = SelectObject(item.hDC, HGDIOBJ(brush.0));
-            let old_pen = SelectObject(item.hDC, HGDIOBJ(self.pen_border.0));
             let rc = item.rcItem;
-            let _ = RoundRect(item.hDC, rc.left, rc.top, rc.right, rc.bottom, 10, 10);
-            SelectObject(item.hDC, old_brush);
-            SelectObject(item.hDC, old_pen);
+            // Erase any default button background so transparent buttons stay dark.
+            FillRect(item.hDC, &rc, self.brush_bg);
+            // Transparent normally; lighter on hover; grayer while pressed.
+            if !disabled && (hovered || pressed) {
+                let brush = if pressed {
+                    self.brush_button_pressed
+                } else {
+                    self.brush_button
+                };
+                let old_brush = SelectObject(item.hDC, HGDIOBJ(brush.0));
+                let old_pen = SelectObject(item.hDC, HGDIOBJ(self.pen_border.0));
+                let _ = RoundRect(item.hDC, rc.left, rc.top, rc.right, rc.bottom, 12, 12);
+                SelectObject(item.hDC, old_brush);
+                SelectObject(item.hDC, old_pen);
+            }
             SetBkMode(item.hDC, TRANSPARENT);
+            let color = if disabled { C_DIM } else { C_TEXT };
+            SetTextColor(item.hDC, color);
+
+            let mut label_text = wide!(label);
+            let mut measure = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
             SelectObject(item.hDC, HGDIOBJ(self.font_button.0));
-            SetTextColor(item.hDC, if disabled { C_DIM } else { C_TEXT });
-            let mut text = wide!(label);
-            let mut text_rect = rc;
             DrawTextW(
                 item.hDC,
-                &mut text,
-                &mut text_rect,
+                &mut label_text,
+                &mut measure,
+                windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(
+                    DT_SINGLELINE.0 | windows::Win32::Graphics::Gdi::DT_CALCRECT.0,
+                ),
+            );
+            let label_width = measure.right - measure.left;
+            let icon_size = 18;
+            let gap = 7;
+            let content_width = icon_size + gap + label_width;
+            let start_x = rc.left + ((rc.right - rc.left) - content_width) / 2;
+            let center_y = (rc.top + rc.bottom) / 2;
+
+            let mut icon_text = wide!(glyph);
+            let mut icon_rect = RECT {
+                left: start_x,
+                top: center_y - 10,
+                right: start_x + icon_size,
+                bottom: center_y + 10,
+            };
+            SelectObject(item.hDC, HGDIOBJ(self.icon_font.0));
+            DrawTextW(
+                item.hDC,
+                &mut icon_text,
+                &mut icon_rect,
                 windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(
                     DT_CENTER.0 | DT_SINGLELINE.0 | DT_VCENTER.0,
+                ),
+            );
+            SelectObject(item.hDC, HGDIOBJ(self.font_button.0));
+            let mut text_rect = RECT {
+                left: start_x + icon_size + gap,
+                top: rc.top,
+                right: rc.right,
+                bottom: rc.bottom,
+            };
+            DrawTextW(
+                item.hDC,
+                &mut label_text,
+                &mut text_rect,
+                windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(
+                    DT_LEFT.0 | DT_SINGLELINE.0 | DT_VCENTER.0,
                 ),
             );
             let _ = RestoreDC(item.hDC, -1);
         }
     }
 
-    #[allow(clippy::unnecessary_unwrap)]
+    #[allow(clippy::unnecessary_unwrap, unused_unsafe)]
     fn draw_row(&self, hdc: HDC, row_index: usize, item_rect: RECT, _item_state: u32) {
         let Some(row) = self.rows.get(row_index) else {
             return;
@@ -1599,9 +1893,9 @@ impl UiState {
                     right: self.list_width,
                     bottom: bottom + 1,
                 };
-                FillRect(hdc, &bg, self.brush_section);
+                FillRect(hdc, &bg, self.brush_table);
                 SelectObject(hdc, HGDIOBJ(self.font_bold.0));
-                SetTextColor(hdc, C_MUTED);
+                SetTextColor(hdc, C_TEXT);
                 let mut text = row.cells[0].clone();
                 let mut text_rect = RECT {
                     left: 12,
@@ -1621,27 +1915,81 @@ impl UiState {
                 let selected = row
                     .process_key()
                     .is_some_and(|key| self.selected == Some(key));
-                let bg = RECT {
-                    left: 0,
-                    top,
-                    right: self.list_width,
-                    bottom: bottom + 1,
-                };
-                FillRect(
-                    hdc,
-                    &bg,
-                    if selected {
-                        self.brush_selected
-                    } else {
-                        self.brush_table
-                    },
-                );
+                let hovered = self.hovered_row == Some(row_index);
                 let data = row.data.as_ref().expect("process row");
 
                 let mut x = 0;
                 for index in 0..Column::COUNT {
                     let width = self.col_widths[index];
                     let cell = row.cells[index].clone();
+                    // Row background / heatmap cell.
+                    let cell_bg = RECT {
+                        left: x,
+                        top,
+                        right: x + width,
+                        bottom: bottom + 1,
+                    };
+                    unsafe {
+                        if selected {
+                            FillRect(hdc, &cell_bg, self.brush_selected);
+                        } else if hovered {
+                            FillRect(hdc, &cell_bg, self.brush_search);
+                        } else if index >= 3 {
+                            let fraction = heat_fraction(index, data, self.snapshot.as_ref());
+                            let color = blend_color(C_HEAT_BASE, C_HEAT_TOP, fraction);
+                            let brush = make_brush(color);
+                            FillRect(hdc, &cell_bg, brush);
+                            let _ = DeleteObject(HGDIOBJ(brush.0));
+                        } else {
+                            FillRect(hdc, &cell_bg, self.brush_table);
+                        }
+                        if index < Column::COUNT - 1 {
+                            let line = RECT {
+                                left: x + width - 1,
+                                top,
+                                right: x + width,
+                                bottom: bottom + 1,
+                            };
+                            FillRect(hdc, &line, self.brush_line);
+                        }
+                    }
+                    if index == 0 {
+                        let icon_left = x + 28;
+                        let icon_top = top + ((bottom - top) - 16) / 2;
+                        if data.is_root && data.has_children {
+                            let arrow = if data.expanded {
+                                "\u{25BE}"
+                            } else {
+                                "\u{25B8}"
+                            };
+                            let mut arrow_text = wide!(arrow);
+                            let mut arrow_rect = RECT {
+                                left: x + 8,
+                                top,
+                                right: x + 26,
+                                bottom,
+                            };
+                            unsafe {
+                                SelectObject(hdc, HGDIOBJ(self.font_cell.0));
+                                SetTextColor(hdc, C_MUTED);
+                                DrawTextW(
+                                    hdc,
+                                    &mut arrow_text,
+                                    &mut arrow_rect,
+                                    windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT(
+                                        DT_CENTER.0 | DT_SINGLELINE.0 | DT_VCENTER.0,
+                                    ),
+                                );
+                            }
+                        }
+                        if let Some(icon) = row.icon {
+                            unsafe {
+                                let _ = DrawIconEx(
+                                    hdc, icon_left, icon_top, icon, 16, 16, 0, None, DI_NORMAL,
+                                );
+                            }
+                        }
+                    }
                     if cell.len() > 1 {
                         let (font, color, align) = match index {
                             0 => (
@@ -1680,7 +2028,14 @@ impl UiState {
                         SetTextColor(hdc, color);
                         let mut text = cell;
                         let mut text_rect = RECT {
-                            left: x + (if index >= 3 { 6 } else { 10 }),
+                            left: x
+                                + (if index == 0 {
+                                    52
+                                } else if index >= 3 {
+                                    6
+                                } else {
+                                    10
+                                }),
                             top,
                             right: x + width - (if index >= 3 { 10 } else { 6 }),
                             bottom,
@@ -1771,7 +2126,11 @@ fn layout_children(hwnd: HWND) {
 }
 
 fn make_font(height: i32, weight: i32) -> HFONT {
-    let face = wide!("Segoe UI");
+    make_font_face(height, weight, "Segoe UI")
+}
+
+fn make_font_face(height: i32, weight: i32, face: &str) -> HFONT {
+    let face = wide!(face);
     unsafe {
         CreateFontW(
             height,
@@ -1789,6 +2148,46 @@ fn make_font(height: i32, weight: i32) -> HFONT {
             0,
             PCWSTR(face.as_ptr()),
         )
+    }
+}
+
+fn blend_color(a: COLORREF, b: COLORREF, t: f32) -> COLORREF {
+    let t = t.clamp(0.0, 1.0);
+    let channel = |shift: u32| {
+        let ca = ((a.0 >> shift) & 0xFF) as f32;
+        let cb = ((b.0 >> shift) & 0xFF) as f32;
+        (ca + (cb - ca) * t) as u32
+    };
+    COLORREF(channel(0) | (channel(8) << 8) | (channel(16) << 16))
+}
+
+fn heat_fraction(index: usize, data: &ProcessRowData, snapshot: Option<&Snapshot>) -> f32 {
+    let process = &data.process;
+    let raw = match index {
+        3 => (process.cpu_percent / 100.0).clamp(0.0, 1.0),
+        4 => {
+            let total = snapshot
+                .map(|snapshot| snapshot.system.physical_total_bytes)
+                .unwrap_or(0);
+            if total == 0 {
+                0.0
+            } else {
+                ((process.working_set_bytes as f64 / total as f64) * 4.0).clamp(0.0, 1.0) as f32
+            }
+        }
+        5 => ((process.disk_bytes_per_sec / 1_000_000.0) / 50.0)
+            .sqrt()
+            .clamp(0.0, 1.0) as f32,
+        6 => (process.network_megabits_per_sec.unwrap_or(0.0) / 100.0)
+            .sqrt()
+            .clamp(0.0, 1.0) as f32,
+        7 => (process.gpu_percent.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
+        _ => 0.0,
+    };
+    if raw <= 0.0005 {
+        0.0
+    } else {
+        0.18 + 0.82 * raw.sqrt()
     }
 }
 

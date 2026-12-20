@@ -36,21 +36,48 @@ pub struct ProcessGroup {
     pub aggregate: ProcessSnapshot,
 }
 
-/// Group same-name descendants under their highest same-name ancestor.
+/// Group processes the way Task Manager does at the app level:
 ///
-/// Grouping by name avoids attaching independently launched applications to
-/// `explorer.exe` (their creation parent). Icons/metadata come from the root.
+/// 1. Packaged apps (those with an AppUserModelID) group all processes sharing
+///    that AUMID, even when executable names differ. A windowed member is
+///    preferred as the group's root row.
+/// 2. Classic Win32 apps group only same-executable-name descendants. A
+///    different-name helper launched by an app (for example
+///    `DiscordSystemHelper.exe` launched by `Discord.exe`) is NOT absorbed into
+///    the app group; it remains a separate Background/Windows process.
 pub fn build_process_groups(processes: &[ProcessSnapshot], sort: ProcessSort) -> Vec<ProcessGroup> {
     let by_pid: HashMap<u32, &ProcessSnapshot> = processes
         .iter()
         .map(|process| (process.key.pid, process))
         .collect();
 
+    // Pick one representative per AUMID, preferring a process with an app window.
+    let mut app_roots: HashMap<&str, &ProcessSnapshot> = HashMap::new();
+    for process in processes {
+        let Some(app_id) = process.app_id.as_deref() else {
+            continue;
+        };
+        app_roots
+            .entry(app_id)
+            .and_modify(|representative| {
+                let replace = (process.has_window && !representative.has_window)
+                    || (process.has_window == representative.has_window
+                        && process.key < representative.key);
+                if replace {
+                    *representative = process;
+                }
+            })
+            .or_insert(process);
+    }
+
     let mut members_by_root: HashMap<ProcessKey, Vec<ProcessSnapshot>> = HashMap::new();
     for process in processes {
-        let root = group_root(process, &by_pid);
+        let root_key = match process.app_id.as_deref() {
+            Some(app_id) => app_roots[app_id].key,
+            None => same_name_root(process, &by_pid).key,
+        };
         members_by_root
-            .entry(root.key)
+            .entry(root_key)
             .or_default()
             .push(process.clone());
     }
@@ -107,43 +134,6 @@ pub fn build_process_groups(processes: &[ProcessSnapshot], sort: ProcessSort) ->
     }
     ordered.sort_by_key(|group| group.category);
     ordered
-}
-
-/// Find the row a process should be grouped under.
-///
-/// First collapse same-name ancestry (Firefox helper processes). Then, if the
-/// resulting root was launched by a non-shell process that owns an app window
-/// (for example Discord launching `DiscordSystemHelper.exe`), attach it to
-/// that windowed app's group. Children of `explorer.exe` are deliberately not
-/// attached, because Explorer is the creation parent for independently opened
-/// applications.
-fn group_root<'a>(
-    process: &'a ProcessSnapshot,
-    by_pid: &HashMap<u32, &'a ProcessSnapshot>,
-) -> &'a ProcessSnapshot {
-    let same_root = same_name_root(process, by_pid);
-    let Some(parent) = by_pid.get(&same_root.parent_pid).copied() else {
-        return same_root;
-    };
-    if parent.key == same_root.key
-        || !parent.has_window
-        || parent.name.eq_ignore_ascii_case("explorer.exe")
-    {
-        return same_root;
-    }
-    if parent.key.start_time_100ns > 0
-        && same_root.key.start_time_100ns > 0
-        && parent.key.start_time_100ns > same_root.key.start_time_100ns
-    {
-        return same_root;
-    }
-
-    let parent_root = same_name_root(parent, by_pid);
-    if parent_root.key == same_root.key {
-        same_root
-    } else {
-        parent_root
-    }
 }
 
 fn same_name_root<'a>(
@@ -255,6 +245,7 @@ mod tests {
             executable_path: None,
             is_windows_image: false,
             has_window: false,
+            app_id: None,
         }
     }
 
@@ -266,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn same_name_children_join_the_root_but_other_apps_do_not() {
+    fn different_name_helpers_stay_separate_background_processes() {
         let mut explorer = process(100, 0, "explorer.exe");
         explorer.has_window = true;
         let mut firefox_root = process(200, 100, "firefox.exe");
@@ -291,14 +282,23 @@ mod tests {
             .iter()
             .find(|group| group.root.pid == 200)
             .expect("firefox group");
-        assert_eq!(firefox.members.len(), 3);
+        assert_eq!(firefox.members.len(), 2);
         assert_eq!(firefox.members[0].key.pid, 200);
         assert!(firefox.members.iter().any(|member| member.key.pid == 201));
-        assert!(firefox.members.iter().any(|member| member.key.pid == 202));
+        assert!(!firefox.members.iter().any(|member| member.key.pid == 202));
         assert_eq!(firefox.category, ProcessCategory::Apps);
-        assert!((firefox.aggregate.cpu_percent - 7.0).abs() < 1e-4);
+        assert!((firefox.aggregate.cpu_percent - 6.0).abs() < 1e-4);
         assert_eq!(firefox.aggregate.working_set_bytes, 500);
         assert_eq!(firefox.aggregate.gpu_percent, Some(3.0));
+
+        // DiscordSystemHelper/Discord_clips-style helper launched by an app but
+        // with a different executable name must stay a Background process.
+        let helper = groups
+            .iter()
+            .find(|group| group.root.pid == 202)
+            .expect("helper group");
+        assert_eq!(helper.members.len(), 1);
+        assert_eq!(helper.category, ProcessCategory::Background);
 
         // explorer.exe must not absorb Firefox or other independently launched
         // applications just because it was their creation parent.
@@ -314,6 +314,28 @@ mod tests {
             .expect("notepad group");
         assert_eq!(notepad.members.len(), 1);
         assert_eq!(notepad.category, ProcessCategory::Background);
+    }
+
+    #[test]
+    fn packaged_app_helpers_with_same_aumid_join_the_app_group() {
+        let mut terminal = process(400, 0, "WindowsTerminal.exe");
+        terminal.has_window = true;
+        terminal.app_id = Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".to_string());
+        let mut helper = process(401, 400, "OpenConsole.exe");
+        helper.app_id = Some("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App".to_string());
+        helper.is_windows_image = true;
+        let mut other = process(500, 0, "Discord.exe");
+        other.has_window = true;
+        other.app_id = Some("com.squirrel.Discord.Discord".to_string());
+
+        let groups = build_process_groups(&[terminal, helper, other], sort_by_cpu());
+        let terminal = groups
+            .iter()
+            .find(|group| group.root.pid == 400)
+            .expect("terminal group");
+        assert_eq!(terminal.members.len(), 2);
+        assert_eq!(terminal.category, ProcessCategory::Apps);
+        assert!(terminal.members.iter().any(|member| member.key.pid == 401));
     }
 
     #[test]
