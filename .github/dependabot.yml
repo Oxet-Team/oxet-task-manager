@@ -1,19 +1,8 @@
 version: 2
 updates:
-  - package-ecosystem: cargo
-    directory: "/"
-    schedule:
-      interval: weekly
-    groups:
-      rust-dependencies:
-        patterns:
-          - "*"
-    ignore:
-      # WGPUI is pinned deliberately; review upgrades manually against the
-      # accessibility and resource-budget gates in ADR 0001.
-      - dependency-name: wgpui
-      - dependency-name: wgpui_derive
-
+  # Rust dependency updates are reviewed manually for now. WGPUI is pinned,
+  # the windows crate must stay on WGPUI's 0.62.x line, and a grouped update
+  # over the ~700-crate transitive graph is too broad to review automatically.
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
