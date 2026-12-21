@@ -6,7 +6,6 @@
 
 #![cfg_attr(not(windows), allow(unused))]
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -33,7 +32,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::UI::Controls::{
     CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW, CDRF_SKIPDEFAULT,
@@ -53,15 +52,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, ReleaseCapture, 
 use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGetFileInfoW};
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExW, DI_NORMAL, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DispatchMessageW, DrawIconEx, GetClientRect, GetCursorPos,
-    GetMessageW, GetSystemMetrics, GetWindowTextLengthW, GetWindowTextW, HICON, HMENU, IDC_ARROW,
-    IDC_SIZEWE, IDI_APPLICATION, LoadCursorW, LoadIconW, MENU_ITEM_FLAGS, MESSAGEBOX_STYLE,
-    MessageBoxW, MoveWindow, PostQuitMessage, RegisterClassExW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW,
-    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, ShowWindow, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW, WindowFromPoint,
+    DestroyIcon, DestroyMenu, DispatchMessageW, DrawIconEx, GWLP_USERDATA, GetClientRect,
+    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowTextLengthW,
+    GetWindowTextW, HICON, HMENU, IDC_ARROW, IDC_SIZEWE, IDI_APPLICATION, LoadCursorW, LoadIconW,
+    MENU_ITEM_FLAGS, MESSAGEBOX_STYLE, MessageBoxW, MoveWindow, PostQuitMessage, RegisterClassExW,
+    SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    WindowFromPoint,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{PCSTR, PCWSTR, PWSTR};
 
 const ITEM_STATE_SELECTED_FOCUSED: LIST_VIEW_ITEM_STATE_FLAGS =
     LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
@@ -97,6 +97,7 @@ const WM_TIMER: u32 = 0x0113;
 const WM_SETFONT: u32 = 0x0030;
 const WM_CTLCOLOREDIT: u32 = 0x0133;
 const WM_CTLCOLORSTATIC: u32 = 0x0138;
+const WM_GETMINMAXINFO: u32 = 0x0024;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_MOUSEMOVE: u32 = 0x0200;
@@ -170,10 +171,6 @@ macro_rules! wide {
     }};
 }
 
-thread_local! {
-    static STATE: RefCell<Option<UiState>> = const { RefCell::new(None) };
-}
-
 /// Open the native Task Manager window and pump snapshots/action results.
 pub fn run(
     snapshots: Receiver<Snapshot>,
@@ -181,6 +178,7 @@ pub fn run(
     action_results: Receiver<ActionResult>,
 ) {
     unsafe {
+        enable_dark_native_menus();
         let icc = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_LISTVIEW_CLASSES,
@@ -259,7 +257,8 @@ pub fn run(
         );
 
         let state = UiState::new(hwnd, instance, snapshots, commands, action_results);
-        STATE.with(|cell| *cell.borrow_mut() = Some(state));
+        let state_ptr = Box::into_raw(Box::new(state));
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
 
         layout_children(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -274,20 +273,47 @@ pub fn run(
     }
 }
 
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let destroying = msg == WM_DESTROY;
-    let state = STATE.with(|cell| cell.borrow_mut().take());
-
-    if let Some(mut state) = state {
-        let result = state.handle_message(hwnd, msg, wparam, lparam);
-        if !destroying {
-            STATE.with(|cell| *cell.borrow_mut() = Some(state));
-        }
-        result
-    } else {
-        // SAFETY: Window procedure forwarding to the default handler.
-        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+/// Ask Windows' built-in menu/control theme engine for dark native popups
+/// (context menus, message boxes) where the OS supports it.
+unsafe fn enable_dark_native_menus() {
+    let name = wide!("uxtheme.dll");
+    // SAFETY: Standard dynamic lookup; failures simply leave system defaults.
+    let Ok(module) = (unsafe { LoadLibraryW(PCWSTR(name.as_ptr())) }) else {
+        return;
+    };
+    let set_mode = unsafe { GetProcAddress(module, PCSTR(c"SetPreferredAppMode".as_ptr().cast())) };
+    if let Some(function) = set_mode {
+        // SAFETY: Signature is the documented-by-community SetPreferredAppMode(int).
+        let function: unsafe extern "system" fn(i32) -> i32 =
+            unsafe { std::mem::transmute(function) };
+        let _ = unsafe { function(2) }; // ForceDark
     }
+    let flush = unsafe { GetProcAddress(module, PCSTR(c"FlushMenuThemes".as_ptr().cast())) };
+    if let Some(function) = flush {
+        // SAFETY: FlushMenuThemes takes no arguments.
+        let function: unsafe extern "system" fn() = unsafe { std::mem::transmute(function) };
+        unsafe { function() };
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: The pointer is installed in GWLP_USERDATA right after UiState is
+    // boxed, stays valid until WM_DESTROY, and is cleared before freeing.
+    let pointer = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut UiState;
+    if pointer.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    // SAFETY: See above. Keeping state reachable during re-entrant messages
+    // (custom draw, virtual-list text, nested popup loops) is essential.
+    let state = unsafe { &mut *pointer };
+    let result = state.handle_message(hwnd, msg, wparam, lparam);
+    if msg == WM_DESTROY {
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(pointer));
+        }
+    }
+    result
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -715,6 +741,14 @@ impl UiState {
         match msg {
             WM_SIZE => {
                 self.layout(hwnd);
+                LRESULT(0)
+            }
+            WM_GETMINMAXINFO => {
+                let info = unsafe {
+                    &mut *(lparam.0 as *mut windows::Win32::UI::WindowsAndMessaging::MINMAXINFO)
+                };
+                info.ptMinTrackSize.x = 856;
+                info.ptMinTrackSize.y = 620;
                 LRESULT(0)
             }
             WM_ERASEBKGND => {
@@ -1453,20 +1487,28 @@ impl UiState {
         let eff_w = 136;
         let gap = 8;
         let buttons_total = run_w + gap + end_w + gap + eff_w;
-        let buttons_x = (width - 20 - buttons_total).max(500);
-        let search_w = 380.min((buttons_x - 150 - 12).max(160));
-        let search_x = 150 + ((buttons_x - 150 - search_w) / 2).max(0);
+        let compact = width < 1120;
+        let buttons_x = (width - 20 - buttons_total).max(160);
         let title_w = 130;
+
+        let (search_x, search_y, search_w, header_top) = if compact {
+            // Narrow windows: title + actions on the first row, full-width search below.
+            (20, 54, (width - 40).max(160), 94)
+        } else {
+            let search_w = 380.min((buttons_x - 150 - 12).max(160));
+            let search_x = 150 + ((buttons_x - 150 - search_w) / 2).max(0);
+            (search_x, 15, search_w, 52)
+        };
 
         self.search_rect = RECT {
             left: search_x - 2,
-            top: 12,
+            top: search_y - 3,
             right: search_x + search_w + 2,
-            bottom: 44,
+            bottom: search_y + 29,
         };
         unsafe {
             let _ = MoveWindow(self.title, 20, 10, title_w, 36, true);
-            let _ = MoveWindow(self.search, search_x, 15, search_w, 26, true);
+            let _ = MoveWindow(self.search, search_x, search_y, search_w, 26, true);
             let _ = MoveWindow(self.run_button, buttons_x, 12, run_w, 30, true);
             let _ = MoveWindow(
                 self.end_button,
@@ -1488,14 +1530,15 @@ impl UiState {
 
         self.header_rect = RECT {
             left: 16,
-            top: 52,
+            top: header_top,
             right: width - 16,
-            bottom: 100,
+            bottom: header_top + 48,
         };
+        let list_top = header_top + 48;
         let list_w = (width - 32).max(400);
-        let list_h = (height - 116).max(120);
+        let list_h = (height - list_top - 16).max(120);
         unsafe {
-            let _ = MoveWindow(self.list, 16, 100, list_w, list_h, true);
+            let _ = MoveWindow(self.list, 16, list_top, list_w, list_h, true);
         }
         let new_list_width = (list_w - 2).max(300);
         if self.col_widths[0] == 0 {
@@ -2115,13 +2158,12 @@ fn insert_column(list: HWND, index: i32, text: &str, width: i32, format: LVCOLUM
 }
 
 fn layout_children(hwnd: HWND) {
-    // Take the state out while layout sends window messages; ListView can
-    // synchronously notify the parent, and the wndproc must never observe a
-    // borrowed RefCell.
-    let state = STATE.with(|cell| cell.borrow_mut().take());
-    if let Some(mut state) = state {
-        state.layout(hwnd);
-        STATE.with(|cell| *cell.borrow_mut() = Some(state));
+    // SAFETY: The pointer is installed in GWLP_USERDATA for the lifetime of
+    // the window.
+    let pointer = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut UiState;
+    if !pointer.is_null() {
+        // SAFETY: See above.
+        unsafe { (*pointer).layout(hwnd) };
     }
 }
 
