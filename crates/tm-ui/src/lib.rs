@@ -1703,9 +1703,10 @@ unsafe fn hicon_to_image(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) 
     if lines == 0 {
         return None;
     }
+    // GetDIBits returns BGRA, which is the channel order GPUI's RenderImage
+    // expects. Do not swap to RGBA here or red and blue will be inverted.
     let has_alpha = pixels.chunks_exact(4).any(|pixel| pixel[3] != 0);
     for pixel in pixels.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
         if !has_alpha {
             if pixel[0] == 0 && pixel[1] == 0 && pixel[2] == 0 {
                 pixel[3] = 0;
