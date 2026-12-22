@@ -3,16 +3,19 @@
 use std::collections::{HashMap, HashSet};
 use std::mem::size_of;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use flume::{Receiver, Sender};
 use gpui::{
     AnyElement, App, AppContext, Bounds, ClipboardItem, Context, FocusHandle, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
-    ParentElement, Pixels, QuitMode, Render, RenderImage, StatefulInteractiveElement,
-    Styled, StyledImage, TaskExt, TitlebarOptions, Window, WindowBounds, WindowOptions, div, img, px, rgb, size,
-    uniform_list,
+    ParentElement, Pixels, QuitMode, Render, RenderImage, ScrollStrategy, StatefulInteractiveElement,
+    Styled, StyledImage, Subscription, TaskExt, TitlebarOptions, UniformListScrollHandle, Window,
+    WindowBounds, WindowOptions, div, img, point, px, rgb, size, uniform_list,
 };
+use serde::{Deserialize, Serialize};
 use gpui_platform::application;
 use tm_core::{
     ActionResult, AppCommand, ProcessCategory, ProcessKey, ProcessSnapshot, ProcessSort,
@@ -24,6 +27,11 @@ use tm_core::{
 const COLUMN_COUNT: usize = 8;
 const COLUMN_MIN: [f32; COLUMN_COUNT] = [100.0, 96.0, 120.0, 68.0, 76.0, 76.0, 76.0, 60.0];
 const COLUMN_DEFAULT: [f32; COLUMN_COUNT] = [420.0, 124.0, 170.0, 76.0, 88.0, 88.0, 88.0, 66.0];
+const RUN_DIALOG_W: f32 = 470.0;
+const RUN_DIALOG_H: f32 = 238.0;
+const DETAILS_DIALOG_W: f32 = 620.0;
+const DETAILS_DIALOG_H: f32 = 552.0;
+const NOTICE_DURATION: Duration = Duration::from_secs(4);
 
 const BG: u32 = 0x1c1c1c;
 const TABLE_BG: u32 = 0x1a1a1a;
@@ -62,6 +70,23 @@ impl Column {
 
     fn index(self) -> usize {
         self as usize
+    }
+
+    fn from_index(index: usize) -> Option<Self> {
+        Self::ALL.get(index).copied()
+    }
+
+    fn from_sort_column(column: ProcessSortColumn) -> Self {
+        match column {
+            ProcessSortColumn::Name => Column::Name,
+            ProcessSortColumn::Status => Column::Status,
+            ProcessSortColumn::Publisher => Column::Publisher,
+            ProcessSortColumn::CpuPercent => Column::Cpu,
+            ProcessSortColumn::Memory => Column::Memory,
+            ProcessSortColumn::Disk => Column::Disk,
+            ProcessSortColumn::Network => Column::Network,
+            ProcessSortColumn::Gpu => Column::Gpu,
+        }
     }
 
     fn sort_column(self) -> ProcessSortColumn {
@@ -137,6 +162,119 @@ impl FlatRow {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct SavedWindow {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    #[serde(default)]
+    maximized: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct UiPrefs {
+    #[serde(default)]
+    window: Option<SavedWindow>,
+    #[serde(default = "default_sort_column")]
+    sort_column: usize,
+    #[serde(default = "default_true")]
+    sort_descending: bool,
+    #[serde(default = "default_widths")]
+    widths: [f32; COLUMN_COUNT],
+    #[serde(default = "default_true")]
+    name_auto_grow: bool,
+}
+
+fn default_sort_column() -> usize {
+    Column::Cpu.index()
+}
+
+fn default_widths() -> [f32; COLUMN_COUNT] {
+    COLUMN_DEFAULT
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for UiPrefs {
+    fn default() -> Self {
+        Self {
+            window: None,
+            sort_column: default_sort_column(),
+            sort_descending: true,
+            widths: COLUMN_DEFAULT,
+            name_auto_grow: true,
+        }
+    }
+}
+
+impl UiPrefs {
+    fn path() -> PathBuf {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("Oxet").join("Task Manager").join("ui-state.json")
+    }
+
+    fn load() -> Self {
+        std::fs::read_to_string(Self::path())
+            .ok()
+            .and_then(|text| serde_json::from_str::<Self>(&text).ok())
+            .map(Self::sanitized)
+            .unwrap_or_default()
+    }
+
+    fn sanitized(mut self) -> Self {
+        for (index, width) in self.widths.iter_mut().enumerate() {
+            if !width.is_finite() {
+                self.widths = COLUMN_DEFAULT;
+                break;
+            }
+            *width = width.clamp(COLUMN_MIN[index], 1400.0);
+        }
+        if self.sort_column >= COLUMN_COUNT {
+            self.sort_column = default_sort_column();
+        }
+        if let Some(window) = &mut self.window {
+            if !window.x.is_finite()
+                || !window.y.is_finite()
+                || !window.width.is_finite()
+                || !window.height.is_finite()
+            {
+                self.window = None;
+            } else {
+                window.width = window.width.clamp(840.0, 3840.0);
+                window.height = window.height.clamp(580.0, 2160.0);
+            }
+        }
+        self
+    }
+
+    fn save(&self) {
+        let path = Self::path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+
+    fn sort(&self) -> ProcessSort {
+        let column = Column::from_index(self.sort_column)
+            .map(Column::sort_column)
+            .unwrap_or(ProcessSortColumn::CpuPercent);
+        let direction = if self.sort_descending {
+            SortDirection::Descending
+        } else {
+            SortDirection::Ascending
+        };
+        ProcessSort { column, direction }
+    }
+}
+
 #[derive(Clone)]
 struct MenuState {
     x: Pixels,
@@ -145,6 +283,8 @@ struct MenuState {
     has_children: bool,
     expanded: bool,
     targets: Vec<ProcessTarget>,
+    tree_targets: Vec<ProcessTarget>,
+    process: ProcessSnapshot,
     display_name: String,
     path: Option<String>,
     efficiency_enabled: bool,
@@ -158,7 +298,12 @@ enum ModalState {
         label: String,
         targets: Vec<ProcessTarget>,
     },
-    RunTask,
+    RunTask {
+        admin: bool,
+    },
+    Details {
+        process: Box<ProcessSnapshot>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -179,13 +324,20 @@ struct SpikeApp {
     menu: Option<MenuState>,
     modal: ModalState,
     notice: Option<(bool, String)>,
+    notice_seq: u64,
     query: String,
+    query_focused: bool,
     run_query: String,
+    paused: bool,
     focus: FocusHandle,
+    list_scroll: UniformListScrollHandle,
     widths: [f32; COLUMN_COUNT],
     name_auto_grow: bool,
     resizing: Option<ResizeDrag>,
     icons: HashMap<Option<String>, Option<Arc<RenderImage>>>,
+    preferences: UiPrefs,
+    prefs_seq: u64,
+    bounds_subscription: Option<Subscription>,
 }
 
 impl SpikeApp {
@@ -193,6 +345,7 @@ impl SpikeApp {
         snapshots: Receiver<Snapshot>,
         commands: Sender<AppCommand>,
         results: Receiver<ActionResult>,
+        preferences: UiPrefs,
         cx: &mut Context<Self>,
     ) -> Self {
         cx.spawn(async move |this, cx| {
@@ -202,8 +355,10 @@ impl SpikeApp {
                 let Some(snapshot) = next else { break };
                 if this
                     .update(cx, |this, cx| {
-                        this.apply_snapshot(snapshot);
-                        cx.notify();
+                        if !this.paused {
+                            this.apply_snapshot(snapshot);
+                            cx.notify();
+                        }
                     })
                     .is_err()
                 {
@@ -220,8 +375,7 @@ impl SpikeApp {
                 let Some(result) = next else { break };
                 if this
                     .update(cx, |this, cx| {
-                        this.notice = Some((result.ok, result.message));
-                        cx.notify();
+                        this.show_notice(result.ok, &result.message, cx);
                     })
                     .is_err()
                 {
@@ -231,10 +385,13 @@ impl SpikeApp {
         })
         .detach();
 
+        let sort = preferences.sort();
+        let widths = preferences.widths;
+        let name_auto_grow = preferences.name_auto_grow;
         Self {
             snapshot: None,
             processes: Vec::new(),
-            sort: ProcessSort::default(),
+            sort,
             rows: Vec::new(),
             expanded: HashSet::new(),
             selected: None,
@@ -242,14 +399,89 @@ impl SpikeApp {
             menu: None,
             modal: ModalState::None,
             notice: None,
+            notice_seq: 0,
             query: String::new(),
+            query_focused: false,
             run_query: String::new(),
+            paused: false,
             focus: cx.focus_handle(),
-            widths: COLUMN_DEFAULT,
-            name_auto_grow: true,
+            list_scroll: UniformListScrollHandle::new(),
+            widths,
+            name_auto_grow,
             resizing: None,
             icons: HashMap::new(),
+            preferences,
+            prefs_seq: 0,
+            bounds_subscription: None,
         }
+    }
+
+    fn show_notice(&mut self, ok: bool, message: &str, cx: &mut Context<Self>) {
+        self.notice_seq = self.notice_seq.wrapping_add(1);
+        let seq = self.notice_seq;
+        self.notice = Some((ok, message.to_string()));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTICE_DURATION).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.notice_seq == seq {
+                    this.notice = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn current_preferences(&self) -> UiPrefs {
+        let mut preferences = self.preferences.clone();
+        preferences.sort_column = Column::from_sort_column(self.sort.column).index();
+        preferences.sort_descending = self.sort.direction == SortDirection::Descending;
+        preferences.widths = self.widths;
+        preferences.name_auto_grow = self.name_auto_grow;
+        preferences
+    }
+
+    fn persist_preferences(&mut self, cx: &mut Context<Self>) {
+        self.preferences = self.current_preferences();
+        self.prefs_seq = self.prefs_seq.wrapping_add(1);
+        let seq = self.prefs_seq;
+        let preferences = self.preferences.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(350)).await;
+            let _ = this.update(cx, |this, _| {
+                if this.prefs_seq == seq {
+                    preferences.save();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn capture_window_bounds(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let (bounds, maximized) = match window.window_bounds() {
+            WindowBounds::Maximized(bounds) | WindowBounds::Fullscreen(bounds) => (bounds, true),
+            WindowBounds::Windowed(bounds) => (bounds, false),
+        };
+        let saved = SavedWindow {
+            x: bounds.origin.x.as_f32(),
+            y: bounds.origin.y.as_f32(),
+            width: bounds.size.width.as_f32(),
+            height: bounds.size.height.as_f32(),
+            maximized,
+        };
+        if let Some(existing) = &self.preferences.window {
+            let unchanged = (existing.x - saved.x).abs() < 0.5
+                && (existing.y - saved.y).abs() < 0.5
+                && (existing.width - saved.width).abs() < 0.5
+                && (existing.height - saved.height).abs() < 0.5
+                && existing.maximized == saved.maximized;
+            if unchanged {
+                return;
+            }
+        }
+        self.preferences.window = Some(saved);
+        self.persist_preferences(cx);
     }
 
     fn resolve_icon(&mut self, path: Option<&str>) -> Option<Arc<RenderImage>> {
@@ -352,10 +584,49 @@ impl SpikeApp {
         }
         if let Some(menu) = &self.menu {
             let key = self.selected.unwrap_or(menu.group_root);
-            let _ = key;
             if !self.rows.iter().any(|row| row.process_key() == Some(key)) {
                 self.menu = None;
             }
+        }
+    }
+
+    fn tree_targets_for(&self, data: &FlatProcess) -> Vec<ProcessTarget> {
+        let Some(snapshot) = &self.snapshot else {
+            return data.targets.clone();
+        };
+        let mut included: HashSet<ProcessKey> =
+            data.targets.iter().map(|target| target.key).collect();
+        let mut parent_pids: HashSet<u32> =
+            data.targets.iter().map(|target| target.key.pid).collect();
+        loop {
+            let mut added = false;
+            for process in &snapshot.processes {
+                if parent_pids.contains(&process.parent_pid) && included.insert(process.key) {
+                    parent_pids.insert(process.key.pid);
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        snapshot
+            .processes
+            .iter()
+            .filter(|process| included.contains(&process.key))
+            .map(|process| ProcessTarget {
+                key: process.key,
+                name: process.name.clone(),
+                efficiency_mode: process.efficiency_mode,
+            })
+            .collect()
+    }
+
+    fn end_task_label(process: &ProcessSnapshot, is_root: bool, group_size: usize) -> String {
+        if is_root && group_size > 1 {
+            format!("{} ({} processes)", process.name, group_size)
+        } else {
+            format!("{} (PID {})", process.name, process.key.pid)
         }
     }
 
@@ -374,6 +645,7 @@ impl SpikeApp {
     fn toggle_sort(&mut self, column: ProcessSortColumn, cx: &mut Context<Self>) {
         self.sort = self.sort.toggled(column);
         self.rebuild_rows();
+        self.persist_preferences(cx);
         cx.notify();
     }
 
@@ -387,7 +659,7 @@ impl SpikeApp {
 
     fn send_command(&mut self, command: AppCommand, cx: &mut Context<Self>) {
         if self.commands.send(command).is_err() {
-            self.notice = Some((false, "Action worker unavailable".to_string()));
+            self.show_notice(false, "Action worker unavailable", cx);
         }
         self.menu = None;
         self.modal = ModalState::None;
@@ -400,8 +672,10 @@ impl SpikeApp {
         };
         let Some(data) = row.process() else { return };
         self.selected = Some(key);
+        self.query_focused = false;
         self.modal = ModalState::None;
         let details = process_details(&data.process);
+        let tree_targets = self.tree_targets_for(data);
         self.menu = Some(MenuState {
             x,
             y,
@@ -409,6 +683,8 @@ impl SpikeApp {
             has_children: data.group_size > 1,
             expanded: self.expanded.contains(&data.group_root),
             targets: data.targets.clone(),
+            tree_targets,
+            process: data.process.clone(),
             display_name: data.process.name.clone(),
             path: data.process.executable_path.clone(),
             efficiency_enabled: !data.targets.iter().all(|t| t.efficiency_mode),
@@ -427,16 +703,19 @@ impl SpikeApp {
 
     fn request_end_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(data) = self.selected_row() else { return };
-        let label = if data.is_root && data.group_size > 1 {
-            format!("{} ({} processes)", data.process.name, data.group_size)
-        } else {
-            format!("{} (PID {})", data.process.name, data.process.key.pid)
-        };
+        let label = Self::end_task_label(&data.process, data.is_root, data.group_size);
+        self.open_end_dialog(label, data.targets, window, cx);
+    }
+
+    fn open_end_dialog(
+        &mut self,
+        label: String,
+        targets: Vec<ProcessTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.menu = None;
-        self.modal = ModalState::EndTask {
-            label,
-            targets: data.targets,
-        };
+        self.modal = ModalState::EndTask { label, targets };
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -456,7 +735,7 @@ impl SpikeApp {
     fn open_run_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         self.run_query.clear();
-        self.modal = ModalState::RunTask;
+        self.modal = ModalState::RunTask { admin: false };
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -466,12 +745,84 @@ impl SpikeApp {
         if command.is_empty() {
             return;
         }
+        let admin = matches!(self.modal, ModalState::RunTask { admin: true });
         self.run_query.clear();
-        self.send_command(AppCommand::RunNewTask { command }, cx);
+        let command = if admin {
+            AppCommand::RunNewTaskElevated { command }
+        } else {
+            AppCommand::RunNewTask { command }
+        };
+        self.send_command(command, cx);
     }
 
-    fn handle_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn copy_selected_details(&mut self, cx: &mut Context<Self>) {
+        let Some(data) = self.selected_row() else {
+            return;
+        };
+        let details = process_details(&data.process);
+        cx.write_to_clipboard(ClipboardItem::new_string(details));
+        self.show_notice(true, "Process details copied to the clipboard.", cx);
+    }
+
+    fn select_process_row(
+        &mut self,
+        offset: isize,
+        absolute: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let indices: Vec<usize> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| matches!(row.kind, RowKind::Process(_)))
+            .map(|(index, _)| index)
+            .collect();
+        if indices.is_empty() {
+            return;
+        }
+        let current = self.selected.and_then(|key| {
+            indices
+                .iter()
+                .position(|&index| self.rows[index].process_key() == Some(key))
+        });
+        let next = match absolute {
+            Some(0) => 0,
+            Some(_) => indices.len() - 1,
+            None => match current {
+                Some(position) => (position as isize + offset)
+                    .clamp(0, indices.len() as isize - 1) as usize,
+                None => {
+                    if offset >= 0 {
+                        0
+                    } else {
+                        indices.len() - 1
+                    }
+                }
+            },
+        };
+        let index = indices[next];
+        if let Some(key) = self.rows[index].process_key() {
+            self.selected = Some(key);
+            self.query_focused = false;
+            self.list_scroll
+                .scroll_to_item(index, ScrollStrategy::Nearest);
+            cx.notify();
+        }
+    }
+
+    fn toggle_selected_group(&mut self, cx: &mut Context<Self>) {
+        let Some(data) = self.selected_row() else {
+            return;
+        };
+        if data.is_root && data.has_children {
+            self.toggle_group(data.group_root, cx);
+        }
+    }
+
+    fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        let control = event.keystroke.modifiers.control;
+        let alt = event.keystroke.modifiers.alt;
         let typed = event
             .keystroke
             .key_char
@@ -479,50 +830,87 @@ impl SpikeApp {
             .filter(|ch| !ch.chars().any(char::is_control));
 
         match self.modal.clone() {
-            ModalState::RunTask => {
-                match key {
-                    "escape" => {
-                        self.modal = ModalState::None;
-                        self.run_query.clear();
+            ModalState::RunTask { .. } => {
+                if key == "escape" {
+                    self.modal = ModalState::None;
+                    self.run_query.clear();
+                } else if key == "enter" {
+                    self.submit_run_task(cx);
+                } else if key == "backspace" {
+                    self.run_query.pop();
+                } else if alt && key.eq_ignore_ascii_case("a") {
+                    if let ModalState::RunTask { admin } = &mut self.modal {
+                        *admin = !*admin;
                     }
-                    "enter" => self.submit_run_task(cx),
-                    "backspace" => {
-                        self.run_query.pop();
-                    }
-                    _ => {
-                        if let Some(ch) = typed {
-                            self.run_query.push_str(ch);
-                        }
+                } else if let Some(ch) = typed {
+                    if !control && !alt {
+                        self.run_query.push_str(ch);
                     }
                 }
                 cx.notify();
                 return;
             }
             ModalState::EndTask { targets, .. } => {
-                match key {
-                    "escape" => self.modal = ModalState::None,
-                    "enter" => self.send_command(AppCommand::EndTask { targets }, cx),
-                    _ => {}
+                if key == "escape" {
+                    self.modal = ModalState::None;
+                } else if key == "enter" {
+                    self.send_command(AppCommand::EndTask { targets }, cx);
                 }
                 cx.notify();
+                return;
+            }
+            ModalState::Details { .. } => {
+                if key == "escape" || key == "enter" {
+                    self.modal = ModalState::None;
+                    window.focus(&self.focus, cx);
+                    cx.notify();
+                }
                 return;
             }
             ModalState::None => {}
         }
 
-        if self.menu.is_some() && key == "escape" {
-            self.menu = None;
+        if self.menu.is_some() {
+            if key == "escape" {
+                self.menu = None;
+                cx.notify();
+            }
+            return;
+        }
+
+        if control && key.eq_ignore_ascii_case("f") {
+            self.query_focused = true;
+            window.focus(&self.focus, cx);
             cx.notify();
+            return;
+        }
+        if control && key.eq_ignore_ascii_case("c") {
+            if self.selected.is_some() {
+                self.copy_selected_details(cx);
+            }
             return;
         }
 
         match key {
+            "down" => self.select_process_row(1, None, cx),
+            "up" => self.select_process_row(-1, None, cx),
+            "home" => self.select_process_row(0, Some(0), cx),
+            "end" => self.select_process_row(0, Some(usize::MAX), cx),
+            "pageup" => self.select_process_row(-10, None, cx),
+            "pagedown" => self.select_process_row(10, None, cx),
+            "delete" => {
+                if self.selected.is_some() {
+                    self.request_end_selected(window, cx);
+                }
+            }
+            "enter" => self.toggle_selected_group(cx),
             "escape" => {
                 if !self.query.is_empty() {
                     self.query.clear();
                     self.rebuild_rows();
-                    cx.notify();
                 }
+                self.query_focused = false;
+                cx.notify();
             }
             "backspace" => {
                 if self.query.pop().is_some() {
@@ -532,9 +920,12 @@ impl SpikeApp {
             }
             _ => {
                 if let Some(ch) = typed {
-                    self.query.push_str(ch);
-                    self.rebuild_rows();
-                    cx.notify();
+                    if !control && !alt {
+                        self.query_focused = true;
+                        self.query.push_str(ch);
+                        self.rebuild_rows();
+                        cx.notify();
+                    }
                 }
             }
         }
@@ -583,9 +974,10 @@ impl Render for SpikeApp {
             .map(|s| s.system.physical_total_bytes)
             .unwrap_or(0);
         let focus = self.focus.clone();
-        let search_focused = focus.is_focused(window);
+        let search_focused = self.query_focused;
         let modal_state = self.modal.clone();
         let query_empty = self.query.is_empty();
+        let list_scroll = self.list_scroll.clone();
 
         let title = div()
             .text_2xl()
@@ -596,12 +988,14 @@ impl Render for SpikeApp {
         } else {
             format!("{}{}", self.query, if search_focused { "|" } else { "" })
         };
-        let search = div()
-            .id("spike-search")
+        let mut search = div()
+            .id("tm-search")
             .flex()
+            .flex_row()
             .items_center()
             .h(px(32.0))
-            .px_3()
+            .pl(px(12.0))
+            .pr(px(6.0))
             .rounded_md()
             .border_1()
             .border_color(rgb(if search_focused { 0x4c7fb8 } else { 0x383838 }))
@@ -610,11 +1004,45 @@ impl Render for SpikeApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
+                    this.query_focused = true;
                     window.focus(&this.focus, cx);
                     cx.notify();
                 }),
             )
-            .child(search_text);
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .child(search_text),
+            );
+        if !query_empty {
+            search = search.child(
+                div()
+                    .id("tm-search-clear")
+                    .ml(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .rounded_sm()
+                    .text_color(rgb(MUTED))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(0x3a3a3a)).text_color(rgb(TEXT)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.query.clear();
+                            this.query_focused = true;
+                            this.rebuild_rows();
+                            window.focus(&this.focus, cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child("×"),
+            );
+        }
 
         let buttons = div()
             .flex()
@@ -622,25 +1050,35 @@ impl Render for SpikeApp {
             .items_center()
             .gap_2()
             .child(toolbar_button(
-                "spike-run",
+                "tm-run",
                 "\u{E710}",
                 "Run new task",
                 true,
                 cx.listener(|this, _, window, cx| this.open_run_dialog(window, cx)),
             ))
             .child(toolbar_button(
-                "spike-end",
+                "tm-end",
                 "\u{E733}",
                 "End task",
                 has_selection,
                 cx.listener(|this, _, window, cx| this.request_end_selected(window, cx)),
             ))
             .child(toolbar_button(
-                "spike-eff",
+                "tm-eff",
                 "\u{F1E8}",
                 "Efficiency mode",
                 has_selection,
                 cx.listener(|this, _, _, cx| this.toggle_selected_efficiency(cx)),
+            ))
+            .child(toolbar_button(
+                "tm-pause",
+                if self.paused { "\u{E768}" } else { "\u{E769}" },
+                if self.paused { "Resume" } else { "Pause" },
+                true,
+                cx.listener(|this, _, _, cx| {
+                    this.paused = !this.paused;
+                    cx.notify();
+                }),
             ));
 
         let toolbar = if compact {
@@ -713,7 +1151,7 @@ impl Render for SpikeApp {
                     .min_h(px(0.0))
                     .child(
                         uniform_list(
-                            "spike-rows",
+                            "tm-rows",
                             row_count,
                             cx.processor(move |this, range: Range<usize>, _window, _cx| {
                                 let mut items = Vec::with_capacity(range.len());
@@ -757,6 +1195,7 @@ impl Render for SpikeApp {
                                                     move |_, _, cx| {
                                                         let _ = left_entity.update(cx, |this, cx| {
                                                             this.selected = Some(key);
+                                                            this.query_focused = false;
                                                             if is_group {
                                                                 if !this.expanded.remove(&group_root) {
                                                                     this.expanded.insert(group_root);
@@ -832,6 +1271,7 @@ impl Render for SpikeApp {
                                 items
                             }),
                         )
+                        .track_scroll(&list_scroll)
                         .size_full(),
                     ),
             );
@@ -861,7 +1301,7 @@ impl Render for SpikeApp {
             );
 
         let mut root = div()
-            .id("gpui-spike-root")
+            .id("tm-root")
             .track_focus(&focus)
             .relative()
             .flex()
@@ -870,14 +1310,15 @@ impl Render for SpikeApp {
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .text_sm()
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
-                this.handle_key(event, cx);
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.handle_key(event, window, cx);
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
                 this.apply_resize_drag(event, cx);
             }))
             .capture_any_mouse_up(cx.listener(|this, _, _, cx| {
                 if this.resizing.take().is_some() {
+                    this.persist_preferences(cx);
                     cx.notify();
                 }
             }))
@@ -922,7 +1363,7 @@ impl Render for SpikeApp {
 
         if let Some(menu) = self.menu.clone() {
             let max_x = (viewport.width.as_f32() - 240.0).max(8.0);
-            let max_y = (viewport.height.as_f32() - 260.0).max(8.0);
+            let max_y = (viewport.height.as_f32() - 330.0).max(8.0);
             let menu_x = menu.x.as_f32().min(max_x).max(8.0);
             let menu_y = menu.y.as_f32().min(max_y).max(8.0);
             let backdrop = div()
@@ -966,26 +1407,40 @@ impl Render for SpikeApp {
                 ));
                 menu_el = menu_el.child(div().h(px(1.0)).w_full().bg(rgb(0x3a3a3a)).my_1());
             }
-            let label = if menu.has_children {
-                format!("{} ({} processes)", menu.display_name, menu.targets.len())
-            } else {
-                format!(
-                    "{} (PID {})",
-                    menu.display_name,
-                    menu.targets.last().map(|t| t.key.pid).unwrap_or(0)
-                )
-            };
+            let label = SpikeApp::end_task_label(
+                &menu.process,
+                menu.has_children,
+                menu.targets.len(),
+            );
             let targets = menu.targets.clone();
+            let end_label = label.clone();
             menu_el = menu_el.child(menu_item(
-                "spike-menu-end",
+                "tm-menu-end",
                 "End task",
-                cx.listener(move |this, _, _, cx| {
-                    this.menu = None;
-                    this.modal = ModalState::EndTask {
-                        label: label.clone(),
-                        targets: targets.clone(),
-                    };
-                    cx.notify();
+                cx.listener(move |this, _, window, cx| {
+                    this.open_end_dialog(end_label.clone(), targets.clone(), window, cx);
+                }),
+            ));
+            let tree_targets = menu.tree_targets.clone();
+            let tree_label = if tree_targets.len() > 1 {
+                format!(
+                    "{} (process tree, {} processes)",
+                    menu.display_name,
+                    tree_targets.len()
+                )
+            } else {
+                label.clone()
+            };
+            menu_el = menu_el.child(menu_item(
+                "tm-menu-end-tree",
+                "End process tree",
+                cx.listener(move |this, _, window, cx| {
+                    this.open_end_dialog(
+                        tree_label.clone(),
+                        tree_targets.clone(),
+                        window,
+                        cx,
+                    );
                 }),
             ));
             let eff_targets = menu.targets.clone();
@@ -1008,6 +1463,19 @@ impl Render for SpikeApp {
                 }),
             ));
             menu_el = menu_el.child(div().h(px(1.0)).w_full().bg(rgb(0x3a3a3a)).my_1());
+            let menu_process = menu.process.clone();
+            menu_el = menu_el.child(menu_item(
+                "tm-menu-details",
+                "Details",
+                cx.listener(move |this, _, window, cx| {
+                    this.menu = None;
+                    this.modal = ModalState::Details {
+                        process: Box::new(menu_process.clone()),
+                    };
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }),
+            ));
             if let Some(path) = menu.path.clone() {
                 let name = menu.display_name.clone();
                 menu_el = menu_el.child(menu_item(
@@ -1033,8 +1501,7 @@ impl Render for SpikeApp {
                 cx.listener(move |this, _, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(details.clone()));
                     this.menu = None;
-                    this.notice = Some((true, "Process details copied to the clipboard.".to_string()));
-                    cx.notify();
+                    this.show_notice(true, "Process details copied to the clipboard.", cx);
                 }),
             ));
             root = root.child(backdrop).child(menu_el);
@@ -1120,9 +1587,9 @@ impl Render for SpikeApp {
                         .child(card),
                 );
             }
-            ModalState::RunTask => {
+            ModalState::RunTask { admin } => {
                 let backdrop = div()
-                    .id("spike-run-backdrop")
+                    .id("tm-run-backdrop")
                     .absolute()
                     .top_0()
                     .left_0()
@@ -1146,12 +1613,13 @@ impl Render for SpikeApp {
                 let input_text_color = if self.run_query.is_empty() { DIM } else { TEXT };
                 let can_run = !self.run_query.trim().is_empty();
                 let card = div()
-                    .id("spike-run-card")
+                    .id("tm-run-card")
                     .occlude()
                     .flex()
                     .flex_col()
-                    .gap_4()
-                    .w(px(470.0))
+                    .gap_3()
+                    .w(px(RUN_DIALOG_W))
+                    .h(px(RUN_DIALOG_H))
                     .p_5()
                     .rounded_lg()
                     .border_1()
@@ -1166,7 +1634,7 @@ impl Render for SpikeApp {
                     .child(div().text_color(rgb(MUTED)).child("Open:"))
                     .child(
                         div()
-                            .id("spike-run-input")
+                            .id("tm-run-input")
                             .flex()
                             .items_center()
                             .h(px(34.0))
@@ -1188,29 +1656,70 @@ impl Render for SpikeApp {
                     )
                     .child(
                         div()
+                            .id("tm-run-admin")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    if let ModalState::RunTask { admin } = &mut this.modal {
+                                        *admin = !*admin;
+                                    }
+                                    window.focus(&this.focus, cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(16.0))
+                                    .h(px(16.0))
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(rgb(if admin { 0x4c9be8 } else { 0x6a6a6a }))
+                                    .bg(rgb(if admin { 0x2f6fb0 } else { 0x202020 }))
+                                    .text_xs()
+                                    .text_color(rgb(0xffffff))
+                                    .child(if admin { "✓" } else { "" }),
+                            )
+                            .child(
+                                div()
+                                    .text_color(rgb(if admin { TEXT } else { MUTED }))
+                                    .child("Create this task with administrative privileges"),
+                            ),
+                    )
+                    .child(
+                        div()
                             .flex()
                             .flex_row()
                             .justify_end()
                             .gap_2()
+                            .mt_auto()
                             .child(menu_button(
-                                "spike-run-cancel",
+                                "tm-run-cancel",
                                 "Cancel",
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(|this, _, window, cx| {
                                     this.modal = ModalState::None;
                                     this.run_query.clear();
+                                    window.focus(&this.focus, cx);
                                     cx.notify();
                                 }),
                             ))
                             .child(if can_run {
                                 accent_button(
-                                    "spike-run-ok",
+                                    "tm-run-ok",
                                     "OK",
                                     cx.listener(|this, _, _, cx| this.submit_run_task(cx)),
                                 )
                                 .into_any_element()
                             } else {
                                 div()
-                                    .id("spike-run-ok-disabled")
+                                    .id("tm-run-ok-disabled")
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -1222,6 +1731,119 @@ impl Render for SpikeApp {
                                     .child("OK")
                                     .into_any_element()
                             }),
+                    );
+                root = root.child(backdrop).child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(card),
+                );
+            }
+            ModalState::Details { process } => {
+                let process = (*process).clone();
+                let rows = details_rows(&process);
+                let details_text = process_details(&process);
+                let backdrop = div()
+                    .id("tm-details-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .occlude()
+                    .bg(rgb(0x000000))
+                    .opacity(0.55)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.modal = ModalState::None;
+                            window.focus(&this.focus, cx);
+                            cx.notify();
+                        }),
+                    );
+                let mut rows_el = div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_hidden();
+                for (label, value) in rows {
+                    let is_path = label == "Path";
+                    let mut row = div().flex().flex_row().gap_3().w_full();
+                    row = if is_path {
+                        row.items_start().py_1()
+                    } else {
+                        row.items_center().h(px(26.0))
+                    };
+                    rows_el = rows_el.child(row.child(
+                        div()
+                            .w(px(132.0))
+                            .flex_shrink_0()
+                            .text_color(rgb(MUTED))
+                            .child(label.to_string()),
+                    ).child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_color(rgb(TEXT))
+                            .child(value),
+                    ));
+                }
+                let card = div()
+                    .id("tm-details-card")
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .w(px(DETAILS_DIALOG_W))
+                    .h(px(DETAILS_DIALOG_H))
+                    .p_5()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(0x3a3a3a))
+                    .bg(rgb(0x2b2b2b))
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child("Details"),
+                    )
+                    .child(rows_el)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(menu_button(
+                                "tm-details-copy",
+                                "Copy details",
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        details_text.clone(),
+                                    ));
+                                    this.modal = ModalState::None;
+                                    window.focus(&this.focus, cx);
+                                    this.show_notice(
+                                        true,
+                                        "Process details copied to the clipboard.",
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(accent_button(
+                                "tm-details-close",
+                                "Close",
+                                cx.listener(|this, _, window, cx| {
+                                    this.modal = ModalState::None;
+                                    window.focus(&this.focus, cx);
+                                    cx.notify();
+                                }),
+                            )),
                     );
                 root = root.child(backdrop).child(
                     div()
@@ -1609,6 +2231,85 @@ fn process_details(process: &ProcessSnapshot) -> String {
     )
 }
 
+fn format_started_time(start_time_100ns: u64) -> String {
+    if start_time_100ns == 0 {
+        return "—".to_string();
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+        let file_time = FILETIME {
+            dwLowDateTime: (start_time_100ns & 0xFFFF_FFFF) as u32,
+            dwHighDateTime: (start_time_100ns >> 32) as u32,
+        };
+        let mut utc = SYSTEMTIME::default();
+        let mut local = SYSTEMTIME::default();
+        let converted = unsafe {
+            FileTimeToSystemTime(&file_time, &mut utc).is_ok()
+                && SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_ok()
+        };
+        if converted {
+            return format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                local.wYear,
+                local.wMonth,
+                local.wDay,
+                local.wHour,
+                local.wMinute,
+                local.wSecond
+            );
+        }
+    }
+    "—".to_string()
+}
+
+fn details_rows(process: &ProcessSnapshot) -> Vec<(&'static str, String)> {
+    vec![
+        ("Name", process.name.clone()),
+        ("PID", process.key.pid.to_string()),
+        (
+            "Publisher",
+            process.publisher.clone().unwrap_or_else(|| "—".to_string()),
+        ),
+        (
+            "Status",
+            if process.efficiency_mode {
+                "Efficiency mode".to_string()
+            } else {
+                "Normal".to_string()
+            },
+        ),
+        ("CPU", format!("{}%", format_percent(process.cpu_percent))),
+        (
+            "Memory (private WS)",
+            format_bytes(process.private_working_set_bytes),
+        ),
+        (
+            "Working set (total)",
+            format_bytes(process.working_set_bytes),
+        ),
+        ("Private commit", format_bytes(process.private_bytes)),
+        ("Disk", format_disk_rate(process.disk_bytes_per_sec)),
+        (
+            "Network",
+            format_network_rate(process.network_megabits_per_sec),
+        ),
+        ("GPU", format_gpu_percent(process.gpu_percent)),
+        (
+            "Started",
+            format_started_time(process.key.start_time_100ns),
+        ),
+        (
+            "Path",
+            process
+                .executable_path
+                .clone()
+                .unwrap_or_else(|| "—".to_string()),
+        ),
+    ]
+}
+
 #[cfg(windows)]
 fn load_icon(path: Option<&str>) -> Option<Arc<RenderImage>> {
     use windows::core::PCWSTR;
@@ -1745,13 +2446,35 @@ pub fn run(
     commands: Sender<AppCommand>,
     results: Receiver<ActionResult>,
 ) {
+    let preferences = UiPrefs::load();
     application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
-            let bounds = Bounds::centered(None, size(px(1320.0), px(840.0)), cx);
+            let window_bounds = match &preferences.window {
+                Some(saved)
+                    if saved.width >= 840.0
+                        && saved.height >= 580.0
+                        && saved.x >= -saved.width + 100.0
+                        && saved.y >= 0.0
+                        && saved.x < 10_000.0
+                        && saved.y < 10_000.0 =>
+                {
+                    let restore = Bounds::new(
+                        point(px(saved.x), px(saved.y)),
+                        size(px(saved.width), px(saved.height)),
+                    );
+                    if saved.maximized {
+                        WindowBounds::Maximized(restore)
+                    } else {
+                        WindowBounds::Windowed(restore)
+                    }
+                }
+                _ => WindowBounds::centered(None, size(px(1320.0), px(840.0)), cx),
+            };
+            let initial_preferences = preferences.clone();
             cx.open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_bounds: Some(window_bounds),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Oxet Task Manager".into()),
                         ..Default::default()
@@ -1759,11 +2482,20 @@ pub fn run(
                     window_min_size: Some(size(px(840.0), px(580.0))),
                     ..Default::default()
                 },
-                move |_, cx| {
+                move |window, cx| {
                     let snapshots = snapshots.clone();
                     let commands = commands.clone();
                     let results = results.clone();
-                    cx.new(|cx| SpikeApp::new(snapshots, commands, results, cx))
+                    let prefs = initial_preferences.clone();
+                    let app = cx.new(|cx| SpikeApp::new(snapshots, commands, results, prefs, cx));
+                    app.update(cx, |this, cx| {
+                        this.bounds_subscription =
+                            Some(cx.observe_window_bounds(window, |this, window, cx| {
+                                this.capture_window_bounds(window, cx);
+                                cx.notify();
+                            }));
+                    });
+                    app
                 },
             )
             .detach_and_log_err(cx);

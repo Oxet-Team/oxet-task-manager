@@ -29,6 +29,7 @@ pub fn execute(command: AppCommand) -> ActionResult {
             open_file_location(&display_name, &path)
         }
         AppCommand::RunNewTask { command } => run_new_task(&command),
+        AppCommand::RunNewTaskElevated { command } => run_new_task_elevated(&command),
     }
 }
 
@@ -213,6 +214,50 @@ fn run_new_task(command: &str) -> ActionResult {
         Ok(_) => ActionResult::success(format!("Started: {command}")),
         Err(error) => ActionResult::error(format!("Could not start \"{command}\": {error}")),
     }
+}
+
+fn run_new_task_elevated(command: &str) -> ActionResult {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    use windows::core::PCWSTR;
+
+    let command = command.trim();
+    if command.is_empty() {
+        return ActionResult::error(
+            "Type a program, folder, document, or Internet resource to run.",
+        );
+    }
+
+    let operation = wide_string("runas");
+    let file = wide_string("cmd.exe");
+    let parameters = wide_string(&format!("/C start \"\" {command}"));
+    // SAFETY: All pointers are NUL-terminated wide strings that live until the
+    // call returns. SW_HIDE hides the elevated cmd.exe console window; the
+    // launched program owns its own window.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(operation.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR(parameters.as_ptr()),
+            PCWSTR::null(),
+            SW_HIDE,
+        )
+    };
+    let code = result.0 as isize;
+    if code > 32 {
+        ActionResult::success(format!("Started (elevated): {command}"))
+    } else if code == 5 {
+        ActionResult::error("Elevation was cancelled or denied.")
+    } else {
+        ActionResult::error(format!(
+            "Could not start \"{command}\" elevated (error {code})."
+        ))
+    }
+}
+
+fn wide_string(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 fn open_for_action(

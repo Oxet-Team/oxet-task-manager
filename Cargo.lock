@@ -4673,6 +4673,7 @@ dependencies = [
  "tm-core",
  "tm-ui",
  "tm-win",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -4688,6 +4689,8 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "serde",
+ "serde_json",
  "tm-core",
  "windows 0.62.2",
 ]

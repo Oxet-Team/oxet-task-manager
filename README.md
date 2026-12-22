@@ -1,20 +1,20 @@
 # Oxet Task Manager
 
-A fast, native Windows process monitor built in Rust with Win32 common controls and native collectors.
+A fast Windows process monitor built in Rust with a GPUI interface and native Win32 collectors.
 
-> Status: **interactive preview** — native Win32 process table with live CPU, memory, disk, network, and GPU columns, grouped categories, search, context menu, and process actions. Private repository until launch.
+> Status: **interactive preview** — GPUI process table with live CPU, memory, disk, network, and GPU columns, grouped categories, search, custom dark context menu and dialogs, keyboard navigation, and process actions. Private repository until launch.
 
 ## Non-negotiables
 
-- **No webview, browser engine, embedded language runtime, or GPU UI renderer.** Every Oxet app is a native Rust binary.
-- **Native Win32 controls for visible windows.** Windows integration and UI stay in native code; the former WGPUI layer was removed in ADR 0002 after measuring its memory floor.
-- **Low resource use is a feature.** No async runtime, no busy redraw loop, no background process after exit, no telemetry. Current dark-theme release baseline: **22.1 MB working set / 7.3 MB private working set**, 9 threads, 1.67 MB executable.
-- **Dark, Task Manager-style presentation:** DWM dark title bar, custom-drawn header with total `%` above each metric label, owner-drawn virtual ListView rows with grouped sections, green Efficiency mode text, rounded dark buttons/search field, and column sorting via the custom header.
+- **No webview, browser engine, or embedded language runtime.** Every Oxet app is a native Rust binary using GPUI for GPU-rendered UI.
+- **GPUI for visible windows.** The UI uses custom-drawn GPUI primitives and the Win32 collector/action worker stays native. Chosen in ADR 0003 after four parity spikes: GPUI and native Win32 passed the ≤50 MB private working set gate; Slint and egui failed.
+- **Low resource use is a feature.** No busy redraw loop, no background process after exit, no telemetry. Current dark-theme release baseline: **~70 MB working set / ~25 MB private working set**, 35 threads, 13 MB executable — under the 50 MB private working set ceiling.
+- **Dark, Task Manager-style presentation:** custom rounded header with total `%` above each metric label, grouped sections, blue heatmap metric cells, process icons, green Efficiency mode text, custom dark menus/dialogs, and success/error toasts.
 - **One app = one repository = one folder.** Shared libraries are extracted into their own repositories only after their interfaces are proven.
 
 ## What works now
 
-- Native Win32 window using common controls (ListView in virtual owner-data mode, Edit, Button, Static) with a classic message loop and 120 ms snapshot polling timer.
+- GPUI 0.3 window (`tm-ui`) with live collector snapshots and a separate native action worker thread.
 - Dense, virtualized process table modeled on modern Task Manager:
   - **Name**, **Status** (`Efficiency mode` when Windows EcoQoS is active), **Publisher**
   - **CPU %** with total CPU percentage in the column header
@@ -24,13 +24,16 @@ A fast, native Windows process monitor built in Rust with Win32 common controls 
   - **GPU %** with overall GPU percentage in the header
 - Clickable column headers for sorting; the table updates once per second.
 - No title banner, summary cards, or footer chrome — the toolbar and table fill the window.
-- **Processes toolbar:** title, search box (`name`, `publisher`, or PID), and **Run new task**, **End task**, **Efficiency mode** actions.
+- **Processes toolbar:** title, search box (`name`, `publisher`, or PID, with clear button), **Run new task**, **End task**, **Efficiency mode**, and **Pause/Resume** actions.
+- **Keyboard:** Arrow keys select rows (Home/End/PageUp/PageDown jump), Enter expands a group, Delete opens End task, Ctrl+F focuses search, Ctrl+C copies selected details, Escape clears or closes.
+- **Persistence:** window size/position/maximized state, sort column/direction, and column widths restore from `%LOCALAPPDATA%\Oxet\Task Manager\ui-state.json`. Second instances focus the running window.
 - **Grouped categories:** `Apps (N)`, `Background processes (N)`, and `Windows processes (N)` sections. Same-name children (for example Firefox helpers) and helpers launched by a windowed app (for example Discord helpers) collapse under their app row with an aggregate resource row; child rows indent underneath. Children of Explorer are deliberately not absorbed into Explorer.
 - **Selection and expansion:** click a row to select it; click the `▾`/`▸` area (or double-click / press Space/Enter on a group row) to expand or collapse it. Category headers are not selectable.
-- **Context menu:** native popup menu with Expand/Collapse, End task, Efficiency mode / Turn off efficiency mode, Open file location, and Copy details. Actions resolve the target by PID + creation time, never by row index.
-- **End task flow:** native confirmation dialog; revalidates PID + creation time before terminating; blocks PID 0/4, self, and processes Windows marks critical; reports access-denied errors without auto-elevating.
-- **Run new task:** opens the native Windows Run dialog, which launches programs, folders, documents, or URLs.
-- **Efficiency mode toggle:** uses `SetProcessInformation(ProcessPowerThrottling)`; group rows apply it to every process in the group. Action errors appear in a native message box; successful actions are reflected by the next snapshot.
+- **Context menu:** custom dark menu with Expand/Collapse, End task, End process tree, Efficiency mode / Turn off efficiency mode, Details, Open file location, and Copy details. Actions resolve the target by PID + creation time, never by row index.
+- **End task flow:** custom dark confirmation dialog; revalidates PID + creation time before terminating; blocks PID 0/4, self, and processes Windows marks critical; reports access-denied errors without auto-elevating. End process tree includes descendants found in the live snapshot.
+- **Details dialog:** name, PID, publisher, status, CPU, private working set, working set, private commit, disk, network, GPU, start time, and path, with Copy details.
+- **Run new task:** custom dark dialog with optional UAC elevation (`runas`) and Enter/Escape handling.
+- **Efficiency mode toggle:** uses `SetProcessInformation(ProcessPowerThrottling)`; group rows apply it to every process in the group. Action results appear in auto-hiding toasts.
 - Collectors:
   - Toolhelp + per-process handles for CPU, memory, I/O, and image path
   - `GetProcessInformation(ProcessPowerThrottling)` for Efficiency Mode
@@ -83,8 +86,8 @@ cargo test --workspace
 oxet-task-manager/
 ├─ crates/
 │  ├─ tm-core/      # pure domain model, rate math, sorting/filtering, formatting
-│  ├─ tm-win/       # Windows data collection (the only crate with Win32 FFI)
-│  ├─ tm-ui/        # native Win32 controls + virtual ListView UI
+│  ├─ tm-win/       # Windows data collection and action worker
+│  ├─ tm-ui/        # GPUI table, dialogs, menus, icons and keyboard UI
 │  └─ tm-app/       # executable, sampler thread, CLI modes
 ├─ docs/adr/        # architecture decisions
 └─ .github/         # CI
@@ -93,7 +96,7 @@ oxet-task-manager/
 Data flow:
 
 ```text
-tm-win collector → tm-core RateTracker → bounded snapshot channel → tm-ui → WGPUI window
+tm-win collector → tm-core RateTracker → bounded snapshot channel → tm-ui → GPUI window
 ```
 
 - The UI thread never calls Win32 process APIs.
@@ -117,7 +120,7 @@ Processes that cannot be opened are still listed, with zero counters and no publ
 
 ## Initial resource targets
 
-> **Native UI baseline:** after replacing WGPUI/WGPU with native Win32 common controls, the release build measured **24.3 MB working set / 7.3 MB private working set / 8.3 MB private commit**, 9 threads, 294 handles, and a **1.66 MB** executable. The same machine with WGPUI measured 205.3 MB working set / 381.1 MB private bytes, 90 threads, and a 16.15 MB executable. Memory target is now met on this desktop; idle CPU and VM/RDP/low-end hardware measurements are still pending. See [`docs/measurements/m0-baseline.md`](docs/measurements/m0-baseline.md).
+> **GPUI UI baseline:** the full-feature GPUI release build measured **~25 MB private working set / ~70 MB working set**, 35–36 threads, ~650 handles, and a **13 MB** executable, under the 50 MB private working set gate. Native Win32 reached ~10 MB private working set; Slint (57.2 MB) and egui (95.5 MB) failed the gate. See [`docs/measurements/stack-decision.md`](docs/measurements/stack-decision.md) and [`docs/adr/0003-gpui-ui.md`](docs/adr/0003-gpui-ui.md). Idle CPU and VM/RDP/low-end hardware measurements are still pending.
 
 These targets are calibrated after the first measurements and are enforced during M2/M3 hardening.
 

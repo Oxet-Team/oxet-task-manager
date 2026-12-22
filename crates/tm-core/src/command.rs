@@ -27,6 +27,9 @@ pub enum AppCommand {
     RunNewTask {
         command: String,
     },
+    RunNewTaskElevated {
+        command: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

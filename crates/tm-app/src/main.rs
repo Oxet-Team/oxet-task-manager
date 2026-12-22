@@ -45,7 +45,53 @@ fn run_gui() -> ExitCode {
 }
 
 #[cfg(windows)]
+fn acquire_single_instance() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+
+    let name: Vec<u16> = "Local\\OxetTaskManagerSingleInstance"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `name` is a NUL-terminated wide string for the duration of the call.
+    let Ok(mutex) = (unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }) else {
+        return true;
+    };
+    // SAFETY: `GetLastError` reads the calling thread's last error code.
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        let title: Vec<u16> = "Oxet Task Manager"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `title` is NUL-terminated; failures simply mean no window yet.
+        if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) } {
+            if !hwnd.0.is_null() {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+        }
+        unsafe {
+            let _ = CloseHandle(mutex);
+        }
+        return false;
+    }
+    // Keep the mutex handle open for the process lifetime; Windows releases it
+    // automatically when the process exits.
+    let _mutex_guard = mutex;
+    true
+}
+
+#[cfg(windows)]
 fn run_gui() -> ExitCode {
+    if !acquire_single_instance() {
+        return ExitCode::SUCCESS;
+    }
     let (sender, receiver) = flume::bounded::<Snapshot>(8);
     let (command_sender, command_receiver) = flume::unbounded::<AppCommand>();
     let (result_sender, result_receiver) = flume::unbounded::<ActionResult>();
