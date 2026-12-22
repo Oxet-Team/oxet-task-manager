@@ -16,7 +16,7 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
 
 - GPUI 0.3 window (`tm-ui`) with live collector snapshots and a separate native action worker thread.
 - **Sidebar navigation:** Processes and Performance views (collapses to an icon rail on narrow windows; Ctrl+1 / Ctrl+2 switch views).
-- **Performance tab:** live CPU, Memory, Disk, Network, and GPU cards with current values, 60-second activity graphs, system counters (logical processors, processes, threads, handles, available memory, commit charge), and Pause/Resume history freeze.
+- **Performance tab:** flat Task Manager-style layout with continuous 60-second line/area graphs, resource tabs for CPU, Memory, Disk, Network, and GPU (vertical list with mini sparklines on wide windows, horizontal tab strip when compact), and a **Tab view / View all** toggle with an adaptive flat grid. Includes CPU counters (logical processors, processes, threads, handles), Memory composition bar with used/available/commit stats, per-metric peak/average, Pause/Resume history freeze, and `[`/`]`, Up/Down, `1`–`5`, or `V` shortcuts. Selected resource and layout persist.
 - Dense, virtualized process table modeled on modern Task Manager:
   - **Name**, **Status** (`Efficiency mode` when Windows EcoQoS is active), **Publisher**
   - **CPU %** with total CPU percentage in the column header

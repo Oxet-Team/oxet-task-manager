@@ -11,9 +11,10 @@ use flume::{Receiver, Sender};
 use gpui::{
     AnyElement, App, AppContext, Bounds, ClipboardItem, Context, FocusHandle, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
-    ParentElement, Pixels, QuitMode, Render, RenderImage, ScrollStrategy, StatefulInteractiveElement,
+    ParentElement, PathBuilder, Pixels, QuitMode, Render, RenderImage, ScrollStrategy,
+    StatefulInteractiveElement,
     Styled, StyledImage, Subscription, TaskExt, TitlebarOptions, UniformListScrollHandle, Window,
-    WindowBounds, WindowOptions, div, img, point, px, rgb, size, uniform_list,
+    WindowBounds, WindowOptions, canvas, div, img, point, px, rgb, rgba, size, uniform_list,
 };
 use serde::{Deserialize, Serialize};
 use gpui_platform::application;
@@ -40,6 +41,165 @@ const SIDEBAR_COMPACT_WIDTH: f32 = 58.0;
 enum View {
     Processes,
     Performance,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResourceTab {
+    Cpu,
+    Memory,
+    Disk,
+    Network,
+    Gpu,
+}
+
+impl ResourceTab {
+    const ALL: [ResourceTab; 5] = [
+        ResourceTab::Cpu,
+        ResourceTab::Memory,
+        ResourceTab::Disk,
+        ResourceTab::Network,
+        ResourceTab::Gpu,
+    ];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    fn from_index(index: usize) -> Self {
+        Self::ALL.get(index).copied().unwrap_or(ResourceTab::Cpu)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            ResourceTab::Cpu => "CPU",
+            ResourceTab::Memory => "Memory",
+            ResourceTab::Disk => "Disk",
+            ResourceTab::Network => "Network",
+            ResourceTab::Gpu => "GPU",
+        }
+    }
+
+    fn accent(self) -> u32 {
+        match self {
+            ResourceTab::Cpu => 0x4c9be8,
+            ResourceTab::Memory => 0x9b7bff,
+            ResourceTab::Disk => 0x3fc7a4,
+            ResourceTab::Network => 0xf0b24a,
+            ResourceTab::Gpu => 0xe06c9f,
+        }
+    }
+
+    fn history(self, histories: &MetricHistories) -> &VecDeque<u32> {
+        match self {
+            ResourceTab::Cpu => &histories.cpu,
+            ResourceTab::Memory => &histories.memory,
+            ResourceTab::Disk => &histories.disk,
+            ResourceTab::Network => &histories.network,
+            ResourceTab::Gpu => &histories.gpu,
+        }
+    }
+
+    fn current_text(self, system: &SystemSnapshot) -> String {
+        match self {
+            ResourceTab::Cpu => format!("{}%", format_percent(system.cpu_percent)),
+            ResourceTab::Memory => {
+                format!("{}%", format_percent(system.memory_used_percent()))
+            }
+            ResourceTab::Disk => format_percent_header(system.disk_busy_percent),
+            ResourceTab::Network => format_percent_header(system.network_percent),
+            ResourceTab::Gpu => format_percent_header(system.gpu_percent),
+        }
+    }
+
+    fn subtitle(self, system: &SystemSnapshot) -> String {
+        match self {
+            ResourceTab::Cpu => "Overall processor utilization".to_string(),
+            ResourceTab::Memory => format!(
+                "{} of {} in use",
+                format_bytes(system.physical_used_bytes),
+                format_bytes(system.physical_total_bytes)
+            ),
+            ResourceTab::Disk => "System disk active time".to_string(),
+            ResourceTab::Network => "Busiest adapter link utilization".to_string(),
+            ResourceTab::Gpu => "Overall GPU engine utilization".to_string(),
+        }
+    }
+
+    fn stats(
+        self,
+        system: &SystemSnapshot,
+        history: &VecDeque<u32>,
+    ) -> Vec<(String, String)> {
+        let peak = history.iter().copied().max().unwrap_or(0);
+        let average = if history.is_empty() {
+            0.0
+        } else {
+            history.iter().sum::<u32>() as f32 / history.len() as f32
+        };
+        let mut stats = Vec::new();
+        match self {
+            ResourceTab::Cpu => {
+                stats.push((
+                    "Logical processors".to_string(),
+                    system.logical_processor_count.to_string(),
+                ));
+                stats.push(("Processes".to_string(), system.process_count.to_string()));
+                stats.push(("Threads".to_string(), system.thread_count.to_string()));
+                stats.push(("Handles".to_string(), system.handle_count.to_string()));
+            }
+            ResourceTab::Memory => {
+                stats.push((
+                    "In use".to_string(),
+                    format!(
+                        "{} / {}",
+                        format_bytes(system.physical_used_bytes),
+                        format_bytes(system.physical_total_bytes)
+                    ),
+                ));
+                stats.push((
+                    "Available".to_string(),
+                    format_bytes(
+                        system
+                            .physical_total_bytes
+                            .saturating_sub(system.physical_used_bytes),
+                    ),
+                ));
+                stats.push((
+                    "Committed".to_string(),
+                    format!(
+                        "{} / {}",
+                        format_bytes(system.commit_used_bytes),
+                        format_bytes(system.commit_limit_bytes)
+                    ),
+                ));
+                stats.push((
+                    "Commit charge".to_string(),
+                    format!("{}%", format_percent(system.commit_used_percent())),
+                ));
+            }
+            ResourceTab::Disk => {
+                stats.push((
+                    "Active time".to_string(),
+                    format_percent_header(system.disk_busy_percent),
+                ));
+            }
+            ResourceTab::Network => {
+                stats.push((
+                    "Link utilization".to_string(),
+                    format_percent_header(system.network_percent),
+                ));
+            }
+            ResourceTab::Gpu => {
+                stats.push((
+                    "Engine utilization".to_string(),
+                    format_percent_header(system.gpu_percent),
+                ));
+            }
+        }
+        stats.push(("Peak (60 s)".to_string(), format!("{peak}%")));
+        stats.push(("Average (60 s)".to_string(), format!("{average:.0}%")));
+        stats
+    }
 }
 
 #[derive(Clone)]
@@ -231,6 +391,10 @@ struct UiPrefs {
     name_auto_grow: bool,
     #[serde(default)]
     view: usize,
+    #[serde(default)]
+    perf_tab: usize,
+    #[serde(default)]
+    perf_view_all: bool,
 }
 
 fn default_sort_column() -> usize {
@@ -254,6 +418,8 @@ impl Default for UiPrefs {
             widths: COLUMN_DEFAULT,
             name_auto_grow: true,
             view: 0,
+            perf_tab: 0,
+            perf_view_all: false,
         }
     }
 }
@@ -287,6 +453,9 @@ impl UiPrefs {
         }
         if self.view > 1 {
             self.view = 0;
+        }
+        if self.perf_tab >= ResourceTab::ALL.len() {
+            self.perf_tab = 0;
         }
         if let Some(window) = &mut self.window {
             if !window.x.is_finite()
@@ -375,6 +544,8 @@ struct SpikeApp {
     menu: Option<MenuState>,
     modal: ModalState,
     view: View,
+    perf_tab: ResourceTab,
+    perf_view_all: bool,
     history: MetricHistories,
     notice: Option<(bool, String)>,
     notice_seq: u64,
@@ -446,6 +617,8 @@ impl SpikeApp {
         } else {
             View::Processes
         };
+        let perf_tab = ResourceTab::from_index(preferences.perf_tab);
+        let perf_view_all = preferences.perf_view_all;
         Self {
             snapshot: None,
             processes: Vec::new(),
@@ -457,6 +630,8 @@ impl SpikeApp {
             menu: None,
             modal: ModalState::None,
             view,
+            perf_tab,
+            perf_view_all,
             history: MetricHistories::new(),
             notice: None,
             notice_seq: 0,
@@ -503,7 +678,32 @@ impl SpikeApp {
             View::Processes => 0,
             View::Performance => 1,
         };
+        preferences.perf_tab = self.perf_tab.index();
+        preferences.perf_view_all = self.perf_view_all;
         preferences
+    }
+
+    fn select_perf_tab(&mut self, tab: ResourceTab, cx: &mut Context<Self>) {
+        if self.perf_tab != tab || self.perf_view_all {
+            self.perf_tab = tab;
+            self.perf_view_all = false;
+            self.persist_preferences(cx);
+            cx.notify();
+        }
+    }
+
+    fn set_perf_view_all(&mut self, view_all: bool, cx: &mut Context<Self>) {
+        if self.perf_view_all != view_all {
+            self.perf_view_all = view_all;
+            self.persist_preferences(cx);
+            cx.notify();
+        }
+    }
+
+    fn cycle_perf_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = ResourceTab::ALL.len() as isize;
+        let next = (self.perf_tab.index() as isize + delta).rem_euclid(len) as usize;
+        self.select_perf_tab(ResourceTab::from_index(next), cx);
     }
 
     fn set_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
@@ -977,7 +1177,28 @@ impl SpikeApp {
             cx.notify();
             return;
         }
-        if self.view != View::Processes {
+        if self.view == View::Performance {
+            if !control && !alt {
+                match key {
+                    "[" | "up" => self.cycle_perf_tab(-1, cx),
+                    "]" | "down" => self.cycle_perf_tab(1, cx),
+                    "1" | "2" | "3" | "4" | "5" => {
+                        if let Ok(index) = key.parse::<usize>() {
+                            self.select_perf_tab(ResourceTab::from_index(index.saturating_sub(1)), cx);
+                        }
+                    }
+                    "v" => {
+                        let next = !self.perf_view_all;
+                        self.set_perf_view_all(next, cx);
+                    }
+                    "escape" => {
+                        if self.perf_view_all {
+                            self.set_perf_view_all(false, cx);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             return;
         }
         if control && key.eq_ignore_ascii_case("c") {
@@ -1423,7 +1644,15 @@ impl Render for SpikeApp {
                 )
                 .into_any_element()
         } else {
-            performance_view(system_snapshot, &history, self.paused, compact, cx)
+            performance_view(
+                system_snapshot,
+                &history,
+                self.paused,
+                compact,
+                self.perf_tab,
+                self.perf_view_all,
+                cx,
+            )
         };
 
         let mut root = div()
@@ -2131,125 +2360,569 @@ fn render_sidebar(view: View, compact: bool, cx: &mut Context<SpikeApp>) -> AnyE
     sidebar.into_any_element()
 }
 
-fn metric_graph(history: &VecDeque<u32>, color: u32, height: f32) -> AnyElement {
-    let mut graph = div()
+fn flat_button(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(28.0))
+        .px_3()
+        .border_1()
+        .border_color(rgb(if active { 0x3f6f9f } else { 0x343434 }))
+        .bg(rgb(if active { 0x223247 } else { 0x1f1f1f }))
+        .text_color(rgb(if active { 0xdbeafe } else { MUTED }))
+        .text_sm()
+        .cursor_pointer()
+        .aria_label(label)
+        .hover(|s| s.bg(rgb(0x262b31)))
+        .on_mouse_down(MouseButton::Left, handler)
+        .child(label.to_string())
+        .into_any_element()
+}
+
+fn paint_canvas_rect(
+    window: &mut Window,
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+    color: gpui::Rgba,
+) {
+    window.paint_quad(gpui::quad(
+        Bounds::new(point(px(left), px(top)), size(px(width), px(height))),
+        px(0.0),
+        color,
+        px(0.0),
+        gpui::transparent_black(),
+        Default::default(),
+    ));
+}
+
+fn line_graph(
+    history: &VecDeque<u32>,
+    accent: u32,
+    height: f32,
+    grid: bool,
+    labels: bool,
+) -> AnyElement {
+    let values: Vec<f32> = history
+        .iter()
+        .map(|value| (*value).min(100) as f32 / 100.0)
+        .collect();
+    let accent_color = rgb(accent);
+    let fill_color = rgba((accent << 8) | 0x28);
+    let grid_color = rgb(0x252525);
+    let baseline_color = rgb(0x303030);
+    let mut wrapper = div()
+        .relative()
+        .w_full()
+        .h(px(height))
+        .bg(rgb(0x151515))
+        .overflow_hidden();
+    wrapper = wrapper.child(canvas(
+        move |_, _, _| {},
+        move |bounds, _, window, _| {
+            let width = bounds.size.width.as_f32();
+            let height = bounds.size.height.as_f32();
+            let left = bounds.origin.x.as_f32();
+            let top = bounds.origin.y.as_f32();
+            if width <= 0.0 || height <= 0.0 {
+                return;
+            }
+            if grid {
+                for step in 1..4 {
+                    paint_canvas_rect(
+                        window,
+                        left,
+                        top + height * step as f32 / 4.0,
+                        width,
+                        1.0,
+                        grid_color,
+                    );
+                }
+                for step in 1..6 {
+                    paint_canvas_rect(
+                        window,
+                        left + width * step as f32 / 6.0,
+                        top,
+                        1.0,
+                        height,
+                        grid_color,
+                    );
+                }
+                paint_canvas_rect(window, left, top + height - 1.0, width, 1.0, baseline_color);
+            }
+            if values.len() < 2 {
+                return;
+            }
+            let count = values.len();
+            let plot_top = top + 4.0;
+            let plot_height = (height - 8.0).max(1.0);
+            let sample = |index: usize| -> gpui::Point<Pixels> {
+                let x = left + width * index as f32 / (count - 1) as f32;
+                let y = plot_top + plot_height * (1.0 - values[index].clamp(0.0, 1.0));
+                point(px(x), px(y))
+            };
+            let mut area = PathBuilder::fill();
+            area.move_to(point(px(left), px(top + height)));
+            for index in 0..count {
+                area.line_to(sample(index));
+            }
+            area.line_to(point(px(left + width), px(top + height)));
+            area.close();
+            if let Ok(path) = area.build() {
+                window.paint_path(path, fill_color);
+            }
+            let mut line = PathBuilder::stroke(px(1.7));
+            line.move_to(sample(0));
+            for index in 1..count {
+                line.line_to(sample(index));
+            }
+            if let Ok(path) = line.build() {
+                window.paint_path(path, accent_color);
+            }
+            let last = sample(count - 1);
+            paint_canvas_rect(
+                window,
+                last.x.as_f32() - 2.5,
+                last.y.as_f32() - 2.5,
+                5.0,
+                5.0,
+                accent_color,
+            );
+        },
+    ).size_full());
+    if labels {
+        wrapper = wrapper
+            .child(
+                div()
+                    .absolute()
+                    .top(px(2.0))
+                    .left(px(6.0))
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child("100%"),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px((height * 0.5) - 8.0))
+                    .left(px(6.0))
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child("50%"),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(2.0))
+                    .left(px(6.0))
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child("0%"),
+            );
+    }
+    wrapper.into_any_element()
+}
+
+fn perf_resource_row(
+    tab: ResourceTab,
+    active: bool,
+    current: &str,
+    history: &VecDeque<u32>,
+    cx: &mut Context<SpikeApp>,
+) -> AnyElement {
+    div()
+        .id(("perf-tab", tab.index()))
         .relative()
         .flex()
         .flex_row()
-        .items_end()
-        .gap(px(1.0))
+        .items_center()
+        .gap_2()
+        .h(px(62.0))
         .w_full()
-        .h(px(height))
-        .rounded_sm()
-        .bg(rgb(0x1f1f1f))
-        .overflow_hidden();
-    for fraction in [0.25_f32, 0.5, 0.75] {
-        graph = graph.child(
+        .pr(px(8.0))
+        .cursor_pointer()
+        .aria_label(tab.label())
+        .bg(rgb(if active { 0x202830 } else { 0x181818 }))
+        .hover(|s| s.bg(rgb(0x1f2328)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, window, cx| {
+                this.select_perf_tab(tab, cx);
+                window.focus(&this.focus, cx);
+            }),
+        )
+        .child(
             div()
                 .absolute()
-                .left_0()
-                .right_0()
-                .top(px(height * fraction))
-                .h(px(1.0))
-                .bg(rgb(0x2a2a2a)),
-        );
-    }
-    for value in history {
-        let fraction = (*value).min(100) as f32 / 100.0;
-        let bar_height = if *value == 0 {
-            1.0
-        } else {
-            (fraction * (height - 2.0)).max(2.0)
-        };
-        let bar_color = if *value == 0 { 0x2a2a2a } else { color };
-        graph = graph.child(
+                .left(px(0.0))
+                .top_0()
+                .bottom_0()
+                .w(px(3.0))
+                .bg(rgb(if active { tab.accent() } else { 0x181818 })),
+        )
+        .child(
             div()
-                .relative()
+                .flex()
+                .flex_col()
                 .flex_1()
                 .min_w(px(0.0))
-                .h(px(bar_height))
-                .rounded_sm()
-                .bg(rgb(bar_color)),
-        );
-    }
-    graph.into_any_element()
+                .gap_1()
+                .pl(px(11.0))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(if active { TEXT } else { MUTED }))
+                        .child(tab.label()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(if active { tab.accent() } else { DIM }))
+                        .child(current.to_string()),
+                ),
+        )
+        .child(
+            div()
+                .w(px(78.0))
+                .h(px(34.0))
+                .flex_shrink_0()
+                .child(line_graph(history, tab.accent(), 34.0, false, false)),
+        )
+        .into_any_element()
 }
 
-fn performance_card(
-    title: &str,
-    big_value: String,
-    accent: u32,
-    subtitle: &str,
-    history: &VecDeque<u32>,
-    extras: Vec<(String, String)>,
-    graph_height: f32,
+fn perf_tab_pill(
+    tab: ResourceTab,
+    active: bool,
+    current: &str,
+    cx: &mut Context<SpikeApp>,
 ) -> AnyElement {
-    let mut card = div()
+    div()
+        .id(("perf-tab-mini", tab.index()))
+        .flex()
+        .flex_1()
+        .min_w(px(0.0))
+        .h_full()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .cursor_pointer()
+        .aria_label(tab.label())
+        .bg(rgb(if active { 0x202830 } else { 0x181818 }))
+        .border_b_2()
+        .border_color(rgb(if active { tab.accent() } else { 0x181818 }))
+        .hover(|s| s.bg(rgb(0x1f2328)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, window, cx| {
+                this.select_perf_tab(tab, cx);
+                window.focus(&this.focus, cx);
+            }),
+        )
+        .child(
+            div()
+                .text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(if active { TEXT } else { MUTED }))
+                .child(tab.label()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(if active { tab.accent() } else { DIM }))
+                .child(current.to_string()),
+        )
+        .into_any_element()
+}
+
+fn memory_composition_bar(system: &SystemSnapshot) -> AnyElement {
+    let total = system.physical_total_bytes.max(1);
+    let used_fraction =
+        (system.physical_used_bytes.min(total) as f64 / total as f64).clamp(0.0, 1.0) as f32;
+    let available = total.saturating_sub(system.physical_used_bytes);
+    div()
         .flex()
         .flex_col()
         .gap_2()
-        .p_4()
-        .rounded_lg()
-        .border_1()
-        .border_color(rgb(0x303030))
-        .bg(rgb(TABLE_BG))
-        .min_w(px(0.0))
+        .w_full()
+        .child(
+            div()
+                .w_full()
+                .h(px(10.0))
+                .bg(rgb(0x242424))
+                .border_1()
+                .border_color(rgb(0x2b2b2b))
+                .child(
+                    canvas(
+                        move |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            let left = bounds.origin.x.as_f32();
+                            let top = bounds.origin.y.as_f32();
+                            let width = bounds.size.width.as_f32();
+                            let height = bounds.size.height.as_f32();
+                            paint_canvas_rect(
+                                window,
+                                left,
+                                top,
+                                width * used_fraction,
+                                height,
+                                rgb(0x9b7bff),
+                            );
+                        },
+                    )
+                    .size_full(),
+                ),
+        )
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_2()
-                .child(div().w(px(8.0)).h(px(8.0)).rounded_sm().bg(rgb(accent)))
+                .gap_4()
+                .text_xs()
                 .child(
                     div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT))
-                        .child(title.to_string()),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(div().w(px(8.0)).h(px(8.0)).bg(rgb(0x9b7bff)))
+                        .child(
+                            div()
+                                .text_color(rgb(MUTED))
+                                .child(format!("In use {}", format_bytes(system.physical_used_bytes))),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(div().w(px(8.0)).h(px(8.0)).bg(rgb(0x3a3a3a)))
+                        .child(
+                            div()
+                                .text_color(rgb(MUTED))
+                                .child(format!("Available {}", format_bytes(available))),
+                        ),
                 ),
         )
+        .into_any_element()
+}
+
+fn performance_detail(
+    system: &SystemSnapshot,
+    histories: &MetricHistories,
+    tab: ResourceTab,
+    compact: bool,
+) -> AnyElement {
+    let history = tab.history(histories);
+    let mut detail = div()
+        .id("perf-detail")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .overflow_y_scroll()
+        .px(px(if compact { 16.0 } else { 24.0 }))
+        .py(px(16.0))
+        .gap_4()
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_end()
-                .gap_3()
+                .justify_between()
+                .gap_4()
+                .w_full()
                 .child(
                     div()
-                        .text_2xl()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT))
-                        .child(big_value),
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .text_2xl()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(TEXT))
+                                .child(tab.label()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(DIM))
+                                .child(tab.subtitle(system)),
+                        ),
                 )
                 .child(
                     div()
-                        .pb(px(3.0))
-                        .text_xs()
-                        .text_color(rgb(DIM))
-                        .child(subtitle.to_string()),
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .child(
+                            div()
+                                .text_2xl()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(tab.accent()))
+                                .child(tab.current_text(system)),
+                        )
+                        .child(div().text_xs().text_color(rgb(DIM)).child("Current")),
                 ),
         )
-        .child(metric_graph(history, accent, graph_height));
-    for (label, value) in extras {
-        card = card.child(
+        .child(
+            div()
+                .w_full()
+                .border_1()
+                .border_color(rgb(0x2b2b2b))
+                .child(line_graph(
+                    history,
+                    tab.accent(),
+                    if compact { 172.0 } else { 248.0 },
+                    true,
+                    true,
+                )),
+        );
+    if tab == ResourceTab::Memory {
+        detail = detail.child(memory_composition_bar(system));
+    }
+    let stats = tab.stats(system, history);
+    let per_row = if compact { 2 } else { 3 };
+    let mut stat_rows = div().flex().flex_col().w_full().gap_4().pt_1();
+    for chunk in stats.chunks(per_row) {
+        let mut row = div().flex().flex_row().w_full().gap_5();
+        for (label, value) in chunk {
+            row = row.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child(label.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT))
+                            .child(value.clone()),
+                    ),
+            );
+        }
+        for _ in chunk.len()..per_row {
+            row = row.child(div().flex_1());
+        }
+        stat_rows = stat_rows.child(row);
+    }
+    detail = detail.child(stat_rows);
+    detail.into_any_element()
+}
+
+fn performance_tile(
+    system: &SystemSnapshot,
+    histories: &MetricHistories,
+    tab: ResourceTab,
+    selected: ResourceTab,
+    compact: bool,
+    cx: &mut Context<SpikeApp>,
+) -> AnyElement {
+    let active = tab == selected;
+    let history = tab.history(histories);
+    div()
+        .id(("perf-tile", tab.index()))
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap_2()
+        .p_3()
+        .bg(rgb(0x1a1a1a))
+        .border_1()
+        .border_color(rgb(if active { 0x3f6f9f } else { 0x2a2a2a }))
+        .cursor_pointer()
+        .aria_label(tab.label())
+        .hover(|s| s.border_color(rgb(0x3f5266)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, window, cx| {
+                this.select_perf_tab(tab, cx);
+                window.focus(&this.focus, cx);
+            }),
+        )
+        .child(
             div()
                 .flex()
                 .flex_row()
+                .items_center()
                 .justify_between()
-                .gap_3()
-                .child(div().text_xs().text_color(rgb(MUTED)).child(label))
-                .child(div().text_xs().text_color(rgb(TEXT)).child(value)),
-        );
-    }
-    card.into_any_element()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(div().w(px(8.0)).h(px(8.0)).bg(rgb(tab.accent())))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(TEXT))
+                                .child(tab.label()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(tab.accent()))
+                        .child(tab.current_text(system)),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .border_1()
+                .border_color(rgb(0x242424))
+                .child(line_graph(
+                    history,
+                    tab.accent(),
+                    if compact { 96.0 } else { 120.0 },
+                    true,
+                    true,
+                )),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(DIM))
+                .child(tab.subtitle(system)),
+        )
+        .into_any_element()
 }
 
 fn performance_view(
     system: Option<SystemSnapshot>,
-    history: &MetricHistories,
+    histories: &MetricHistories,
     paused: bool,
     compact: bool,
+    selected: ResourceTab,
+    view_all: bool,
     cx: &mut Context<SpikeApp>,
 ) -> AnyElement {
     let header = div()
@@ -2257,18 +2930,23 @@ fn performance_view(
         .flex_row()
         .items_center()
         .justify_between()
-        .h(px(64.0))
+        .gap_3()
+        .h(px(60.0))
         .px(px(if compact { 16.0 } else { 20.0 }))
         .flex_shrink_0()
         .bg(rgb(0x202020))
+        .border_b_1()
+        .border_color(rgb(0x2a2a2a))
         .child(
             div()
                 .flex()
                 .flex_col()
+                .gap_1()
                 .child(
                     div()
                         .text_2xl()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT))
                         .child("Performance"),
                 )
                 .child(
@@ -2282,135 +2960,129 @@ fn performance_view(
                         }),
                 ),
         )
-        .child(toolbar_button(
-            "perf-pause",
-            if paused { "\u{E768}" } else { "\u{E769}" },
-            if paused { "Resume" } else { "Pause" },
-            true,
-            cx.listener(|this, _, _, cx| {
-                this.paused = !this.paused;
-                cx.notify();
-            }),
-        ));
-
-    let mut content = div()
-        .id("perf-scroll")
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_h(px(0.0))
-        .overflow_y_scroll()
-        .gap_4()
-        .px_4()
-        .py_3();
-
-    if let Some(system) = system {
-        let cpu_card = performance_card(
-            "CPU",
-            format!("{}%", format_percent(system.cpu_percent)),
-            0x4c9be8,
-            "Overall processor utilization",
-            &history.cpu,
-            vec![
-                (
-                    "Logical processors".to_string(),
-                    system.logical_processor_count.to_string(),
-                ),
-                ("Processes".to_string(), system.process_count.to_string()),
-                ("Threads".to_string(), system.thread_count.to_string()),
-                ("Handles".to_string(), system.handle_count.to_string()),
-            ],
-            92.0,
-        );
-        let memory_card = performance_card(
-            "Memory",
-            format!("{}%", format_percent(system.memory_used_percent())),
-            0x9b7bff,
-            &format!(
-                "{} of {} in use",
-                format_bytes(system.physical_used_bytes),
-                format_bytes(system.physical_total_bytes)
-            ),
-            &history.memory,
-            vec![
-                (
-                    "Available".to_string(),
-                    format_bytes(
-                        system
-                            .physical_total_bytes
-                            .saturating_sub(system.physical_used_bytes),
-                    ),
-                ),
-                (
-                    "Committed".to_string(),
-                    format!(
-                        "{} / {}",
-                        format_bytes(system.commit_used_bytes),
-                        format_bytes(system.commit_limit_bytes)
-                    ),
-                ),
-            ],
-            70.0,
-        );
-        let disk_card = performance_card(
-            "Disk",
-            format_percent_header(system.disk_busy_percent),
-            0x3fc7a4,
-            "System disk active time",
-            &history.disk,
-            Vec::new(),
-            70.0,
-        );
-        let network_card = performance_card(
-            "Network",
-            format_percent_header(system.network_percent),
-            0xf0b24a,
-            "Busiest adapter link utilization",
-            &history.network,
-            Vec::new(),
-            70.0,
-        );
-        let gpu_card = performance_card(
-            "GPU",
-            format_percent_header(system.gpu_percent),
-            0xe06c9f,
-            "Overall GPU engine utilization",
-            &history.gpu,
-            Vec::new(),
-            70.0,
-        );
-        content = content
-            .child(cpu_card)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_4()
-                    .items_stretch()
-                    .child(div().flex_1().min_w(px(0.0)).child(memory_card))
-                    .child(div().flex_1().min_w(px(0.0)).child(disk_card)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_4()
-                    .items_stretch()
-                    .child(div().flex_1().min_w(px(0.0)).child(network_card))
-                    .child(div().flex_1().min_w(px(0.0)).child(gpu_card)),
-            );
-    } else {
-        content = content.child(
+        .child(
             div()
                 .flex()
-                .flex_1()
+                .flex_row()
                 .items_center()
-                .justify_center()
-                .pt(px(80.0))
-                .text_color(rgb(DIM))
-                .child("Waiting for performance data…"),
+                .gap_2()
+                .child(flat_button(
+                    "perf-tab-view",
+                    "Tab view",
+                    !view_all,
+                    cx.listener(|this, _, _, cx| this.set_perf_view_all(false, cx)),
+                ))
+                .child(flat_button(
+                    "perf-view-all",
+                    "View all",
+                    view_all,
+                    cx.listener(|this, _, _, cx| this.set_perf_view_all(true, cx)),
+                ))
+                .child(flat_button(
+                    "perf-pause",
+                    if paused { "Resume" } else { "Pause" },
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        this.paused = !this.paused;
+                        cx.notify();
+                    }),
+                )),
         );
-    }
+
+    let body: AnyElement = if let Some(system) = system {
+        if view_all {
+            let mut grid = div()
+                .id("perf-all-scroll")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .overflow_y_scroll()
+                .p_4()
+                .gap_4();
+            let per_row = if compact { 1 } else { 2 };
+            for chunk in ResourceTab::ALL.chunks(per_row) {
+                let mut row = div().flex().flex_row().w_full().gap_4().items_stretch();
+                for tab in chunk {
+                    row = row.child(
+                        div().flex_1().min_w(px(0.0)).child(performance_tile(
+                            &system, histories, *tab, selected, compact, cx,
+                        )),
+                    );
+                }
+                for _ in chunk.len()..per_row {
+                    row = row.child(div().flex_1());
+                }
+                grid = grid.child(row);
+            }
+            grid.into_any_element()
+        } else if compact {
+            let mut tabs = div()
+                .flex()
+                .flex_row()
+                .w_full()
+                .h(px(56.0))
+                .flex_shrink_0()
+                .bg(rgb(0x181818))
+                .border_b_1()
+                .border_color(rgb(0x2a2a2a));
+            for tab in ResourceTab::ALL {
+                let current = tab.current_text(&system);
+                tabs = tabs.child(perf_tab_pill(tab, tab == selected, &current, cx));
+            }
+            let detail = performance_detail(&system, histories, selected, compact);
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .child(tabs)
+                .child(detail)
+                .into_any_element()
+        } else {
+            let mut list = div()
+                .flex()
+                .flex_col()
+                .w(px(210.0))
+                .flex_shrink_0()
+                .h_full()
+                .bg(rgb(0x181818))
+                .border_r_1()
+                .border_color(rgb(0x2a2a2a))
+                .py_1();
+            for tab in ResourceTab::ALL {
+                let current = tab.current_text(&system);
+                list = list.child(perf_resource_row(
+                    tab,
+                    tab == selected,
+                    &current,
+                    tab.history(histories),
+                    cx,
+                ));
+            }
+            let detail = performance_detail(&system, histories, selected, compact);
+            div()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .child(list)
+                .child(detail)
+                .into_any_element()
+        }
+    } else {
+        div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .text_color(rgb(DIM))
+            .child("Waiting for performance data…")
+            .into_any_element()
+    };
 
     div()
         .flex()
@@ -2420,10 +3092,9 @@ fn performance_view(
         .min_h(px(0.0))
         .bg(rgb(BG))
         .child(header)
-        .child(content)
+        .child(body)
         .into_any_element()
 }
-
 fn render_header(
     sort: ProcessSort,
     percents: [String; 5],
