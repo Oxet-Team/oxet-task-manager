@@ -1,6 +1,6 @@
 # ADR 0002: Native Win32 UI for Oxet Task Manager
 
-- **Status:** Accepted
+- **Status:** Superseded by ADR 0003 (GPUI UI)
 - **Date:** 2026-12-21
 - **Supersedes:** ADR 0001's WGPUI UI decision (collector/domain decisions remain)
 
