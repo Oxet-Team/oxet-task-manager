@@ -1,6 +1,6 @@
 //! GPUI presentation layer for Oxet Task Manager.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::size_of;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -19,9 +19,9 @@ use serde::{Deserialize, Serialize};
 use gpui_platform::application;
 use tm_core::{
     ActionResult, AppCommand, ProcessCategory, ProcessKey, ProcessSnapshot, ProcessSort,
-    ProcessSortColumn, ProcessTarget, Snapshot, SortDirection, build_process_groups,
-    filter_processes, format_bytes, format_disk_rate, format_gpu_percent, format_network_rate,
-    format_percent, format_percent_header,
+    ProcessSortColumn, ProcessTarget, Snapshot, SortDirection, SystemSnapshot,
+    build_process_groups, filter_processes, format_bytes, format_disk_rate, format_gpu_percent,
+    format_network_rate, format_percent, format_percent_header,
 };
 
 const COLUMN_COUNT: usize = 8;
@@ -32,6 +32,51 @@ const RUN_DIALOG_H: f32 = 238.0;
 const DETAILS_DIALOG_W: f32 = 620.0;
 const DETAILS_DIALOG_H: f32 = 552.0;
 const NOTICE_DURATION: Duration = Duration::from_secs(4);
+const HISTORY_LEN: usize = 60;
+const SIDEBAR_WIDTH: f32 = 196.0;
+const SIDEBAR_COMPACT_WIDTH: f32 = 58.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Processes,
+    Performance,
+}
+
+#[derive(Clone)]
+struct MetricHistories {
+    cpu: VecDeque<u32>,
+    memory: VecDeque<u32>,
+    disk: VecDeque<u32>,
+    network: VecDeque<u32>,
+    gpu: VecDeque<u32>,
+}
+
+impl MetricHistories {
+    fn new() -> Self {
+        Self {
+            cpu: VecDeque::from(vec![0; HISTORY_LEN]),
+            memory: VecDeque::from(vec![0; HISTORY_LEN]),
+            disk: VecDeque::from(vec![0; HISTORY_LEN]),
+            network: VecDeque::from(vec![0; HISTORY_LEN]),
+            gpu: VecDeque::from(vec![0; HISTORY_LEN]),
+        }
+    }
+
+    fn push(series: &mut VecDeque<u32>, value: f32) {
+        if series.len() >= HISTORY_LEN {
+            series.pop_front();
+        }
+        series.push_back(value.clamp(0.0, 100.0).round() as u32);
+    }
+
+    fn record(&mut self, system: &SystemSnapshot) {
+        Self::push(&mut self.cpu, system.cpu_percent);
+        Self::push(&mut self.memory, system.memory_used_percent());
+        Self::push(&mut self.disk, system.disk_busy_percent.unwrap_or(0.0));
+        Self::push(&mut self.network, system.network_percent.unwrap_or(0.0));
+        Self::push(&mut self.gpu, system.gpu_percent.unwrap_or(0.0));
+    }
+}
 
 const BG: u32 = 0x1c1c1c;
 const TABLE_BG: u32 = 0x1a1a1a;
@@ -184,6 +229,8 @@ struct UiPrefs {
     widths: [f32; COLUMN_COUNT],
     #[serde(default = "default_true")]
     name_auto_grow: bool,
+    #[serde(default)]
+    view: usize,
 }
 
 fn default_sort_column() -> usize {
@@ -206,6 +253,7 @@ impl Default for UiPrefs {
             sort_descending: true,
             widths: COLUMN_DEFAULT,
             name_auto_grow: true,
+            view: 0,
         }
     }
 }
@@ -236,6 +284,9 @@ impl UiPrefs {
         }
         if self.sort_column >= COLUMN_COUNT {
             self.sort_column = default_sort_column();
+        }
+        if self.view > 1 {
+            self.view = 0;
         }
         if let Some(window) = &mut self.window {
             if !window.x.is_finite()
@@ -323,6 +374,8 @@ struct SpikeApp {
     commands: Sender<AppCommand>,
     menu: Option<MenuState>,
     modal: ModalState,
+    view: View,
+    history: MetricHistories,
     notice: Option<(bool, String)>,
     notice_seq: u64,
     query: String,
@@ -388,6 +441,11 @@ impl SpikeApp {
         let sort = preferences.sort();
         let widths = preferences.widths;
         let name_auto_grow = preferences.name_auto_grow;
+        let view = if preferences.view == 1 {
+            View::Performance
+        } else {
+            View::Processes
+        };
         Self {
             snapshot: None,
             processes: Vec::new(),
@@ -398,6 +456,8 @@ impl SpikeApp {
             commands,
             menu: None,
             modal: ModalState::None,
+            view,
+            history: MetricHistories::new(),
             notice: None,
             notice_seq: 0,
             query: String::new(),
@@ -439,7 +499,23 @@ impl SpikeApp {
         preferences.sort_descending = self.sort.direction == SortDirection::Descending;
         preferences.widths = self.widths;
         preferences.name_auto_grow = self.name_auto_grow;
+        preferences.view = match self.view {
+            View::Processes => 0,
+            View::Performance => 1,
+        };
         preferences
+    }
+
+    fn set_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view != view {
+            self.view = view;
+            self.menu = None;
+            self.modal = ModalState::None;
+            self.query_focused = false;
+            self.persist_preferences(cx);
+        }
+        window.focus(&self.focus, cx);
+        cx.notify();
     }
 
     fn persist_preferences(&mut self, cx: &mut Context<Self>) {
@@ -463,13 +539,17 @@ impl SpikeApp {
             WindowBounds::Maximized(bounds) | WindowBounds::Fullscreen(bounds) => (bounds, true),
             WindowBounds::Windowed(bounds) => (bounds, false),
         };
-        let saved = SavedWindow {
+        let mut saved = SavedWindow {
             x: bounds.origin.x.as_f32(),
             y: bounds.origin.y.as_f32(),
             width: bounds.size.width.as_f32(),
             height: bounds.size.height.as_f32(),
             maximized,
         };
+        #[cfg(windows)]
+        if let Some(outer) = current_window_rect(maximized) {
+            saved = outer;
+        }
         if let Some(existing) = &self.preferences.window {
             let unchanged = (existing.x - saved.x).abs() < 0.5
                 && (existing.y - saved.y).abs() < 0.5
@@ -495,6 +575,7 @@ impl SpikeApp {
     }
 
     fn apply_snapshot(&mut self, snapshot: Snapshot) {
+        self.history.record(&snapshot.system);
         self.processes.clear();
         self.processes.extend(snapshot.processes.iter().cloned());
         self.snapshot = Some(snapshot);
@@ -878,10 +959,25 @@ impl SpikeApp {
             return;
         }
 
+        if control && key == "1" {
+            self.set_view(View::Processes, window, cx);
+            return;
+        }
+        if control && key == "2" {
+            self.set_view(View::Performance, window, cx);
+            return;
+        }
         if control && key.eq_ignore_ascii_case("f") {
+            if self.view != View::Processes {
+                self.view = View::Processes;
+                self.persist_preferences(cx);
+            }
             self.query_focused = true;
             window.focus(&self.focus, cx);
             cx.notify();
+            return;
+        }
+        if self.view != View::Processes {
             return;
         }
         if control && key.eq_ignore_ascii_case("c") {
@@ -936,7 +1032,12 @@ impl Render for SpikeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = window.viewport_size();
         let compact = viewport.width.as_f32() < 1120.0;
-        let available = (viewport.width.as_f32() - 32.0).max(400.0);
+        let sidebar_width = if compact {
+            SIDEBAR_COMPACT_WIDTH
+        } else {
+            SIDEBAR_WIDTH
+        };
+        let available = (viewport.width.as_f32() - sidebar_width - 32.0).max(320.0);
         let fixed_sum: f32 = self.widths[1..].iter().sum();
         let mut render_widths = self.widths;
         if self.name_auto_grow {
@@ -1300,12 +1401,37 @@ impl Render for SpikeApp {
                     .child(table_inner),
             );
 
+        let sidebar = render_sidebar(self.view, compact, cx);
+        let system_snapshot = self.snapshot.as_ref().map(|snapshot| snapshot.system.clone());
+        let history = self.history.clone();
+        let main_panel: AnyElement = if self.view == View::Processes {
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .child(toolbar)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .p_2()
+                        .child(table_card),
+                )
+                .into_any_element()
+        } else {
+            performance_view(system_snapshot, &history, self.paused, compact, cx)
+        };
+
         let mut root = div()
             .id("tm-root")
             .track_focus(&focus)
             .relative()
             .flex()
-            .flex_col()
+            .flex_row()
             .size_full()
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
@@ -1322,16 +1448,8 @@ impl Render for SpikeApp {
                     cx.notify();
                 }
             }))
-            .child(toolbar)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .p_2()
-                    .child(table_card),
-            );
+            .child(sidebar)
+            .child(main_panel);
 
         if let Some((ok, notice)) = self.notice.clone() {
             root = root.child(
@@ -1862,6 +1980,448 @@ impl Render for SpikeApp {
 
         root
     }
+}
+
+fn render_sidebar(view: View, compact: bool, cx: &mut Context<SpikeApp>) -> AnyElement {
+    let width = if compact {
+        SIDEBAR_COMPACT_WIDTH
+    } else {
+        SIDEBAR_WIDTH
+    };
+    let mut sidebar = div()
+        .id("tm-sidebar")
+        .flex()
+        .flex_col()
+        .h_full()
+        .w(px(width))
+        .flex_shrink_0()
+        .bg(rgb(0x171717))
+        .border_r_1()
+        .border_color(rgb(0x2b2b2b))
+        .py(px(14.0))
+        .px(px(if compact { 6.0 } else { 12.0 }))
+        .gap_2();
+
+    let badge = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(32.0))
+        .h(px(30.0))
+        .rounded_md()
+        .bg(rgb(0x2563eb))
+        .text_color(rgb(0xffffff))
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_lg()
+        .child("O");
+    if compact {
+        sidebar = sidebar.child(
+            div()
+                .flex()
+                .justify_center()
+                .mb_2()
+                .child(badge),
+        );
+    } else {
+        sidebar = sidebar.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .h(px(48.0))
+                .px(px(6.0))
+                .mb_2()
+                .child(badge)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(rgb(TEXT))
+                                .child("Oxet"),
+                        )
+                        .child(div().text_xs().text_color(rgb(DIM)).child("Task Manager")),
+                ),
+        );
+    }
+
+    if !compact {
+        sidebar = sidebar.child(
+            div()
+                .px(px(8.0))
+                .pt(px(6.0))
+                .pb(px(2.0))
+                .text_xs()
+                .text_color(rgb(DIM))
+                .child("MONITOR"),
+        );
+    }
+
+    let nav_item = |id: &'static str,
+                        glyph: &'static str,
+                        label: &'static str,
+                        target: View,
+                        active: bool|
+     -> AnyElement {
+        let mut item = div()
+            .id(id)
+            .relative()
+            .flex()
+            .flex_row()
+            .items_center()
+            .h(px(38.0))
+            .w_full()
+            .rounded_md()
+            .cursor_pointer()
+            .aria_label(label)
+            .bg(rgb(if active { 0x223247 } else { 0x171717 }))
+            .text_color(rgb(if active { 0xdbeafe } else { MUTED }))
+            .hover(|s| s.bg(rgb(0x222222)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| this.set_view(target, window, cx)),
+            );
+        if compact {
+            item = item.justify_center();
+        } else {
+            item = item.gap_3().px(px(10.0));
+        }
+        item = item.child(
+            div()
+                .font_family("Segoe Fluent Icons")
+                .text_lg()
+                .child(glyph.to_string()),
+        );
+        if !compact {
+            item = item.child(div().child(label.to_string()));
+        }
+        item.into_any_element()
+    };
+
+    sidebar = sidebar
+        .child(nav_item(
+            "tm-nav-processes",
+            "\u{E8FD}",
+            "Processes",
+            View::Processes,
+            view == View::Processes,
+        ))
+        .child(nav_item(
+            "tm-nav-performance",
+            "\u{E9D2}",
+            "Performance",
+            View::Performance,
+            view == View::Performance,
+        ));
+    sidebar = sidebar.child(div().flex_1());
+    if !compact {
+        sidebar = sidebar.child(
+            div()
+                .px(px(8.0))
+                .pb(px(4.0))
+                .text_xs()
+                .text_color(rgb(DIM))
+                .child("Ctrl+1  Processes\nCtrl+2  Performance"),
+        );
+    }
+    sidebar.into_any_element()
+}
+
+fn metric_graph(history: &VecDeque<u32>, color: u32, height: f32) -> AnyElement {
+    let mut graph = div()
+        .relative()
+        .flex()
+        .flex_row()
+        .items_end()
+        .gap(px(1.0))
+        .w_full()
+        .h(px(height))
+        .rounded_sm()
+        .bg(rgb(0x1f1f1f))
+        .overflow_hidden();
+    for fraction in [0.25_f32, 0.5, 0.75] {
+        graph = graph.child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(px(height * fraction))
+                .h(px(1.0))
+                .bg(rgb(0x2a2a2a)),
+        );
+    }
+    for value in history {
+        let fraction = (*value).min(100) as f32 / 100.0;
+        let bar_height = if *value == 0 {
+            1.0
+        } else {
+            (fraction * (height - 2.0)).max(2.0)
+        };
+        let bar_color = if *value == 0 { 0x2a2a2a } else { color };
+        graph = graph.child(
+            div()
+                .relative()
+                .flex_1()
+                .min_w(px(0.0))
+                .h(px(bar_height))
+                .rounded_sm()
+                .bg(rgb(bar_color)),
+        );
+    }
+    graph.into_any_element()
+}
+
+fn performance_card(
+    title: &str,
+    big_value: String,
+    accent: u32,
+    subtitle: &str,
+    history: &VecDeque<u32>,
+    extras: Vec<(String, String)>,
+    graph_height: f32,
+) -> AnyElement {
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_4()
+        .rounded_lg()
+        .border_1()
+        .border_color(rgb(0x303030))
+        .bg(rgb(TABLE_BG))
+        .min_w(px(0.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(div().w(px(8.0)).h(px(8.0)).rounded_sm().bg(rgb(accent)))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT))
+                        .child(title.to_string()),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_end()
+                .gap_3()
+                .child(
+                    div()
+                        .text_2xl()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT))
+                        .child(big_value),
+                )
+                .child(
+                    div()
+                        .pb(px(3.0))
+                        .text_xs()
+                        .text_color(rgb(DIM))
+                        .child(subtitle.to_string()),
+                ),
+        )
+        .child(metric_graph(history, accent, graph_height));
+    for (label, value) in extras {
+        card = card.child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_between()
+                .gap_3()
+                .child(div().text_xs().text_color(rgb(MUTED)).child(label))
+                .child(div().text_xs().text_color(rgb(TEXT)).child(value)),
+        );
+    }
+    card.into_any_element()
+}
+
+fn performance_view(
+    system: Option<SystemSnapshot>,
+    history: &MetricHistories,
+    paused: bool,
+    compact: bool,
+    cx: &mut Context<SpikeApp>,
+) -> AnyElement {
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .h(px(64.0))
+        .px(px(if compact { 16.0 } else { 20.0 }))
+        .flex_shrink_0()
+        .bg(rgb(0x202020))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_2xl()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child("Performance"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(DIM))
+                        .child(if paused {
+                            "Paused — history frozen"
+                        } else {
+                            "Live system activity · 60 second history"
+                        }),
+                ),
+        )
+        .child(toolbar_button(
+            "perf-pause",
+            if paused { "\u{E768}" } else { "\u{E769}" },
+            if paused { "Resume" } else { "Pause" },
+            true,
+            cx.listener(|this, _, _, cx| {
+                this.paused = !this.paused;
+                cx.notify();
+            }),
+        ));
+
+    let mut content = div()
+        .id("perf-scroll")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .overflow_y_scroll()
+        .gap_4()
+        .px_4()
+        .py_3();
+
+    if let Some(system) = system {
+        let cpu_card = performance_card(
+            "CPU",
+            format!("{}%", format_percent(system.cpu_percent)),
+            0x4c9be8,
+            "Overall processor utilization",
+            &history.cpu,
+            vec![
+                (
+                    "Logical processors".to_string(),
+                    system.logical_processor_count.to_string(),
+                ),
+                ("Processes".to_string(), system.process_count.to_string()),
+                ("Threads".to_string(), system.thread_count.to_string()),
+                ("Handles".to_string(), system.handle_count.to_string()),
+            ],
+            92.0,
+        );
+        let memory_card = performance_card(
+            "Memory",
+            format!("{}%", format_percent(system.memory_used_percent())),
+            0x9b7bff,
+            &format!(
+                "{} of {} in use",
+                format_bytes(system.physical_used_bytes),
+                format_bytes(system.physical_total_bytes)
+            ),
+            &history.memory,
+            vec![
+                (
+                    "Available".to_string(),
+                    format_bytes(
+                        system
+                            .physical_total_bytes
+                            .saturating_sub(system.physical_used_bytes),
+                    ),
+                ),
+                (
+                    "Committed".to_string(),
+                    format!(
+                        "{} / {}",
+                        format_bytes(system.commit_used_bytes),
+                        format_bytes(system.commit_limit_bytes)
+                    ),
+                ),
+            ],
+            70.0,
+        );
+        let disk_card = performance_card(
+            "Disk",
+            format_percent_header(system.disk_busy_percent),
+            0x3fc7a4,
+            "System disk active time",
+            &history.disk,
+            Vec::new(),
+            70.0,
+        );
+        let network_card = performance_card(
+            "Network",
+            format_percent_header(system.network_percent),
+            0xf0b24a,
+            "Busiest adapter link utilization",
+            &history.network,
+            Vec::new(),
+            70.0,
+        );
+        let gpu_card = performance_card(
+            "GPU",
+            format_percent_header(system.gpu_percent),
+            0xe06c9f,
+            "Overall GPU engine utilization",
+            &history.gpu,
+            Vec::new(),
+            70.0,
+        );
+        content = content
+            .child(cpu_card)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_4()
+                    .items_stretch()
+                    .child(div().flex_1().min_w(px(0.0)).child(memory_card))
+                    .child(div().flex_1().min_w(px(0.0)).child(disk_card)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_4()
+                    .items_stretch()
+                    .child(div().flex_1().min_w(px(0.0)).child(network_card))
+                    .child(div().flex_1().min_w(px(0.0)).child(gpu_card)),
+            );
+    } else {
+        content = content.child(
+            div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .pt(px(80.0))
+                .text_color(rgb(DIM))
+                .child("Waiting for performance data…"),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .bg(rgb(BG))
+        .child(header)
+        .child(content)
+        .into_any_element()
 }
 
 fn render_header(
@@ -2441,6 +3001,94 @@ fn load_icon(_path: Option<&str>) -> Option<Arc<RenderImage>> {
     None
 }
 
+fn wide_string(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn current_window_rect(maximized: bool) -> Option<SavedWindow> {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowPlacement, WINDOWPLACEMENT};
+
+    let title = wide_string("Oxet Task Manager");
+    unsafe {
+        let hwnd = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())).ok()?;
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        let _ = GetWindowPlacement(hwnd, &mut placement);
+        let rect = placement.rcNormalPosition;
+        Some(SavedWindow {
+            x: rect.left as f32,
+            y: rect.top as f32,
+            width: (rect.right - rect.left) as f32,
+            height: (rect.bottom - rect.top) as f32,
+            maximized,
+        })
+    }
+}
+
+#[cfg(not(windows))]
+fn current_window_rect(_maximized: bool) -> Option<SavedWindow> {
+    None
+}
+
+#[cfg(windows)]
+fn restore_window_placement(saved: SavedWindow) {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, HWND_TOP, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_MAXIMIZE, SW_SHOW,
+        SetForegroundWindow, SetWindowPos, ShowWindow,
+    };
+
+    let title = wide_string("Oxet Task Manager");
+    let mut shown = false;
+    for _ in 0..60 {
+        std::thread::sleep(Duration::from_millis(50));
+        let Ok(hwnd) = (unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) }) else {
+            continue;
+        };
+        if hwnd.0.is_null() {
+            continue;
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOP),
+                saved.x.round() as i32,
+                saved.y.round() as i32,
+                saved.width.round().max(840.0) as i32,
+                saved.height.round().max(580.0) as i32,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            if saved.maximized {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+        shown = true;
+        break;
+    }
+    if !shown {
+        if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) } {
+            if !hwnd.0.is_null() {
+                unsafe {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn restore_window_placement(_saved: SavedWindow) {}
+
 pub fn run(
     snapshots: Receiver<Snapshot>,
     commands: Sender<AppCommand>,
@@ -2472,6 +3120,8 @@ pub fn run(
                 _ => WindowBounds::centered(None, size(px(1320.0), px(840.0)), cx),
             };
             let initial_preferences = preferences.clone();
+            let has_saved_window = preferences.window.is_some();
+            let restore_saved = preferences.window.clone();
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(window_bounds),
@@ -2480,6 +3130,9 @@ pub fn run(
                         ..Default::default()
                     }),
                     window_min_size: Some(size(px(840.0), px(580.0))),
+                    // Restored windows are placed explicitly on their saved
+                    // monitor before being shown.
+                    show: !has_saved_window,
                     ..Default::default()
                 },
                 move |window, cx| {
@@ -2499,6 +3152,9 @@ pub fn run(
                 },
             )
             .detach_and_log_err(cx);
+            if let Some(saved) = restore_saved {
+                std::thread::spawn(move || restore_window_placement(saved));
+            }
             cx.activate(true);
         });
 }
