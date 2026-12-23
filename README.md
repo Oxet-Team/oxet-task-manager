@@ -23,7 +23,7 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
   - Selected resource, View all mode, and Show all adapters persist. Keyboard: `[`/`]`, Up/Down, number keys, `V`, `A`, Pause/Resume.
 - **Details tab:** flat sortable/searchable process table with Name, PID, Status, User name, CPU, Memory, Commit size, Paged pool, NP pool, Priority, CPU time, Threads, Handles, Platform, Architecture, Start time, Path, and Command line. Right-click actions reuse End task, End process tree, Efficiency mode, Details, Open file location, and Copy details. Protected processes show `-` for unavailable fields.
 - **Services tab:** SCM service table with Name, PID, Description, Status, and Group, live state polling, search, **Start**, **Stop**, **Restart**, and **Open Services**. Stop/Restart confirm first; access-denied errors are reported without auto-elevation or force-stopping dependencies.
-- **Settings:** flat rows opened from the bottom-left gear. Includes **Theme** (Dark / Light / System, following Windows appearance), one-time per-process network access, Windows Task Manager replacement, refresh interval (`1s` / `2s` / `5s`), confirm-before-ending tasks, restore last page/window, reset layout, reset all settings, and About.
+- **Settings:** flat rows opened from the bottom-left gear. Includes **Theme** (Dark / Light / System, following Windows appearance), restart-as-administrator for per-process network access, Windows Task Manager replacement, refresh interval (`1s` / `2s` / `5s`), confirm-before-ending tasks, restore last page/window, reset layout, reset all settings, and About.
 - Dense, virtualized process table modeled on modern Task Manager:
   - **Name**, **Status** (`Efficiency mode` when Windows EcoQoS is active), **Publisher**
   - **CPU %** with total CPU percentage in the column header
@@ -54,9 +54,9 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
 
 ### Per-process network access
 
-Windows requires Administrator or **Performance Log Users** membership to start the real-time ETW session used for per-process network bytes. The Network **header** percentage always works through PDH, but per-process Network cells show `-` until ETW is available.
+Windows requires administrator access for the system TCP/IP ETW trace used to account per-process network bytes. Performance Log Users membership is not enough, so signing out and back in does not activate per-process data. The Network **header** percentage always works through PDH, but per-process Network cells stay unknown until the ETW monitor is active.
 
-In **Settings → Integration → Per-process network access**, choose **Grant access once**. Oxet opens a single UAC helper that adds your account to the local Performance Log Users group. Existing Windows sign-in tokens do not gain a new group until the next sign-in, so Settings then offers **Sign out now** (with confirmation). Sign out and back in once, then launch Oxet normally. After that Oxet runs non-elevated and starts the ETW monitor every launch without UAC. The group membership remains until you remove it; Oxet does not remove it automatically. If the token has the group but Windows still refuses the ETW session, Settings shows the Windows ETW error code. Running Oxet as administrator also enables the monitor for that session.
+To turn on per-process Network in the normal app, choose **Network: activate** in the Processes toolbar or restart Oxet as administrator from **Settings > Integration > Per-process network access**. Oxet requests elevation, closes the normal window, and reopens the same session as administrator. No Windows sign-out is needed. If elevation or the ETW session fails, Oxet shows the error and keeps per-process Network unavailable; it does not leave a hidden helper running.
 
 ### Replace Windows Task Manager
 

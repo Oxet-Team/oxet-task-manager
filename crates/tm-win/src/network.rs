@@ -1,10 +1,10 @@
-//! Per-process network byte accounting from the `Microsoft-Windows-Kernel-Network`
-//! ETW provider.
+//! Per-process network byte accounting from the Windows SystemTraceProvider
+//! network TCP/IP events (`SYSTEM_IO_KW_NETWORK`).
 //!
-//! Starting a real-time ETW session requires elevation (Administrator or
-//! Performance Log Users). When that is unavailable, the monitor simply does
-//! not start and the UI shows unknown per-process network rates while the
-//! system-wide network percentage from PDH keeps working.
+//! Starting this real-time system logger session requires administrator access.
+//! When that is unavailable, the monitor does not start and the UI shows unknown
+//! per-process network rates while the system-wide network percentage from PDH
+//! keeps working.
 
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -17,17 +17,16 @@ use std::thread::{self, JoinHandle};
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, WIN32_ERROR};
 use windows::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-    EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES,
-    EVENT_TRACE_REAL_TIME_MODE, EnableTraceEx2, OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD,
-    PROCESS_TRACE_MODE_REAL_TIME, ProcessTrace, StartTraceW, TRACE_LEVEL_VERBOSE,
-    WNODE_FLAG_TRACED_GUID,
+    EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG_NETWORK_TCPIP, EVENT_TRACE_LOGFILEW,
+    EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE,
+    EnableTraceEx2, OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME,
+    ProcessTrace, SYSTEM_IO_KW_NETWORK, StartTraceW, TRACE_LEVEL_VERBOSE, WNODE_FLAG_TRACED_GUID,
 };
 use windows::core::{GUID, PCWSTR, PWSTR};
 
-/// `Microsoft-Windows-Kernel-Network` provider id.
-const KERNEL_NETWORK_PROVIDER: GUID = GUID::from_u128(0x7dd42a49_5329_4832_8dfd_43d979153a88);
-/// IPv4 (0x10) and IPv6 (0x20) keywords.
-const IPV4_AND_IPV6_KEYWORDS: u64 = 0x10 | 0x20;
+/// System IO provider id; `SYSTEM_IO_KW_NETWORK` enables legacy TCP/IP events.
+const SYSTEM_IO_PROVIDER: GUID = GUID::from_u128(0x3d5c43e3_0f1c_4202_b817_174c0070dc79);
+const NETWORK_SESSION_NAME: &str = "OxetTaskManagerNet";
 
 static NETWORK_AVAILABLE: AtomicBool = AtomicBool::new(false);
 static NETWORK_ERROR: AtomicU32 = AtomicU32::new(0);
@@ -60,10 +59,9 @@ impl NetworkMonitor {
     /// Start a private real-time ETW session. Returns `None` when the process
     /// lacks the privileges required by ETW.
     pub fn start() -> Option<Self> {
-        let session_name_utf8 = format!("OxetTaskManagerNet-{}", std::process::id());
-        let session_name = wide_string(&session_name_utf8);
+        let session_name = wide_string(NETWORK_SESSION_NAME);
 
-        // Clear any stale session left by a previous crash of this same PID.
+        // A stale session from a previous crash is stopped and replaced.
         set_error(0);
         let first = start_session(&session_name);
         let session = match first {
@@ -172,7 +170,9 @@ unsafe extern "system" fn network_event_callback(record: *mut EVENT_RECORD) {
     // SAFETY: ETW guarantees a valid EVENT_RECORD for the duration of the
     // callback.
     let record = unsafe { &*record };
-    let id = record.EventHeader.EventDescriptor.Id;
+    // SystemTraceProvider network events are classic events: the operation
+    // (send/receive TCP/UDP v4/v6) is in Opcode and EventDescriptor.Id is zero.
+    let id = u16::from(record.EventHeader.EventDescriptor.Opcode);
     let data_len = record.UserDataLength as usize;
     if record.UserData.is_null() || data_len < 8 {
         return;
@@ -265,10 +265,10 @@ fn enable_network_provider(session: CONTROLTRACE_HANDLE) -> Result<(), u32> {
     let status = unsafe {
         EnableTraceEx2(
             session,
-            &KERNEL_NETWORK_PROVIDER as *const GUID,
+            &SYSTEM_IO_PROVIDER as *const GUID,
             EVENT_CONTROL_CODE_ENABLE_PROVIDER.0,
             TRACE_LEVEL_VERBOSE as u8,
-            IPV4_AND_IPV6_KEYWORDS,
+            SYSTEM_IO_KW_NETWORK,
             0,
             0,
             None,
@@ -308,13 +308,11 @@ impl TracePropertiesBuffer {
 
         let mut properties = EVENT_TRACE_PROPERTIES::default();
         properties.Wnode.BufferSize = total_bytes as u32;
+        properties.Wnode.Guid = session_guid(session_name);
         properties.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
         properties.Wnode.ClientContext = 1; // Query performance counter timestamps.
-        properties.BufferSize = 64; // KB per buffer.
-        properties.MinimumBuffers = 4;
-        properties.MaximumBuffers = 16;
-        properties.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
-        properties.FlushTimer = 1;
+        properties.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
+        properties.EnableFlags = EVENT_TRACE_FLAG_NETWORK_TCPIP;
         properties.LoggerNameOffset = header_size as u32;
         properties.LogFileNameOffset = 0;
 
@@ -337,6 +335,18 @@ impl TracePropertiesBuffer {
     fn as_mut_ptr(&mut self) -> *mut EVENT_TRACE_PROPERTIES {
         self.words.as_mut_ptr().cast::<EVENT_TRACE_PROPERTIES>()
     }
+}
+
+fn session_guid(session_name: &[u16]) -> GUID {
+    let mut low = 0xcbf2_9ce4_8422_2325u64;
+    let mut high = 0x8422_2325_cbf2_9ce4u64;
+    for unit in session_name.iter().copied().take_while(|&unit| unit != 0) {
+        for byte in unit.to_le_bytes() {
+            low = (low ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+            high = (high ^ u64::from(byte).rotate_left(3)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    GUID::from_u128((u128::from(low) << 64) | u128::from(high))
 }
 
 fn wide_string(value: &str) -> Vec<u16> {

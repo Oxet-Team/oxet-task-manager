@@ -49,12 +49,14 @@ pub enum AppCommand {
     },
     GrantNetworkAccess,
     SignOut,
+    RelaunchElevated,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionResult {
     pub ok: bool,
     pub message: String,
+    pub relaunching: bool,
 }
 
 impl ActionResult {
@@ -62,6 +64,7 @@ impl ActionResult {
         Self {
             ok: true,
             message: message.into(),
+            relaunching: false,
         }
     }
 
@@ -69,6 +72,29 @@ impl ActionResult {
         Self {
             ok: false,
             message: message.into(),
+            relaunching: false,
         }
+    }
+
+    pub fn relaunching(message: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            message: message.into(),
+            relaunching: true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ActionResult;
+
+    #[test]
+    fn only_relaunch_results_request_window_handoff() {
+        assert!(!ActionResult::success("ok").relaunching);
+        assert!(!ActionResult::error("failed").relaunching);
+        let relaunch = ActionResult::relaunching("restarting");
+        assert!(relaunch.ok);
+        assert!(relaunch.relaunching);
     }
 }

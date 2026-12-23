@@ -176,7 +176,7 @@ impl NetworkAccess {
     pub fn label(self) -> &'static str {
         match self {
             Self::Unavailable => "Unavailable",
-            Self::NeedsSetup => "Needs one-time setup",
+            Self::NeedsSetup => "Needs administrator access",
             Self::SignOutRequired => "Sign out required",
             Self::Ready => "Ready",
             Self::Active => "Active",

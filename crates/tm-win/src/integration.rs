@@ -8,11 +8,11 @@ use std::path::PathBuf;
 use tm_core::{ActionResult, IntegrationStatus, NetworkAccess, TaskManagerIntegration};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WIN32_ERROR};
 use windows::Win32::NetworkManagement::NetManagement::{
-    LOCALGROUP_MEMBERS_INFO_3, NetApiBufferFree, NetLocalGroupAddMembers, NetLocalGroupGetMembers,
+    LOCALGROUP_MEMBERS_INFO_3, NetLocalGroupAddMembers,
 };
 use windows::Win32::Security::{
-    CheckTokenMembership, CreateWellKnownSid, EqualSid, GetTokenInformation, LookupAccountSidW,
-    PSID, TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinPerfLoggingUsersSid,
+    CreateWellKnownSid, GetTokenInformation, LookupAccountSidW, PSID, TOKEN_ELEVATION, TOKEN_QUERY,
+    TOKEN_USER, TokenElevation, TokenUser, WinBuiltinPerfLoggingUsersSid,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -24,8 +24,6 @@ use windows::core::{PCWSTR, PWSTR};
 const ERROR_SUCCESS: u32 = 0;
 const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_MEMBER_IN_GROUP: u32 = 1320;
-const ERROR_MORE_DATA: u32 = 234;
-const ERROR_NO_MORE_ITEMS: u32 = 259;
 const TASKMGR_IFEO_KEY: &str =
     r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe";
 const DEBUGGER_VALUE: &str = "Debugger";
@@ -44,15 +42,32 @@ pub fn network_access_status() -> NetworkAccess {
     if crate::network::is_active() {
         return NetworkAccess::Active;
     }
-    if token_in_performance_log_users() {
+    if process_is_elevated() {
         return NetworkAccess::Ready;
     }
-    match group_contains_current_user() {
-        Some(true) => NetworkAccess::SignOutRequired,
-        Some(false) => NetworkAccess::NeedsSetup,
-        None if marker_exists() => NetworkAccess::SignOutRequired,
-        None => NetworkAccess::NeedsSetup,
+    // The system network trace requires administrator access. Performance Log
+    // Users membership does not activate it in Oxet, so signing out cannot help.
+    NetworkAccess::NeedsSetup
+}
+
+fn process_is_elevated() -> bool {
+    let mut token = HANDLE::default();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
+        return false;
     }
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut returned = 0u32;
+    let result = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut TOKEN_ELEVATION as *mut c_void),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        )
+    };
+    let _ = unsafe { CloseHandle(token) };
+    result.is_ok() && elevation.TokenIsElevated != 0
 }
 
 /// Add the current account to the local Performance Log Users group. This is
@@ -309,65 +324,6 @@ fn well_known_performance_log_users_sid() -> Option<SidBuffer> {
 
 struct SidBuffer([u8; 68]);
 
-fn token_in_performance_log_users() -> bool {
-    let Some(sid) = well_known_performance_log_users_sid() else {
-        return false;
-    };
-    let mut member = windows::core::BOOL(0);
-    // SAFETY: Passing no token checks the effective token of the caller.
-    unsafe { CheckTokenMembership(None, PSID(sid.0.as_ptr() as *mut c_void), &mut member) }.is_ok()
-        && member.as_bool()
-}
-
-fn group_contains_current_user() -> Option<bool> {
-    let user_sid = current_user_sid()?;
-    let group_name = performance_log_users_group_name()?;
-    let mut buffer: *mut u8 = std::ptr::null_mut();
-    let mut entries_read = 0u32;
-    let mut total_entries = 0u32;
-    let mut resume = 0usize;
-    let status = unsafe {
-        NetLocalGroupGetMembers(
-            PCWSTR::null(),
-            PCWSTR(group_name.as_ptr()),
-            0,
-            &mut buffer,
-            u32::MAX,
-            &mut entries_read,
-            &mut total_entries,
-            Some(&mut resume),
-        )
-    };
-    if status != ERROR_SUCCESS && status != ERROR_MORE_DATA && status != ERROR_NO_MORE_ITEMS {
-        return None;
-    }
-    let mut found = false;
-    if !buffer.is_null() {
-        let stride = size_of::<
-            windows::Win32::NetworkManagement::NetManagement::LOCALGROUP_MEMBERS_INFO_0,
-        >();
-        for index in 0..entries_read as usize {
-            // SAFETY: NetLocalGroupGetMembers level 0 returned this many
-            // LOCALGROUP_MEMBERS_INFO_0 records.
-            let entry = unsafe {
-                std::ptr::read_unaligned(
-                    buffer.add(index * stride)
-                        as *const windows::Win32::NetworkManagement::NetManagement::LOCALGROUP_MEMBERS_INFO_0,
-                )
-            };
-            if unsafe { EqualSid(entry.lgrmi0_sid, user_sid.sid) }.is_ok() {
-                found = true;
-                break;
-            }
-        }
-        // SAFETY: buffer was allocated by NetLocalGroupGetMembers.
-        unsafe {
-            let _ = NetApiBufferFree(Some(buffer as *const c_void));
-        }
-    }
-    Some(found)
-}
-
 struct CurrentUserSid {
     sid: PSID,
     token_buffer: Vec<u8>,
@@ -519,11 +475,11 @@ pub fn read_integration_result() -> Option<ActionResult> {
     let mut lines = text.splitn(2, '\n');
     let ok = lines.next()?.trim() == "1";
     let message = lines.next().unwrap_or_default().trim().to_string();
-    Some(ActionResult { ok, message })
-}
-
-fn marker_exists() -> bool {
-    marker_path().is_some_and(|path| path.exists())
+    Some(ActionResult {
+        ok,
+        message,
+        relaunching: false,
+    })
 }
 
 /// Record that an elevated helper granted access. This runs in the original

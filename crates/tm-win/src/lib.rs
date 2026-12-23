@@ -23,7 +23,7 @@ mod pdh;
 mod services;
 
 #[cfg(windows)]
-pub use actions::execute;
+pub use actions::{execute, wait_for_process_exit};
 #[cfg(windows)]
 pub use collector::{CollectError, Collection, WindowsCollector};
 #[cfg(windows)]

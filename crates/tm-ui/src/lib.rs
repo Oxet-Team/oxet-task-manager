@@ -12,12 +12,12 @@ use std::time::Duration;
 
 use flume::{Receiver, Sender};
 use gpui::{
-    AnyElement, App, AppContext, Bounds, ClipboardItem, Context, FocusHandle, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
-    ParentElement, PathBuilder, Pixels, QuitMode, Render, RenderImage, ScrollEvent, ScrollHandle,
+    AnyElement, AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, FocusHandle,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    ObjectFit, ParentElement, PathBuilder, Pixels, QuitMode, Render, RenderImage, ScrollHandle,
     ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription,
-    TaskExt, TitlebarOptions, UniformListScrollHandle, Window, WindowAppearance, WindowBounds,
-    WindowOptions, canvas, div, img, point, px, size, uniform_list,
+    TaskExt, TitlebarOptions, UniformList, UniformListScrollHandle, Window, WindowAppearance,
+    WindowBounds, WindowOptions, canvas, div, img, point, px, size, uniform_list,
 };
 use gpui_platform::application;
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,17 @@ use tm_core::{
     format_bytes, format_disk_rate, format_gpu_percent, format_network_rate, format_percent,
     format_percent_header,
 };
+
+trait RestrictUniformListScroll {
+    fn restrict_scroll_to_axis(self) -> Self;
+}
+
+impl RestrictUniformListScroll for UniformList {
+    fn restrict_scroll_to_axis(mut self) -> Self {
+        self.style().restrict_scroll_to_axis = Some(true);
+        self
+    }
+}
 
 const COLUMN_COUNT: usize = 8;
 const COLUMN_MIN: [f32; COLUMN_COUNT] = [100.0, 96.0, 120.0, 68.0, 76.0, 76.0, 76.0, 60.0];
@@ -1004,8 +1015,7 @@ enum ModalState {
         display_name: String,
         action: ServiceAction,
     },
-    GrantNetworkAccess,
-    ConfirmSignOut,
+    NetworkActivation,
     ToggleTaskManager {
         enable: bool,
     },
@@ -1035,6 +1045,7 @@ struct SpikeApp {
     history: ResourceHistories,
     notice: Option<(bool, String)>,
     notice_seq: u64,
+    window_handle: Option<AnyWindowHandle>,
     query: String,
     query_focused: bool,
     run_query: String,
@@ -1109,7 +1120,25 @@ impl SpikeApp {
                 let Some(result) = next else { break };
                 if this
                     .update(cx, |this, cx| {
-                        this.show_notice(result.ok, &result.message, cx);
+                        if result.relaunching {
+                            if let Some(handle) = this.window_handle {
+                                let _ = cx.update_window(handle, |_, window, _| {
+                                    window.remove_window();
+                                });
+                                // The elevated helper waits for this process to exit
+                                // before taking over the single-instance lock. GPUI's
+                                // queued quit can stall once the last window is removed,
+                                // so post WM_QUIT directly to this UI thread.
+                                #[cfg(windows)]
+                                unsafe {
+                                    windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
+                                }
+                            } else {
+                                this.show_notice(false, &result.message, cx);
+                            }
+                        } else {
+                            this.show_notice(result.ok, &result.message, cx);
+                        }
                     })
                     .is_err()
                 {
@@ -1155,6 +1184,7 @@ impl SpikeApp {
             history: ResourceHistories::new(),
             notice: None,
             notice_seq: 0,
+            window_handle: None,
             query: String::new(),
             query_focused: false,
             run_query: String::new(),
@@ -2163,22 +2193,12 @@ impl SpikeApp {
                 cx.notify();
                 return;
             }
-            ModalState::GrantNetworkAccess => {
+            ModalState::NetworkActivation => {
                 if key == "escape" {
                     self.modal = ModalState::None;
                     window.focus(&self.focus, cx);
                 } else if key == "enter" {
-                    self.send_command(AppCommand::GrantNetworkAccess, cx);
-                }
-                cx.notify();
-                return;
-            }
-            ModalState::ConfirmSignOut => {
-                if key == "escape" {
-                    self.modal = ModalState::None;
-                    window.focus(&self.focus, cx);
-                } else if key == "enter" {
-                    self.send_command(AppCommand::SignOut, cx);
+                    self.send_command(AppCommand::RelaunchElevated, cx);
                 }
                 cx.notify();
                 return;
@@ -2400,6 +2420,9 @@ impl SpikeApp {
 
 impl Render for SpikeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.window_handle.is_none() {
+            self.window_handle = Some(window.window_handle());
+        }
         let light = match self.theme_mode {
             ThemeMode::Dark => false,
             ThemeMode::Light => true,
@@ -2571,16 +2594,28 @@ impl Render for SpikeApp {
         };
         if network_inactive {
             let label = match network_access {
-                NetworkAccess::SignOutRequired => "Network: sign out/in",
+                NetworkAccess::NeedsSetup | NetworkAccess::SignOutRequired => "Network: activate",
                 NetworkAccess::Ready => "Network: error",
                 NetworkAccess::Unavailable => "Network unavailable",
                 _ => "Network data",
             };
+            let open_activation_modal = matches!(
+                network_access,
+                NetworkAccess::NeedsSetup | NetworkAccess::SignOutRequired
+            );
             buttons = buttons.child(flat_action_button(
                 "tm-network-setup",
                 label,
                 true,
-                cx.listener(|this, _, window, cx| this.set_view(View::Settings, window, cx)),
+                cx.listener(move |this, _, window, cx| {
+                    if open_activation_modal {
+                        this.modal = ModalState::NetworkActivation;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    } else {
+                        this.set_view(View::Settings, window, cx);
+                    }
+                }),
             ));
         }
 
@@ -2771,6 +2806,7 @@ impl Render for SpikeApp {
                         }),
                     )
                     .track_scroll(&list_scroll)
+                    .restrict_scroll_to_axis()
                     .size_full(),
                 ),
             );
@@ -2798,13 +2834,6 @@ impl Render for SpikeApp {
                     .track_scroll(&self.process_h_scroll)
                     .overflow_x_scroll()
                     .restrict_scroll_to_axis()
-                    .on_scroll(cx.listener({
-                        let horizontal = self.process_h_scroll.clone();
-                        let vertical = self.list_scroll.clone();
-                        move |_, event, window, cx| {
-                            handle_shift_wheel_scroll(event, &horizontal, &vertical, window, cx);
-                        }
-                    }))
                     .child(table_inner),
             );
 
@@ -3528,9 +3557,9 @@ impl Render for SpikeApp {
                         .child(card),
                 );
             }
-            ModalState::GrantNetworkAccess => {
+            ModalState::NetworkActivation => {
                 let backdrop = div()
-                    .id("tm-network-backdrop")
+                    .id("tm-network-activation-backdrop")
                     .absolute()
                     .top_0()
                     .left_0()
@@ -3547,14 +3576,13 @@ impl Render for SpikeApp {
                         }),
                     );
                 let card = div()
-                    .id("tm-network-card")
+                    .id("tm-network-activation-card")
                     .occlude()
                     .flex()
                     .flex_col()
                     .gap_4()
-                    .w(px(500.0))
+                    .w(px(560.0))
                     .p_5()
-                    .rounded_lg()
                     .border_1()
                     .border_color(rgb(0x3a3a3a))
                     .bg(rgb(0x2b2b2b))
@@ -3562,18 +3590,18 @@ impl Render for SpikeApp {
                         div()
                             .text_xl()
                             .font_weight(gpui::FontWeight::BOLD)
-                            .child("Grant per-process network access"),
+                            .child("Turn on per-process Network"),
                     )
                     .child(
                         div()
                             .text_color(rgb(MUTED))
-                            .child("Windows will add your account to the local Performance Log Users group. This lets Oxet read per-process network traffic without running as administrator. Sign out and sign back in once after granting access."),
+                            .child("Windows requires administrator access for per-process Network data. Restart Oxet as administrator to turn it on now. No Windows sign-out is needed."),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(DIM))
-                            .child("The group remains after you turn this off; remove it in Local Users and Groups if you no longer want it."),
+                            .child("Restarting closes this window after you approve the Windows administrator prompt."),
                     )
                     .child(
                         div()
@@ -3581,9 +3609,10 @@ impl Render for SpikeApp {
                             .flex_row()
                             .justify_end()
                             .gap_2()
-                            .child(menu_button(
-                                "tm-network-cancel",
+                            .child(flat_action_button(
+                                "tm-activate-cancel",
                                 "Cancel",
+                                true,
                                 cx.listener(|this, _, window, cx| {
                                     this.modal = ModalState::None;
                                     window.focus(&this.focus, cx);
@@ -3591,86 +3620,10 @@ impl Render for SpikeApp {
                                 }),
                             ))
                             .child(accent_button(
-                                "tm-network-confirm",
-                                "Grant access",
+                                "tm-activate-admin",
+                                "Restart as administrator",
                                 cx.listener(|this, _, _, cx| {
-                                    this.send_command(AppCommand::GrantNetworkAccess, cx);
-                                }),
-                            )),
-                    );
-                root = root.child(backdrop).child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(card),
-                );
-            }
-            ModalState::ConfirmSignOut => {
-                let backdrop = div()
-                    .id("tm-signout-backdrop")
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .occlude()
-                    .bg(rgb(0x000000))
-                    .opacity(0.55)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.modal = ModalState::None;
-                            window.focus(&this.focus, cx);
-                            cx.notify();
-                        }),
-                    );
-                let card = div()
-                    .id("tm-signout-card")
-                    .occlude()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .w(px(500.0))
-                    .p_5()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(rgb(0x3a3a3a))
-                    .bg(rgb(0x2b2b2b))
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child("Sign out to activate network access"),
-                    )
-                    .child(
-                        div()
-                            .text_color(rgb(MUTED))
-                            .child("Save all work first. Windows will sign out and close every app, including Oxet. Sign back in, launch Oxet normally, and per-process network data will start without administrator approval."),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .justify_end()
-                            .gap_2()
-                            .child(menu_button(
-                                "tm-signout-cancel",
-                                "Cancel",
-                                cx.listener(|this, _, window, cx| {
-                                    this.modal = ModalState::None;
-                                    window.focus(&this.focus, cx);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(accent_button(
-                                "tm-signout-confirm",
-                                "Sign out",
-                                cx.listener(|this, _, _, cx| {
-                                    this.send_command(AppCommand::SignOut, cx);
+                                    this.send_command(AppCommand::RelaunchElevated, cx);
                                 }),
                             )),
                     );
@@ -5218,61 +5171,6 @@ fn performance_view(
         .child(body)
         .into_any_element()
 }
-fn handle_shift_wheel_scroll(
-    event: &ScrollEvent,
-    horizontal: &ScrollHandle,
-    vertical: &UniformListScrollHandle,
-    window: &mut Window,
-    cx: &mut Context<SpikeApp>,
-) {
-    if !event.modifiers.shift {
-        return;
-    }
-    let delta = event.delta.pixel_delta(window.line_height());
-    let dx = delta.x.as_f32();
-    let dy = delta.y.as_f32();
-    if !dx.is_finite() || !dy.is_finite() {
-        return;
-    }
-    let mut changed = false;
-
-    // The vertical list processes wheel events before this listener. When
-    // Shift is held, undo that vertical movement so the gesture is purely
-    // horizontal instead of scrolling diagonally.
-    if dy != 0.0 {
-        let state = vertical.0.borrow();
-        let over_list = state.base_handle.bounds().contains(&event.position);
-        if over_list {
-            let max_y = state.base_handle.max_offset().y.as_f32().max(0.0);
-            let mut offset = state.base_handle.offset();
-            let restored = (offset.y.as_f32() - dy).clamp(-max_y, 0.0);
-            if (restored - offset.y.as_f32()).abs() > 0.01 {
-                offset.y = px(restored);
-                state.base_handle.set_offset(offset);
-                changed = true;
-            }
-        }
-    }
-
-    // A real horizontal trackpad delta is already handled by the horizontal
-    // scroll container. Convert vertical wheel movement only when there is no
-    // horizontal delta.
-    if dx == 0.0 && dy != 0.0 {
-        let max_x = horizontal.max_offset().x.as_f32().max(0.0);
-        let mut offset = horizontal.offset();
-        let next = (offset.x.as_f32() + dy).clamp(-max_x, 0.0);
-        if (next - offset.x.as_f32()).abs() > 0.01 {
-            offset.x = px(next);
-            horizontal.set_offset(offset);
-            changed = true;
-        }
-    }
-
-    if changed {
-        cx.notify();
-    }
-}
-
 fn compare_text(a: &str, b: &str) -> std::cmp::Ordering {
     a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())
 }
@@ -5707,6 +5605,7 @@ fn details_view(
             }),
         )
         .track_scroll(&scroll)
+        .restrict_scroll_to_axis()
         .size_full()
         .into_any_element()
     };
@@ -5733,13 +5632,6 @@ fn details_view(
                 .track_scroll(&h_scroll)
                 .overflow_x_scroll()
                 .restrict_scroll_to_axis()
-                .on_scroll(cx.listener({
-                    let horizontal = h_scroll.clone();
-                    let vertical = scroll.clone();
-                    move |_, event, window, cx| {
-                        handle_shift_wheel_scroll(event, &horizontal, &vertical, window, cx);
-                    }
-                }))
                 .child(
                     div()
                         .flex()
@@ -6086,6 +5978,7 @@ fn services_view(
             }),
         )
         .track_scroll(&scroll)
+        .restrict_scroll_to_axis()
         .size_full()
         .into_any_element()
     };
@@ -6112,13 +6005,6 @@ fn services_view(
                 .track_scroll(&h_scroll)
                 .overflow_x_scroll()
                 .restrict_scroll_to_axis()
-                .on_scroll(cx.listener({
-                    let horizontal = h_scroll.clone();
-                    let vertical = scroll.clone();
-                    move |_, event, window, cx| {
-                        handle_shift_wheel_scroll(event, &horizontal, &vertical, window, cx);
-                    }
-                }))
                 .child(
                     div()
                         .flex()
@@ -6237,24 +6123,12 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
     }
 
     let network_control: AnyElement = match integration.network_access {
-        NetworkAccess::NeedsSetup => flat_action_button(
-            "settings-network-grant",
-            "Grant access once",
+        NetworkAccess::NeedsSetup | NetworkAccess::SignOutRequired => flat_action_button(
+            "settings-network-admin-setup",
+            "Restart as administrator",
             true,
-            cx.listener(|this, _, window, cx| {
-                this.modal = ModalState::GrantNetworkAccess;
-                window.focus(&this.focus, cx);
-                cx.notify();
-            }),
-        ),
-        NetworkAccess::SignOutRequired => flat_action_button(
-            "settings-network-signout",
-            "Sign out now",
-            true,
-            cx.listener(|this, _, window, cx| {
-                this.modal = ModalState::ConfirmSignOut;
-                window.focus(&this.focus, cx);
-                cx.notify();
+            cx.listener(|this, _, _, cx| {
+                this.send_command(AppCommand::RelaunchElevated, cx);
             }),
         ),
         NetworkAccess::Active => div()
@@ -6269,13 +6143,27 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
             if let Some(code) = integration.network_error_code {
                 div()
                     .flex()
-                    .items_center()
-                    .h(px(28.0))
-                    .px_3()
-                    .border_1()
-                    .border_color(rgb(0x844545))
-                    .text_color(rgb(TEXT))
-                    .child(format!("ETW error {code}"))
+                    .flex_row()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .h(px(28.0))
+                            .px_3()
+                            .border_1()
+                            .border_color(rgb(0x844545))
+                            .text_color(rgb(TEXT))
+                            .child(format!("ETW error {code}")),
+                    )
+                    .child(flat_action_button(
+                        "settings-network-admin-retry",
+                        "Restart as administrator",
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.send_command(AppCommand::RelaunchElevated, cx);
+                        }),
+                    ))
                     .into_any_element()
             } else {
                 div()
@@ -6298,17 +6186,14 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
             .into_any_element(),
     };
     let network_description = match integration.network_access {
-        NetworkAccess::NeedsSetup => {
-            "Per-process Network cells need Windows ETW access. Grant once with administrator approval; Oxet then stays non-elevated."
-        }
-        NetworkAccess::SignOutRequired => {
-            "Membership is saved, but this Windows sign-in token was created before the group was added. Use Sign out now, sign back in, and launch Oxet normally."
+        NetworkAccess::NeedsSetup | NetworkAccess::SignOutRequired => {
+            "Per-process Network cells need Windows ETW access. Windows grants this provider only to administrators, so restart Oxet as administrator. No sign-out is needed."
         }
         NetworkAccess::Active => {
             "Per-process network traffic is live. The Network column shows real Mbps for every process."
         }
         NetworkAccess::Ready if integration.network_error_code.is_some() => {
-            "Access is granted, but Windows refused to start the real-time ETW session. The ETW error code is shown. Try signing out and back in; if it persists, run Oxet as administrator and report the code."
+            "Access is granted, but Windows refused to start the real-time ETW session. Restart as administrator to retry with elevated access, and report the error code if it persists."
         }
         NetworkAccess::Ready => {
             "Access is granted. The ETW monitor is starting; per-process network data will appear shortly."
@@ -7169,6 +7054,10 @@ fn restore_window_placement(saved: SavedWindow) {
                 saved.height.round().max(580.0) as i32,
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
+            // An elevated helper is launched with SW_HIDE. Windows applies
+            // that startup show state to the first ShowWindow call, so call
+            // ShowWindow once to consume it before showing or maximizing.
+            let _ = ShowWindow(hwnd, SW_SHOW);
             if saved.maximized {
                 let _ = ShowWindow(hwnd, SW_MAXIMIZE);
             } else {
@@ -7184,6 +7073,7 @@ fn restore_window_placement(saved: SavedWindow) {
         && !hwnd.0.is_null()
     {
         unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
     }

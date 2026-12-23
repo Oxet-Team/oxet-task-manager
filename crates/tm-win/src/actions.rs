@@ -45,6 +45,7 @@ pub fn execute(command: AppCommand) -> ActionResult {
             "Task Manager integration updated.",
         ),
         AppCommand::SignOut => sign_out(),
+        AppCommand::RelaunchElevated => relaunch_elevated(),
         AppCommand::GrantNetworkAccess => {
             let arguments = match crate::current_user_account_name() {
                 Some(account) if !account.trim().is_empty() => {
@@ -217,6 +218,103 @@ fn sign_out() -> ActionResult {
         Ok(_) => ActionResult::success("Signing out..."),
         Err(error) => ActionResult::error(format!("Could not sign out: {error}")),
     }
+}
+
+fn relaunch_elevated() -> ActionResult {
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::WAIT_TIMEOUT;
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    use windows::Win32::UI::Shell::{
+        SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    use windows::core::PCWSTR;
+
+    let Ok(exe) = std::env::current_exe() else {
+        return ActionResult::error("Could not locate the Oxet executable.");
+    };
+    crate::clear_integration_result();
+    let exe_wide = wide_string(&exe.to_string_lossy());
+    let params_wide = wide_string(&format!("--relaunch-elevated {}", std::process::id()));
+    let verb_wide = wide_string("runas");
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpVerb: PCWSTR(verb_wide.as_ptr()),
+        lpFile: PCWSTR(exe_wide.as_ptr()),
+        lpParameters: PCWSTR(params_wide.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    // SAFETY: SHELLEXECUTEINFOW is initialized with valid NUL-terminated
+    // strings for the duration of the call.
+    if let Err(error) = unsafe { ShellExecuteExW(&mut info as *mut SHELLEXECUTEINFOW) } {
+        let code = error.code().0 as u32 & 0xFFFF;
+        return if code == 1223 || is_access_denied(&error) {
+            ActionResult::error("Elevation was cancelled or denied.")
+        } else {
+            ActionResult::error(format!("Could not start elevated Oxet (error {code})."))
+        };
+    }
+    if info.hProcess.0.is_null() {
+        return ActionResult::error("Elevated Oxet did not return a process handle.");
+    }
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Some(result) = crate::read_integration_result() {
+            if !result.ok && result.message.is_empty() {
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            crate::clear_integration_result();
+            let _ = unsafe { CloseHandle(info.hProcess) };
+            return if result.ok {
+                ActionResult::relaunching("Restarting Oxet as administrator...")
+            } else {
+                result
+            };
+        }
+        let wait = unsafe { WaitForSingleObject(info.hProcess, 0) };
+        if wait != WAIT_TIMEOUT {
+            let mut exit_code = 1u32;
+            let _ = unsafe { GetExitCodeProcess(info.hProcess, &mut exit_code) };
+            let result = crate::read_integration_result();
+            let _ = unsafe { CloseHandle(info.hProcess) };
+            crate::clear_integration_result();
+            return match result {
+                Some(result) => result,
+                None if exit_code == 0 => {
+                    ActionResult::error("Elevated Oxet exited before relaunching.")
+                }
+                None => ActionResult::error(format!(
+                    "Elevated Oxet failed to start (exit code {exit_code})."
+                )),
+            };
+        }
+        if Instant::now() >= deadline {
+            let _ = unsafe { CloseHandle(info.hProcess) };
+            return ActionResult::error(
+                "Elevated Oxet did not respond. Close Oxet and start it as administrator.",
+            );
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Wait for the original UI process to exit before the elevated helper takes
+/// over the single-instance lock and opens the window.
+pub fn wait_for_process_exit(pid: u32, timeout_ms: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else {
+        return true;
+    };
+    let wait = unsafe { WaitForSingleObject(handle, timeout_ms) };
+    let _ = unsafe { CloseHandle(handle) };
+    wait == WAIT_OBJECT_0
 }
 
 fn open_services() -> ActionResult {

@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -27,6 +27,9 @@ fn main() -> ExitCode {
         Some("--grant-network-access") => helper_mode(tm_win::grant_network_access_for(
             args.get(1).map(String::as_str),
         )),
+        Some("--relaunch-elevated") => {
+            relaunch_helper(args.get(1).and_then(|value| value.parse::<u32>().ok()))
+        }
         Some("--set-task-manager-replacement") => {
             let result = match args.get(1).map(String::as_str) {
                 Some("on") => tm_win::set_task_manager_replacement(true),
@@ -54,6 +57,20 @@ fn helper_mode(result: ActionResult) -> ExitCode {
     } else {
         ExitCode::FAILURE
     }
+}
+
+fn relaunch_helper(previous_pid: Option<u32>) -> ExitCode {
+    let Some(previous_pid) = previous_pid else {
+        eprintln!("Oxet Task Manager: missing previous process id.");
+        return ExitCode::FAILURE;
+    };
+    tm_win::write_integration_result(&tm_core::ActionResult::success(
+        "Oxet is relaunching as administrator.",
+    ));
+    if !tm_win::wait_for_process_exit(previous_pid, 60_000) {
+        return ExitCode::FAILURE;
+    }
+    run_gui()
 }
 
 fn print_help() {
@@ -121,11 +138,13 @@ fn run_gui() -> ExitCode {
     let (command_sender, command_receiver) = flume::unbounded::<AppCommand>();
     let (result_sender, result_receiver) = flume::unbounded::<ActionResult>();
     let refresh_interval = Arc::new(AtomicU64::new(DEFAULT_SAMPLE_INTERVAL_MS));
+    let shutdown = Arc::new(AtomicBool::new(false));
     let sampler_interval = refresh_interval.clone();
+    let sampler_shutdown = shutdown.clone();
 
     let sampler = match thread::Builder::new()
         .name("tm-sampler".into())
-        .spawn(move || sampler_loop(sender, sampler_interval))
+        .spawn(move || sampler_loop(sender, sampler_interval, sampler_shutdown))
     {
         Ok(handle) => handle,
         Err(error) => {
@@ -134,9 +153,10 @@ fn run_gui() -> ExitCode {
         }
     };
 
+    let action_shutdown = shutdown.clone();
     let action_worker = match thread::Builder::new()
         .name("tm-actions".into())
-        .spawn(move || action_loop(command_receiver, result_sender))
+        .spawn(move || action_loop(command_receiver, result_sender, action_shutdown))
     {
         Ok(handle) => handle,
         Err(error) => {
@@ -146,32 +166,48 @@ fn run_gui() -> ExitCode {
     };
 
     tm_ui::run(receiver, command_sender, result_receiver, refresh_interval);
+    shutdown.store(true, Ordering::Release);
 
-    // The UI owns the snapshot and result receivers and the command sender.
-    // Dropping them lets both background workers finish cleanly.
     let _ = sampler.join();
     let _ = action_worker.join();
     ExitCode::SUCCESS
 }
 
 #[cfg(windows)]
-fn action_loop(commands: flume::Receiver<AppCommand>, results: flume::Sender<ActionResult>) {
-    while let Ok(command) = commands.recv() {
+fn action_loop(
+    commands: flume::Receiver<AppCommand>,
+    results: flume::Sender<ActionResult>,
+    shutdown: Arc<AtomicBool>,
+) {
+    while !shutdown.load(Ordering::Acquire) {
+        let command = match commands.recv_timeout(Duration::from_millis(100)) {
+            Ok(command) => command,
+            Err(flume::RecvTimeoutError::Timeout) => continue,
+            Err(flume::RecvTimeoutError::Disconnected) => break,
+        };
         let result = tm_win::execute(command);
+        let relaunching = result.relaunching;
         log::info!("action result: {}", result.message);
         if results.send(result).is_err() {
+            break;
+        }
+        if relaunching {
             break;
         }
     }
 }
 
 #[cfg(windows)]
-fn sampler_loop(sender: flume::Sender<Snapshot>, refresh_interval: Arc<AtomicU64>) {
+fn sampler_loop(
+    sender: flume::Sender<Snapshot>,
+    refresh_interval: Arc<AtomicU64>,
+    shutdown: Arc<AtomicBool>,
+) {
     let mut tracker = RateTracker::new();
     let mut collector = tm_win::WindowsCollector::new();
     let mut last_sample_at: Option<std::time::Instant> = None;
 
-    loop {
+    while !shutdown.load(Ordering::Acquire) {
         let sample_at = std::time::Instant::now();
         let elapsed_seconds = last_sample_at
             .map(|previous| sample_at.duration_since(previous).as_secs_f64())
@@ -183,7 +219,6 @@ fn sampler_loop(sender: flume::Sender<Snapshot>, refresh_interval: Arc<AtomicU64
                 let snapshot =
                     tracker.ingest(collection.system, collection.processes, elapsed_seconds);
                 if sender.send(snapshot).is_err() {
-                    // The UI closed; stop collecting immediately.
                     break;
                 }
             }
@@ -193,8 +228,15 @@ fn sampler_loop(sender: flume::Sender<Snapshot>, refresh_interval: Arc<AtomicU64
         }
 
         let interval_ms = refresh_interval.load(Ordering::Relaxed).clamp(1000, 5000);
-        thread::sleep(Duration::from_millis(interval_ms));
+        let mut remaining = interval_ms;
+        while remaining > 0 && !shutdown.load(Ordering::Acquire) {
+            let slice = remaining.min(100);
+            thread::sleep(Duration::from_millis(slice));
+            remaining -= slice;
+        }
     }
+    // Dropping the collector stops the real-time ETW session cleanly.
+    drop(collector);
 }
 
 #[cfg(windows)]
