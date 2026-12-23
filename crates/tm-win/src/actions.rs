@@ -44,6 +44,7 @@ pub fn execute(command: AppCommand) -> ActionResult {
             },
             "Task Manager integration updated.",
         ),
+        AppCommand::SignOut => sign_out(),
         AppCommand::GrantNetworkAccess => {
             let arguments = match crate::current_user_account_name() {
                 Some(account) if !account.trim().is_empty() => {
@@ -205,6 +206,17 @@ fn stop_service(
             format!("Could not stop {label}: {}", action_error(&error))
         }
     })
+}
+
+fn sign_out() -> ActionResult {
+    match Command::new("shutdown.exe")
+        .arg("/l")
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        Ok(_) => ActionResult::success("Signing out..."),
+        Err(error) => ActionResult::error(format!("Could not sign out: {error}")),
+    }
 }
 
 fn open_services() -> ActionResult {

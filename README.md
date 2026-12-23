@@ -31,7 +31,7 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
   - **Disk** throughput with system disk-active percentage in the header
   - **Network** Mbps with busiest-adapter link percentage in the header
   - **GPU %** with overall GPU percentage in the header
-- Clickable column headers for sorting; the table updates once per second.
+- Clickable column headers for sorting; the table updates once per second. Tables scroll vertically with the wheel, and horizontally with `Shift`+wheel or a horizontal trackpad gesture; vertical and horizontal scrolling never move together.
 - No title banner, summary cards, or footer chrome — the toolbar and table fill the window.
 - **Processes toolbar:** title, search box (`name`, `publisher`, or PID, with clear button), **Run new task**, **End task**, **Efficiency mode**, and **Pause/Resume** actions.
 - **Keyboard:** Arrow keys select rows (Home/End/PageUp/PageDown jump), Enter expands a group, Delete opens End task, Ctrl+F focuses search, Ctrl+C copies selected details, Escape clears or closes.
@@ -56,7 +56,7 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
 
 Windows requires Administrator or **Performance Log Users** membership to start the real-time ETW session used for per-process network bytes. The Network **header** percentage always works through PDH, but per-process Network cells show `-` until ETW is available.
 
-In **Settings → Integration → Per-process network access**, choose **Grant access once**. Oxet opens a single UAC helper that adds your account to the local Performance Log Users group. Sign out and back in once. After that Oxet runs non-elevated and starts the ETW monitor every launch without UAC. The group membership remains until you remove it; Oxet does not remove it automatically. Running Oxet as administrator also enables the monitor for that session.
+In **Settings → Integration → Per-process network access**, choose **Grant access once**. Oxet opens a single UAC helper that adds your account to the local Performance Log Users group. Existing Windows sign-in tokens do not gain a new group until the next sign-in, so Settings then offers **Sign out now** (with confirmation). Sign out and back in once, then launch Oxet normally. After that Oxet runs non-elevated and starts the ETW monitor every launch without UAC. The group membership remains until you remove it; Oxet does not remove it automatically. If the token has the group but Windows still refuses the ETW session, Settings shows the Windows ETW error code. Running Oxet as administrator also enables the monitor for that session.
 
 ### Replace Windows Task Manager
 

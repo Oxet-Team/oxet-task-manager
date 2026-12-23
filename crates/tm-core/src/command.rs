@@ -48,6 +48,7 @@ pub enum AppCommand {
         enabled: bool,
     },
     GrantNetworkAccess,
+    SignOut,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

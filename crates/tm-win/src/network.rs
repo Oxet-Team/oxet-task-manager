@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::mem::size_of;
 use std::ptr;
 use std::slice;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -30,12 +30,22 @@ const KERNEL_NETWORK_PROVIDER: GUID = GUID::from_u128(0x7dd42a49_5329_4832_8dfd_
 const IPV4_AND_IPV6_KEYWORDS: u64 = 0x10 | 0x20;
 
 static NETWORK_AVAILABLE: AtomicBool = AtomicBool::new(false);
+static NETWORK_ERROR: AtomicU32 = AtomicU32::new(0);
 static PENDING_BYTES: LazyLock<Mutex<HashMap<u32, u64>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// True once the real-time ETW session is consuming events.
 pub fn is_active() -> bool {
     NETWORK_AVAILABLE.load(Ordering::Acquire)
+}
+
+/// Last Windows error raised while starting or consuming the ETW session.
+pub fn last_error_code() -> u32 {
+    NETWORK_ERROR.load(Ordering::Acquire)
+}
+
+fn set_error(code: u32) {
+    NETWORK_ERROR.store(code, Ordering::Release);
 }
 
 /// A running ETW session that counts TCP/UDP payload bytes per process.
@@ -54,17 +64,28 @@ impl NetworkMonitor {
         let session_name = wide_string(&session_name_utf8);
 
         // Clear any stale session left by a previous crash of this same PID.
+        set_error(0);
         let first = start_session(&session_name);
         let session = match first {
             Ok(handle) => handle,
             Err(status) if status == ERROR_ALREADY_EXISTS => {
                 stop_session(&session_name);
-                start_session(&session_name).ok()?
+                match start_session(&session_name) {
+                    Ok(handle) => handle,
+                    Err(status) => {
+                        set_error(status.0);
+                        return None;
+                    }
+                }
             }
-            Err(_) => return None,
+            Err(status) => {
+                set_error(status.0);
+                return None;
+            }
         };
 
-        if !enable_network_provider(session) {
+        if let Err(code) = enable_network_provider(session) {
+            set_error(code);
             stop_session(&session_name);
             return None;
         }
@@ -75,10 +96,12 @@ impl NetworkMonitor {
             .spawn(move || consume_events(&thread_name))
             .ok();
         if thread.is_none() {
+            set_error(1);
             stop_session(&session_name);
             return None;
         }
 
+        // OpenTraceW failure is reported asynchronously by the consumer thread.
         Some(Self {
             session_name,
             thread,
@@ -123,10 +146,13 @@ fn consume_events(session_name: &[u16]) {
     // duration of `OpenTraceW`.
     let handle = unsafe { OpenTraceW(&mut logfile as *mut EVENT_TRACE_LOGFILEW) };
     if handle.Value == u64::MAX {
+        let code = unsafe { windows::Win32::Foundation::GetLastError() }.0;
+        set_error(if code == 0 { 1 } else { code });
         stop_session(session_name);
         return;
     }
 
+    set_error(0);
     NETWORK_AVAILABLE.store(true, Ordering::Release);
     // SAFETY: `handle` is a live trace handle; `ProcessTrace` blocks until the
     // session is stopped and then returns.
@@ -233,7 +259,7 @@ fn start_session(session_name: &[u16]) -> Result<CONTROLTRACE_HANDLE, WIN32_ERRO
     }
 }
 
-fn enable_network_provider(session: CONTROLTRACE_HANDLE) -> bool {
+fn enable_network_provider(session: CONTROLTRACE_HANDLE) -> Result<(), u32> {
     // SAFETY: `session` is a live trace session handle and the provider GUID is
     // a valid static value.
     let status = unsafe {
@@ -248,7 +274,7 @@ fn enable_network_provider(session: CONTROLTRACE_HANDLE) -> bool {
             None,
         )
     };
-    status.0 == 0
+    if status.0 == 0 { Ok(()) } else { Err(status.0) }
 }
 
 fn stop_session(session_name: &[u16]) {

@@ -32,8 +32,10 @@ const DEBUGGER_VALUE: &str = "Debugger";
 
 /// Current status for the Settings integration rows.
 pub fn integration_status() -> IntegrationStatus {
+    let error = crate::network::last_error_code();
     IntegrationStatus {
         network_access: network_access_status(),
+        network_error_code: (error != 0).then_some(error),
         task_manager: task_manager_status(),
     }
 }

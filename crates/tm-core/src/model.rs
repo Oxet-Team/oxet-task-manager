@@ -204,6 +204,7 @@ impl TaskManagerIntegration {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IntegrationStatus {
     pub network_access: NetworkAccess,
+    pub network_error_code: Option<u32>,
     pub task_manager: TaskManagerIntegration,
 }
 
