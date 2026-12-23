@@ -8,7 +8,7 @@ mod model;
 mod query;
 mod tracker;
 
-pub use command::{ActionResult, AppCommand, ProcessTarget};
+pub use command::{ActionResult, AppCommand, ProcessTarget, ServiceAction};
 pub use format::{
     format_bytes, format_disk_rate, format_gpu_percent, format_network_rate, format_percent,
     format_percent_header,
@@ -16,8 +16,9 @@ pub use format::{
 pub use group::{ProcessCategory, ProcessGroup, build_process_groups};
 pub use model::{
     CpuDeviceSnapshot, CpuTimes, DevicesSnapshot, DiskDeviceSnapshot, GpuDeviceSnapshot,
-    NetworkDeviceSnapshot, ProcessKey, ProcessReading, ProcessSnapshot, Snapshot, SystemReading,
-    SystemSnapshot,
+    IntegrationStatus, NetworkAccess, NetworkDeviceSnapshot, ProcessDetails, ProcessKey,
+    ProcessReading, ProcessSnapshot, ServiceSnapshot, ServiceState, Snapshot, SystemReading,
+    SystemSnapshot, TaskManagerIntegration,
 };
 pub use query::{ProcessSort, ProcessSortColumn, SortDirection, filter_processes, sort_processes};
 pub use tracker::RateTracker;

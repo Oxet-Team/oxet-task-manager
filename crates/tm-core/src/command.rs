@@ -11,6 +11,14 @@ pub struct ProcessTarget {
     pub efficiency_mode: bool,
 }
 
+/// Service control operations supported by the Services view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceAction {
+    Start,
+    Stop,
+    Restart,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppCommand {
     EndTask {
@@ -30,6 +38,16 @@ pub enum AppCommand {
     RunNewTaskElevated {
         command: String,
     },
+    ControlService {
+        name: String,
+        display_name: String,
+        action: ServiceAction,
+    },
+    OpenServices,
+    SetTaskManagerReplacement {
+        enabled: bool,
+    },
+    GrantNetworkAccess,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -33,6 +33,11 @@ static NETWORK_AVAILABLE: AtomicBool = AtomicBool::new(false);
 static PENDING_BYTES: LazyLock<Mutex<HashMap<u32, u64>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// True once the real-time ETW session is consuming events.
+pub fn is_active() -> bool {
+    NETWORK_AVAILABLE.load(Ordering::Acquire)
+}
+
 /// A running ETW session that counts TCP/UDP payload bytes per process.
 ///
 /// Dropping the monitor stops the session and joins the processing thread.

@@ -163,7 +163,7 @@ impl PdhSampler {
         );
         let network_percent = network_instances
             .values()
-            .filter_map(|network| network_utilization_percent(network))
+            .filter_map(network_utilization_percent)
             .fold(None::<f32>, |current, value| {
                 Some(current.map_or(value, |old| old.max(value)))
             });
@@ -186,9 +186,10 @@ impl PdhSampler {
             .and_then(read_scalar)
             .filter(|value| *value > 0.0)
             .map(|value| value.round() as u32);
-        let cpu_performance_percent = self.cpu_performance.and_then(read_scalar).map(|value| {
-            value.clamp(0.0, 1000.0) as f32
-        });
+        let cpu_performance_percent = self
+            .cpu_performance
+            .and_then(read_scalar)
+            .map(|value| value.clamp(0.0, 1000.0) as f32);
 
         let private_working_set_by_pid =
             process_private_working_set(self.process_private_ws, self.process_id);
@@ -254,12 +255,13 @@ fn add_counter(query: PDH_HQUERY, path: &str) -> Option<PDH_HCOUNTER> {
 fn read_scalar(counter: PDH_HCOUNTER) -> Option<f64> {
     let mut value = PDH_FMT_COUNTERVALUE::default();
     // SAFETY: `counter` belongs to a live query and `value` is writable.
-    let status = unsafe {
-        PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, None, &mut value)
-    };
+    let status = unsafe { PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, None, &mut value) };
+    if status != STATUS_OK || value.CStatus != STATUS_OK {
+        return None;
+    }
     // SAFETY: `PDH_FMT_DOUBLE` was requested, so the double union field is active.
-    (status == STATUS_OK && value.CStatus == STATUS_OK).then(|| unsafe { value.Anonymous.doubleValue })
-        .filter(|value| value.is_finite())
+    let value = unsafe { value.Anonymous.doubleValue };
+    value.is_finite().then_some(value)
 }
 
 fn read_array(counter: PDH_HCOUNTER) -> Vec<(String, f64)> {
@@ -333,10 +335,10 @@ fn disk_instances(
     let mut names: HashMap<u32, String> = HashMap::new();
     let active = active_counter.map(read_array).unwrap_or_default();
     for (name, _) in &active {
-        if let Some((index, _)) = parse_disk_instance(name) {
-            if !name.eq_ignore_ascii_case("_total") {
-                names.entry(index).or_insert_with(|| name.clone());
-            }
+        if let Some((index, _)) = parse_disk_instance(name)
+            && !name.eq_ignore_ascii_case("_total")
+        {
+            names.entry(index).or_insert_with(|| name.clone());
         }
     }
     let read = array_map(read_counter);
@@ -359,18 +361,17 @@ fn disk_instances(
         entry.write_bps = write.get(&key).copied().filter(|value| *value >= 0.0);
     }
     for (index, name) in names {
-        if !result.contains_key(&index) {
+        if let std::collections::hash_map::Entry::Vacant(entry) = result.entry(index) {
             let key = name.to_ascii_lowercase();
-            let letters = parse_disk_instance(&name).map(|(_, l)| l).unwrap_or_default();
-            result.insert(
-                index,
-                DiskPdh {
-                    active_percent: None,
-                    read_bps: read.get(&key).copied(),
-                    write_bps: write.get(&key).copied(),
-                    letters,
-                },
-            );
+            let letters = parse_disk_instance(&name)
+                .map(|(_, l)| l)
+                .unwrap_or_default();
+            entry.insert(DiskPdh {
+                active_percent: None,
+                read_bps: read.get(&key).copied(),
+                write_bps: write.get(&key).copied(),
+                letters,
+            });
         }
     }
     result
@@ -430,7 +431,11 @@ fn network_utilization_percent(network: &NetworkPdh) -> Option<f32> {
 
 fn gpu_utilization(
     counter: PDH_HCOUNTER,
-) -> (Option<f32>, HashMap<u32, f32>, HashMap<String, GpuAdapterPdh>) {
+) -> (
+    Option<f32>,
+    HashMap<u32, f32>,
+    HashMap<String, GpuAdapterPdh>,
+) {
     let mut by_pid: HashMap<u32, f32> = HashMap::new();
     let mut by_adapter_engine: HashMap<(String, String), f32> = HashMap::new();
 

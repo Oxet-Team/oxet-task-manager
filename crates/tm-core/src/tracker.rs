@@ -135,6 +135,7 @@ impl RateTracker {
                 disk_bytes_per_sec,
                 network_megabits_per_sec,
                 gpu_percent: reading.gpu_percent,
+                details: reading.details,
             });
         }
 
@@ -161,6 +162,8 @@ impl RateTracker {
                 network_percent: clamp_percent(system.network_percent),
                 gpu_percent: clamp_percent(system.gpu_percent),
                 devices: system.devices,
+                services: system.services,
+                integration: system.integration,
             },
             processes,
         }
@@ -215,6 +218,8 @@ mod tests {
             network_percent: Some(3.0),
             gpu_percent: Some(7.0),
             devices: Default::default(),
+            services: Vec::new(),
+            integration: Default::default(),
         }
     }
 
@@ -236,6 +241,7 @@ mod tests {
             disk_bytes_total: 0,
             network_bytes_total: None,
             gpu_percent: None,
+            details: Default::default(),
         }
     }
 

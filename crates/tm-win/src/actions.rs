@@ -5,7 +5,7 @@ use std::mem::size_of;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 
-use tm_core::{ActionResult, AppCommand, ProcessTarget};
+use tm_core::{ActionResult, AppCommand, ProcessTarget, ServiceAction};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetProcessTimes, IsProcessCritical, OpenProcess,
@@ -30,6 +30,258 @@ pub fn execute(command: AppCommand) -> ActionResult {
         }
         AppCommand::RunNewTask { command } => run_new_task(&command),
         AppCommand::RunNewTaskElevated { command } => run_new_task_elevated(&command),
+        AppCommand::ControlService {
+            name,
+            display_name,
+            action,
+        } => control_service(&name, &display_name, action),
+        AppCommand::OpenServices => open_services(),
+        AppCommand::SetTaskManagerReplacement { enabled } => run_elevated_helper(
+            if enabled {
+                "--set-task-manager-replacement on"
+            } else {
+                "--set-task-manager-replacement off"
+            },
+            "Task Manager integration updated.",
+        ),
+        AppCommand::GrantNetworkAccess => {
+            let arguments = match crate::current_user_account_name() {
+                Some(account) if !account.trim().is_empty() => {
+                    format!("--grant-network-access \"{}\"", account.trim())
+                }
+                _ => "--grant-network-access".to_string(),
+            };
+            let result = run_elevated_helper(
+                &arguments,
+                "Network access granted. Sign out and sign back in once.",
+            );
+            if result.ok {
+                crate::mark_network_access_granted();
+            }
+            result
+        }
+    }
+}
+
+fn control_service(name: &str, display_name: &str, action: ServiceAction) -> ActionResult {
+    use std::time::{Duration, Instant};
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS,
+        SERVICE_START, SERVICE_STOP, SERVICE_STOPPED,
+    };
+    use windows::core::PCWSTR;
+
+    let label = if display_name.is_empty() {
+        name
+    } else {
+        display_name
+    };
+    let wide_name = wide_string(name);
+    let Ok(scm) = (unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) })
+    else {
+        return ActionResult::error(
+            "Administrator access is required to control services. Run Oxet Task Manager as administrator.",
+        );
+    };
+    let access = match action {
+        ServiceAction::Start => SERVICE_START | SERVICE_QUERY_STATUS,
+        ServiceAction::Stop => SERVICE_STOP | SERVICE_QUERY_STATUS,
+        ServiceAction::Restart => SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS,
+    };
+    let service = unsafe { OpenServiceW(scm, PCWSTR(wide_name.as_ptr()), access) };
+    let service = match service {
+        Ok(service) => service,
+        Err(error) => {
+            unsafe {
+                let _ = CloseServiceHandle(scm);
+            }
+            return if is_access_denied(&error) {
+                ActionResult::error(format!(
+                    "Access denied for {label}. Run Oxet Task Manager as administrator to control services."
+                ))
+            } else {
+                ActionResult::error(format!("Could not open {label}: {}", action_error(&error)))
+            };
+        }
+    };
+
+    let result = match action {
+        ServiceAction::Start => start_service(service, label),
+        ServiceAction::Stop => stop_service(service, label),
+        ServiceAction::Restart => {
+            if service_status(service) == SERVICE_STOPPED.0 {
+                start_service(service, label)
+            } else {
+                match stop_service(service, label) {
+                    Ok(()) => {
+                        let deadline = Instant::now() + Duration::from_secs(15);
+                        loop {
+                            let state = service_status(service);
+                            if state == SERVICE_STOPPED.0 {
+                                break;
+                            }
+                            if Instant::now() >= deadline {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(150));
+                        }
+                        if service_status(service) == SERVICE_STOPPED.0 {
+                            start_service(service, label)
+                        } else {
+                            Err(format!("{label} did not stop within 15 seconds."))
+                        }
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+        }
+    };
+
+    unsafe {
+        let _ = CloseServiceHandle(service);
+        let _ = CloseServiceHandle(scm);
+    }
+    match result {
+        Ok(()) => ActionResult::success(match action {
+            ServiceAction::Start => format!("Starting {label}."),
+            ServiceAction::Stop => format!("Stopping {label}."),
+            ServiceAction::Restart => format!("Restarting {label}."),
+        }),
+        Err(message) => ActionResult::error(message),
+    }
+}
+
+fn service_status(service: windows::Win32::System::Services::SC_HANDLE) -> u32 {
+    use windows::Win32::System::Services::{
+        QueryServiceStatusEx, SC_STATUS_PROCESS_INFO, SERVICE_STATUS_PROCESS,
+    };
+    let mut status = SERVICE_STATUS_PROCESS::default();
+    let mut needed = 0u32;
+    // SAFETY: `status` is writable and sized for SERVICE_STATUS_PROCESS.
+    let ok = unsafe {
+        QueryServiceStatusEx(
+            service,
+            SC_STATUS_PROCESS_INFO,
+            Some(std::slice::from_raw_parts_mut(
+                &mut status as *mut SERVICE_STATUS_PROCESS as *mut u8,
+                size_of::<SERVICE_STATUS_PROCESS>(),
+            )),
+            &mut needed,
+        )
+    };
+    if ok.is_ok() {
+        status.dwCurrentState.0
+    } else {
+        0
+    }
+}
+
+fn start_service(
+    service: windows::Win32::System::Services::SC_HANDLE,
+    label: &str,
+) -> Result<(), String> {
+    use windows::Win32::System::Services::StartServiceW;
+    // SAFETY: The service handle has SERVICE_START access.
+    unsafe { StartServiceW(service, None) }.map_err(|error| {
+        if is_access_denied(&error) {
+            format!("Access denied starting {label}. Administrator access is required.")
+        } else {
+            format!("Could not start {label}: {}", action_error(&error))
+        }
+    })
+}
+
+fn stop_service(
+    service: windows::Win32::System::Services::SC_HANDLE,
+    label: &str,
+) -> Result<(), String> {
+    use windows::Win32::System::Services::{ControlService, SERVICE_CONTROL_STOP, SERVICE_STATUS};
+    let mut status = SERVICE_STATUS::default();
+    // SAFETY: The service handle has SERVICE_STOP access and `status` is valid.
+    unsafe { ControlService(service, SERVICE_CONTROL_STOP, &mut status) }.map_err(|error| {
+        if is_access_denied(&error) {
+            format!("Access denied stopping {label}. Administrator access is required.")
+        } else {
+            format!("Could not stop {label}: {}", action_error(&error))
+        }
+    })
+}
+
+fn open_services() -> ActionResult {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::PCWSTR;
+    let file = wide_string("services.msc");
+    let operation = wide_string("open");
+    // SAFETY: Wide strings are NUL-terminated for the duration of the call.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(operation.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result.0 as isize > 32 {
+        ActionResult::success("Opened Services.")
+    } else {
+        ActionResult::error("Could not open Services.")
+    }
+}
+
+fn run_elevated_helper(arguments: &str, success_message: &str) -> ActionResult {
+    use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+    use windows::Win32::UI::Shell::{
+        SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    use windows::core::PCWSTR;
+
+    let Ok(exe) = std::env::current_exe() else {
+        return ActionResult::error("Could not locate the Oxet executable.");
+    };
+    crate::clear_integration_result();
+    let exe_wide = wide_string(&exe.to_string_lossy());
+    let params_wide = wide_string(arguments);
+    let verb_wide = wide_string("runas");
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpVerb: PCWSTR(verb_wide.as_ptr()),
+        lpFile: PCWSTR(exe_wide.as_ptr()),
+        lpParameters: PCWSTR(params_wide.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    // SAFETY: SHELLEXECUTEINFOW is initialized with valid NUL-terminated
+    // strings for the duration of the call.
+    if let Err(error) = unsafe { ShellExecuteExW(&mut info as *mut SHELLEXECUTEINFOW) } {
+        let code = error.code().0 as u32 & 0xFFFF;
+        return if code == 1223 || is_access_denied(&error) {
+            ActionResult::error("Elevation was cancelled or denied.")
+        } else {
+            ActionResult::error(format!("Could not start elevated helper (error {code})."))
+        };
+    }
+    if info.hProcess.0.is_null() {
+        return ActionResult::error("Elevated helper did not return a process handle.");
+    }
+    // SAFETY: hProcess is owned until closed below.
+    let wait = unsafe { WaitForSingleObject(info.hProcess, INFINITE) };
+    let mut exit_code = 1u32;
+    let _ = unsafe { GetExitCodeProcess(info.hProcess, &mut exit_code) };
+    let _ = unsafe { CloseHandle(info.hProcess) };
+    if wait.0 != 0 {
+        return ActionResult::error("Timed out waiting for the elevated helper.");
+    }
+    let result = crate::read_integration_result();
+    crate::clear_integration_result();
+    match result {
+        Some(result) => result,
+        None if exit_code == 0 => ActionResult::success(success_message),
+        None => ActionResult::error(format!("Elevated helper failed (exit code {exit_code}).")),
     }
 }
 

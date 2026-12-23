@@ -87,6 +87,126 @@ pub struct GpuDeviceSnapshot {
     pub driver_version: Option<String>,
 }
 
+/// Best-effort detail fields for the Details view.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProcessDetails {
+    pub suspended: bool,
+    pub user_name: Option<String>,
+    pub architecture: Option<String>,
+    pub platform: Option<String>,
+    pub priority: Option<String>,
+    pub cpu_time_100ns: u64,
+    pub commit_bytes: u64,
+    pub paged_pool_bytes: u64,
+    pub nonpaged_pool_bytes: u64,
+    pub thread_count: u32,
+    pub handle_count: u32,
+    pub command_line: Option<String>,
+}
+
+/// State reported by the Windows Service Control Manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServiceState {
+    #[default]
+    Unknown,
+    Stopped,
+    StartPending,
+    StopPending,
+    Running,
+    ContinuePending,
+    PausePending,
+    Paused,
+}
+
+impl ServiceState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "Unknown",
+            Self::Stopped => "Stopped",
+            Self::StartPending => "Starting",
+            Self::StopPending => "Stopping",
+            Self::Running => "Running",
+            Self::ContinuePending => "Continuing",
+            Self::PausePending => "Pausing",
+            Self::Paused => "Paused",
+        }
+    }
+
+    pub fn is_running(self) -> bool {
+        matches!(self, Self::Running)
+    }
+
+    pub fn is_stopped(self) -> bool {
+        matches!(self, Self::Stopped)
+    }
+
+    pub fn is_pending(self) -> bool {
+        matches!(
+            self,
+            Self::StartPending | Self::StopPending | Self::ContinuePending | Self::PausePending
+        )
+    }
+}
+
+/// One installed Windows service and its current state.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ServiceSnapshot {
+    pub name: String,
+    pub display_name: String,
+    pub description: String,
+    pub group: String,
+    pub pid: Option<u32>,
+    pub state: ServiceState,
+    pub accepts_stop: bool,
+    pub accepts_pause: bool,
+}
+
+/// One-time per-process network access state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NetworkAccess {
+    #[default]
+    Unavailable,
+    NeedsSetup,
+    SignOutRequired,
+    Ready,
+    Active,
+}
+
+impl NetworkAccess {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unavailable => "Unavailable",
+            Self::NeedsSetup => "Needs one-time setup",
+            Self::SignOutRequired => "Sign out required",
+            Self::Ready => "Ready",
+            Self::Active => "Active",
+        }
+    }
+}
+
+/// Windows Task Manager replacement status.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum TaskManagerIntegration {
+    #[default]
+    Off,
+    Active,
+    Stale,
+    Conflict(String),
+}
+
+impl TaskManagerIntegration {
+    pub fn is_active(&self) -> bool {
+        matches!(self, Self::Active)
+    }
+}
+
+/// Integration status shown in Settings.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct IntegrationStatus {
+    pub network_access: NetworkAccess,
+    pub task_manager: TaskManagerIntegration,
+}
+
 /// Device-level details for the Performance page.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DevicesSnapshot {
@@ -119,6 +239,10 @@ pub struct SystemReading {
     pub gpu_percent: Option<f32>,
     /// CPU, per-disk, per-adapter, and per-GPU details.
     pub devices: DevicesSnapshot,
+    /// Windows service list and state.
+    pub services: Vec<ServiceSnapshot>,
+    /// One-time integration status for Settings.
+    pub integration: IntegrationStatus,
 }
 
 /// One raw process reading. Time and byte counters are cumulative.
@@ -152,6 +276,8 @@ pub struct ProcessReading {
     pub network_bytes_total: Option<u64>,
     /// Most recent per-process GPU utilization percentage, when available.
     pub gpu_percent: Option<f32>,
+    /// Detail-view fields; protected processes leave fields empty.
+    pub details: ProcessDetails,
 }
 
 /// System-wide values ready for display.
@@ -171,6 +297,10 @@ pub struct SystemSnapshot {
     pub network_percent: Option<f32>,
     pub gpu_percent: Option<f32>,
     pub devices: DevicesSnapshot,
+    /// Windows service list and state.
+    pub services: Vec<ServiceSnapshot>,
+    /// One-time integration status for Settings.
+    pub integration: IntegrationStatus,
 }
 
 impl SystemSnapshot {
@@ -209,6 +339,8 @@ pub struct ProcessSnapshot {
     pub network_megabits_per_sec: Option<f64>,
     /// GPU utilization percentage, `None` when GPU counters are unavailable.
     pub gpu_percent: Option<f32>,
+    /// Detail-view fields; protected processes leave fields empty.
+    pub details: ProcessDetails,
 }
 
 /// A complete sample produced by [`crate::RateTracker`].

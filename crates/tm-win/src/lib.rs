@@ -14,11 +14,21 @@ mod collector;
 #[cfg(windows)]
 mod devices;
 #[cfg(windows)]
+mod integration;
+#[cfg(windows)]
 mod network;
 #[cfg(windows)]
 mod pdh;
+#[cfg(windows)]
+mod services;
 
 #[cfg(windows)]
 pub use actions::execute;
 #[cfg(windows)]
 pub use collector::{CollectError, Collection, WindowsCollector};
+#[cfg(windows)]
+pub use integration::{
+    clear_integration_result, current_user_account_name, grant_network_access,
+    grant_network_access_for, integration_status, mark_network_access_granted,
+    read_integration_result, set_task_manager_replacement, write_integration_result,
+};

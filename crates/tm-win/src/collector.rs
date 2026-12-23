@@ -2,26 +2,37 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::slice;
+use std::time::{Duration, Instant};
 
-use tm_core::{CpuTimes, ProcessKey, ProcessReading, SystemReading};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM};
+use tm_core::{
+    CpuTimes, IntegrationStatus, ProcessDetails, ProcessKey, ProcessReading, SystemReading,
+};
+use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, UNICODE_STRING};
+use windows::Win32::Security::{
+    GetTokenInformation, LookupAccountSidW, TOKEN_QUERY, TOKEN_USER, TokenUser,
+};
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows::Win32::System::ProcessStatus::{
     GetPerformanceInfo, GetProcessMemoryInfo, PERFORMANCE_INFORMATION, PROCESS_MEMORY_COUNTERS,
     PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::SystemInformation::{
-    GetSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, SYSTEM_INFO,
+    GetSystemInfo, GlobalMemoryStatusEx, IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_AMD64,
+    IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386, IMAGE_FILE_MACHINE_UNKNOWN, MEMORYSTATUSEX,
+    SYSTEM_INFO,
 };
 use windows::Win32::System::Threading::{
-    GetProcessInformation, GetProcessIoCounters, GetProcessTimes, GetSystemTimes, IO_COUNTERS,
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    GetPriorityClass, GetProcessHandleCount, GetProcessInformation, GetProcessIoCounters,
+    GetProcessTimes, GetSystemTimes, IO_COUNTERS, IsWow64Process2, OpenProcess, OpenProcessToken,
+    PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
     PROCESS_QUERY_LIMITED_INFORMATION, ProcessPowerThrottling, QueryFullProcessImageNameW,
 };
@@ -34,6 +45,15 @@ use windows::core::{BOOL, PCWSTR, PWSTR};
 use crate::devices::DeviceCatalog;
 use crate::network::NetworkMonitor;
 use crate::pdh::{PdhSample, PdhSampler};
+use crate::services::ServiceCatalog;
+
+#[derive(Debug, Clone, Default)]
+struct StaticProcessDetails {
+    user_name: Option<String>,
+    architecture: Option<String>,
+    platform: Option<String>,
+    command_line: Option<String>,
+}
 
 /// One complete raw collection from Windows.
 #[derive(Debug, Clone)]
@@ -56,12 +76,16 @@ pub enum CollectError {
 pub struct WindowsCollector {
     pdh: Option<PdhSampler>,
     devices: DeviceCatalog,
+    services: ServiceCatalog,
     network: Option<NetworkMonitor>,
     network_totals: HashMap<ProcessKey, u64>,
     windows_dir: Option<String>,
     path_by_key: HashMap<ProcessKey, Option<String>>,
     publisher_by_key: HashMap<ProcessKey, Option<String>>,
     publisher_by_path: HashMap<String, Option<String>>,
+    static_details_by_key: HashMap<ProcessKey, StaticProcessDetails>,
+    integration: IntegrationStatus,
+    integration_refreshed: Option<Instant>,
 }
 
 impl Default for WindowsCollector {
@@ -81,6 +105,7 @@ impl WindowsCollector {
         Self {
             pdh: PdhSampler::new(),
             devices: DeviceCatalog::new(),
+            services: ServiceCatalog::new(),
             network,
             network_totals: HashMap::new(),
             windows_dir: std::env::var("SystemRoot")
@@ -89,6 +114,9 @@ impl WindowsCollector {
             path_by_key: HashMap::new(),
             publisher_by_key: HashMap::new(),
             publisher_by_path: HashMap::new(),
+            static_details_by_key: HashMap::new(),
+            integration: IntegrationStatus::default(),
+            integration_refreshed: None,
         }
     }
 
@@ -105,6 +133,16 @@ impl WindowsCollector {
         self.devices.refresh_if_needed();
         let mut system = collect_system(&pdh_sample)?;
         system.devices = self.devices.snapshot(&pdh_sample);
+        system.services = self.services.snapshot();
+        let refresh_integration = self
+            .integration_refreshed
+            .map(|last| last.elapsed() >= Duration::from_secs(2))
+            .unwrap_or(true);
+        if refresh_integration {
+            self.integration = crate::integration::integration_status();
+            self.integration_refreshed = Some(Instant::now());
+        }
+        system.integration = self.integration.clone();
         let network_window = self
             .network
             .as_ref()
@@ -132,6 +170,7 @@ impl WindowsCollector {
         unsafe { Process32FirstW(snapshot.0, &mut entry as *mut PROCESSENTRY32W)? };
 
         let window_pids = collect_window_pids();
+        let thread_counts = collect_thread_counts();
         let mut processes = Vec::with_capacity(256);
         let mut seen_keys = HashSet::with_capacity(256);
 
@@ -140,7 +179,7 @@ impl WindowsCollector {
             let parent_pid = entry.th32ParentProcessID;
             let name = utf16_nul_terminated(&entry.szExeFile);
             let has_window = window_pids.contains(&pid);
-            let reading = self.read_process(pid, parent_pid, name, has_window, pdh);
+            let reading = self.read_process(pid, parent_pid, name, has_window, pdh, &thread_counts);
             seen_keys.insert(reading.key);
             processes.push(reading);
 
@@ -153,6 +192,8 @@ impl WindowsCollector {
         self.publisher_by_key
             .retain(|key, _| seen_keys.contains(key));
         self.path_by_key.retain(|key, _| seen_keys.contains(key));
+        self.static_details_by_key
+            .retain(|key, _| seen_keys.contains(key));
         self.network_totals.retain(|key, _| seen_keys.contains(key));
 
         if let Some(network_window) = network_window {
@@ -174,6 +215,7 @@ impl WindowsCollector {
         name: String,
         has_window: bool,
         pdh: &PdhSample,
+        thread_counts: &HashMap<u32, u32>,
     ) -> ProcessReading {
         let opened = open_process(pid);
         let counters = opened
@@ -216,6 +258,37 @@ impl WindowsCollector {
             .is_some_and(|path| is_windows_path(path, self.windows_dir.as_deref()))
             || is_known_windows_process(&name);
 
+        let static_details = match self.static_details_by_key.get(&key) {
+            Some(details) => details.clone(),
+            None => {
+                let details = opened
+                    .as_ref()
+                    .map(|handle| query_static_process_details(handle.0))
+                    .unwrap_or_default();
+                self.static_details_by_key.insert(key, details.clone());
+                details
+            }
+        };
+        let handle_count = opened
+            .as_ref()
+            .and_then(|handle| query_handle_count(handle.0))
+            .unwrap_or(0);
+        let priority = opened.as_ref().and_then(|handle| query_priority(handle.0));
+        let details = ProcessDetails {
+            suspended: false,
+            user_name: static_details.user_name,
+            architecture: static_details.architecture,
+            platform: static_details.platform,
+            priority,
+            cpu_time_100ns: counters.cpu_time_100ns,
+            commit_bytes: counters.private_bytes,
+            paged_pool_bytes: counters.paged_pool_bytes,
+            nonpaged_pool_bytes: counters.nonpaged_pool_bytes,
+            thread_count: thread_counts.get(&pid).copied().unwrap_or(0),
+            handle_count,
+            command_line: static_details.command_line,
+        };
+
         ProcessReading {
             key,
             name,
@@ -239,8 +312,227 @@ impl WindowsCollector {
             disk_bytes_total: counters.disk_bytes_total,
             network_bytes_total: None,
             gpu_percent: pdh.gpu_percent_by_pid.get(&pid).copied(),
+            details,
         }
     }
+}
+
+fn collect_thread_counts() -> HashMap<u32, u32> {
+    let mut counts = HashMap::new();
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }) else {
+        return counts;
+    };
+    let snapshot = OwnedHandle::new(snapshot);
+    let mut entry = THREADENTRY32 {
+        dwSize: size_of::<THREADENTRY32>() as u32,
+        ..Default::default()
+    };
+    if unsafe { Thread32First(snapshot.0, &mut entry) }.is_err() {
+        return counts;
+    }
+    loop {
+        *counts.entry(entry.th32OwnerProcessID).or_insert(0) += 1;
+        if unsafe { Thread32Next(snapshot.0, &mut entry) }.is_err() {
+            break;
+        }
+    }
+    counts
+}
+
+fn query_static_process_details(handle: HANDLE) -> StaticProcessDetails {
+    let (architecture, platform) = query_architecture(handle);
+    StaticProcessDetails {
+        user_name: query_process_user(handle),
+        architecture,
+        platform,
+        command_line: query_command_line(handle),
+    }
+}
+
+fn query_architecture(handle: HANDLE) -> (Option<String>, Option<String>) {
+    let mut process_machine = IMAGE_FILE_MACHINE::default();
+    let mut native_machine = IMAGE_FILE_MACHINE::default();
+    // SAFETY: Both out-pointers are valid for the duration of the call.
+    if unsafe { IsWow64Process2(handle, &mut process_machine, Some(&mut native_machine)) }.is_err()
+    {
+        return (None, None);
+    }
+    let machine = if process_machine == IMAGE_FILE_MACHINE_UNKNOWN {
+        native_machine
+    } else {
+        process_machine
+    };
+    let architecture = match machine {
+        IMAGE_FILE_MACHINE_AMD64 => "x64",
+        IMAGE_FILE_MACHINE_ARM64 => "ARM64",
+        IMAGE_FILE_MACHINE_I386 => "x86",
+        _ => return (None, None),
+    };
+    let platform = if machine == IMAGE_FILE_MACHINE_I386 {
+        "32-bit"
+    } else {
+        "64-bit"
+    };
+    (Some(architecture.to_string()), Some(platform.to_string()))
+}
+
+fn query_process_user(handle: HANDLE) -> Option<String> {
+    let mut token = HANDLE::default();
+    // SAFETY: `token` is a valid out-pointer and the process handle has query
+    // rights; the token is closed on every return path.
+    unsafe { OpenProcessToken(handle, TOKEN_QUERY, &mut token) }.ok()?;
+    let mut needed = 0u32;
+    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+    if needed == 0 {
+        unsafe {
+            let _ = CloseHandle(token);
+        }
+        return None;
+    }
+    let mut buffer = vec![0u8; needed as usize];
+    let result = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buffer.as_mut_ptr() as *mut c_void),
+            needed,
+            &mut needed,
+        )
+    };
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+    result.ok()?;
+    if buffer.len() < size_of::<TOKEN_USER>() {
+        return None;
+    }
+    // SAFETY: GetTokenInformation initializes TOKEN_USER at the start of the
+    // buffer and its SID stays inside `buffer`.
+    let token_user = unsafe { std::ptr::read_unaligned(buffer.as_ptr() as *const TOKEN_USER) };
+    let mut name_len = 0u32;
+    let mut domain_len = 0u32;
+    let mut use_type = Default::default();
+    let _ = unsafe {
+        LookupAccountSidW(
+            PCWSTR::null(),
+            token_user.User.Sid,
+            None,
+            &mut name_len,
+            None,
+            &mut domain_len,
+            &mut use_type,
+        )
+    };
+    if name_len == 0 {
+        return None;
+    }
+    let mut name = vec![0u16; name_len as usize];
+    let mut domain = vec![0u16; domain_len.max(1) as usize];
+    unsafe {
+        LookupAccountSidW(
+            PCWSTR::null(),
+            token_user.User.Sid,
+            Some(PWSTR(name.as_mut_ptr())),
+            &mut name_len,
+            Some(PWSTR(domain.as_mut_ptr())),
+            &mut domain_len,
+            &mut use_type,
+        )
+    }
+    .ok()?;
+    let name_len = (name_len as usize).min(name.len());
+    let domain_len = (domain_len as usize).min(domain.len());
+    let name = String::from_utf16_lossy(&name[..name_len])
+        .trim_end_matches('\0')
+        .to_string();
+    let domain = String::from_utf16_lossy(&domain[..domain_len])
+        .trim_end_matches('\0')
+        .to_string();
+    if name.is_empty() {
+        None
+    } else if domain.is_empty() {
+        Some(name)
+    } else {
+        Some(format!("{domain}\\{name}"))
+    }
+}
+
+fn query_command_line(handle: HANDLE) -> Option<String> {
+    let mut size = 512usize;
+    for _ in 0..4 {
+        let mut buffer = vec![0u8; size];
+        let mut returned = 0u32;
+        // SAFETY: `buffer` is writable for `size` bytes and the process handle
+        // has PROCESS_QUERY_LIMITED_INFORMATION.
+        let status = unsafe {
+            NtQueryInformationProcess(
+                handle,
+                ProcessCommandLineInformation,
+                buffer.as_mut_ptr() as *mut c_void,
+                size as u32,
+                &mut returned,
+            )
+        };
+        if status.0 >= 0 {
+            if buffer.len() < size_of::<UNICODE_STRING>() {
+                return None;
+            }
+            // SAFETY: ProcessCommandLineInformation returns a UNICODE_STRING
+            // whose Buffer points inside the returned buffer.
+            let command =
+                unsafe { std::ptr::read_unaligned(buffer.as_ptr() as *const UNICODE_STRING) };
+            if command.Buffer.is_null() || command.Length == 0 {
+                return None;
+            }
+            let units = command.Length as usize / 2;
+            let byte_len = units.saturating_mul(2);
+            let buffer_start = buffer.as_ptr() as usize;
+            let buffer_end = buffer_start.saturating_add(buffer.len());
+            let text_start = command.Buffer.0 as usize;
+            let text_end = text_start.saturating_add(byte_len);
+            if text_start < buffer_start || text_end > buffer_end {
+                // The UNICODE_STRING buffer is expected inside the returned
+                // buffer; refuse unexpected pointers instead of dereferencing.
+                return None;
+            }
+            // SAFETY: The pointer range was verified against the live buffer.
+            let text = unsafe { slice::from_raw_parts(command.Buffer.0, units) };
+            let text = String::from_utf16_lossy(text)
+                .trim_end_matches('\0')
+                .to_string();
+            return (!text.is_empty()).then_some(text);
+        }
+        // STATUS_INFO_LENGTH_MISMATCH (0xC0000004) or STATUS_BUFFER_TOO_SMALL
+        // (0xC0000023): grow and retry with the returned length.
+        if matches!(status.0 as u32, 0xC000_0004 | 0xC000_0023) {
+            size = (returned as usize).max(size * 2).min(64 * 1024);
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn query_handle_count(handle: HANDLE) -> Option<u32> {
+    let mut count = 0u32;
+    // SAFETY: `count` is writable and the handle has query access.
+    unsafe { GetProcessHandleCount(handle, &mut count) }.ok()?;
+    Some(count)
+}
+
+fn query_priority(handle: HANDLE) -> Option<String> {
+    // SAFETY: GetPriorityClass reads the priority of an open process handle.
+    let class = unsafe { GetPriorityClass(handle) };
+    let label = match class {
+        0x0000_0040 => "Idle",
+        0x0000_4000 => "Below normal",
+        0x0000_0020 => "Normal",
+        0x0000_8000 => "Above normal",
+        0x0000_0080 => "High",
+        0x0000_0100 => "Realtime",
+        _ => return None,
+    };
+    Some(label.to_string())
 }
 
 fn query_app_user_model_id(handle: HANDLE) -> Option<String> {
@@ -400,6 +692,8 @@ fn collect_system(pdh: &PdhSample) -> Result<SystemReading, CollectError> {
         network_percent: pdh.network_percent,
         gpu_percent: pdh.gpu_percent,
         devices: Default::default(),
+        services: Vec::new(),
+        integration: Default::default(),
     })
 }
 
@@ -417,6 +711,8 @@ struct ProcessCounters {
     cpu_time_100ns: u64,
     working_set_bytes: u64,
     private_bytes: u64,
+    paged_pool_bytes: u64,
+    nonpaged_pool_bytes: u64,
     disk_bytes_total: u64,
     efficiency_mode: bool,
 }
@@ -479,6 +775,16 @@ fn query_process_counters(handle: HANDLE) -> ProcessCounters {
         },
         private_bytes: if memory_ok {
             counters.PrivateUsage as u64
+        } else {
+            0
+        },
+        paged_pool_bytes: if memory_ok {
+            counters.QuotaPagedPoolUsage as u64
+        } else {
+            0
+        },
+        nonpaged_pool_bytes: if memory_ok {
+            counters.QuotaNonPagedPoolUsage as u64
         } else {
             0
         },
@@ -696,6 +1002,11 @@ mod tests {
             .expect("current process should be present");
         assert!(current.name.to_ascii_lowercase().ends_with(".exe"));
         assert!(current.working_set_bytes > 0);
+        assert!(current.details.thread_count > 0);
+        assert!(current.details.handle_count > 0);
+        assert!(current.details.architecture.is_some());
+        assert!(current.details.command_line.is_some());
+        assert!(!collection.system.services.is_empty());
     }
 
     #[test]

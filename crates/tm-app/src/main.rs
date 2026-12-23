@@ -1,10 +1,12 @@
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use tm_core::{ActionResult, AppCommand, ProcessSort, RateTracker, Snapshot, sort_processes};
 
-const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+const DEFAULT_SAMPLE_INTERVAL_MS: u64 = 1000;
 
 fn main() -> ExitCode {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
@@ -22,6 +24,20 @@ fn main() -> ExitCode {
             print_help();
             ExitCode::SUCCESS
         }
+        Some("--grant-network-access") => helper_mode(tm_win::grant_network_access_for(
+            args.get(1).map(String::as_str),
+        )),
+        Some("--set-task-manager-replacement") => {
+            let result = match args.get(1).map(String::as_str) {
+                Some("on") => tm_win::set_task_manager_replacement(true),
+                Some("off") => tm_win::set_task_manager_replacement(false),
+                _ => ActionResult::error("Expected 'on' or 'off'."),
+            };
+            helper_mode(result)
+        }
+        // Image File Execution Options launches the debugger with the target
+        // image path appended. Ignore that path and start the normal UI.
+        Some("--replace-task-manager") => run_gui(),
         Some(other) => {
             eprintln!("Unknown argument: {other}\n");
             print_help();
@@ -31,9 +47,18 @@ fn main() -> ExitCode {
     }
 }
 
+fn helper_mode(result: ActionResult) -> ExitCode {
+    tm_win::write_integration_result(&result);
+    if result.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn print_help() {
     println!(
-        "Oxet Task Manager {}\n\nUSAGE:\n    oxet-task-manager           Open the native window\n    oxet-task-manager --dump    Print one two-sample reading and exit\n    oxet-task-manager --help    Show this help",
+        "Oxet Task Manager {}\n\nUSAGE:\n    oxet-task-manager           Open the native window\n    oxet-task-manager --dump    Print one two-sample reading and exit\n    oxet-task-manager --help    Show this help\n\nAdmin helpers are launched by Settings and are not intended for direct use.",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -46,12 +71,12 @@ fn run_gui() -> ExitCode {
 
 #[cfg(windows)]
 fn acquire_single_instance() -> bool {
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        FindWindowW, SW_RESTORE, SetForegroundWindow, ShowWindow,
     };
+    use windows::core::PCWSTR;
 
     let name: Vec<u16> = "Local\\OxetTaskManagerSingleInstance"
         .encode_utf16()
@@ -68,12 +93,12 @@ fn acquire_single_instance() -> bool {
             .chain(std::iter::once(0))
             .collect();
         // SAFETY: `title` is NUL-terminated; failures simply mean no window yet.
-        if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) } {
-            if !hwnd.0.is_null() {
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
-                }
+        if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) }
+            && !hwnd.0.is_null()
+        {
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
             }
         }
         unsafe {
@@ -95,10 +120,12 @@ fn run_gui() -> ExitCode {
     let (sender, receiver) = flume::bounded::<Snapshot>(8);
     let (command_sender, command_receiver) = flume::unbounded::<AppCommand>();
     let (result_sender, result_receiver) = flume::unbounded::<ActionResult>();
+    let refresh_interval = Arc::new(AtomicU64::new(DEFAULT_SAMPLE_INTERVAL_MS));
+    let sampler_interval = refresh_interval.clone();
 
     let sampler = match thread::Builder::new()
         .name("tm-sampler".into())
-        .spawn(move || sampler_loop(sender))
+        .spawn(move || sampler_loop(sender, sampler_interval))
     {
         Ok(handle) => handle,
         Err(error) => {
@@ -118,7 +145,7 @@ fn run_gui() -> ExitCode {
         }
     };
 
-    tm_ui::run(receiver, command_sender, result_receiver);
+    tm_ui::run(receiver, command_sender, result_receiver, refresh_interval);
 
     // The UI owns the snapshot and result receivers and the command sender.
     // Dropping them lets both background workers finish cleanly.
@@ -139,7 +166,7 @@ fn action_loop(commands: flume::Receiver<AppCommand>, results: flume::Sender<Act
 }
 
 #[cfg(windows)]
-fn sampler_loop(sender: flume::Sender<Snapshot>) {
+fn sampler_loop(sender: flume::Sender<Snapshot>, refresh_interval: Arc<AtomicU64>) {
     let mut tracker = RateTracker::new();
     let mut collector = tm_win::WindowsCollector::new();
     let mut last_sample_at: Option<std::time::Instant> = None;
@@ -165,7 +192,8 @@ fn sampler_loop(sender: flume::Sender<Snapshot>) {
             }
         }
 
-        thread::sleep(SAMPLE_INTERVAL);
+        let interval_ms = refresh_interval.load(Ordering::Relaxed).clamp(1000, 5000);
+        thread::sleep(Duration::from_millis(interval_ms));
     }
 }
 

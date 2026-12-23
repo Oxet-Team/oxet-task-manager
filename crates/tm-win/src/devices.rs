@@ -21,7 +21,7 @@ use windows::Win32::NetworkManagement::IpHelper::{
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::Storage::FileSystem::{
     BusTypeAta, BusTypeNvme, BusTypeSas, BusTypeSata, BusTypeScsi, BusTypeUsb, BusTypeVirtual,
-    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_SHARE_MODE,
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     GetDiskFreeSpaceExW, OPEN_EXISTING, STORAGE_BUS_TYPE,
 };
 use windows::Win32::System::IO::DeviceIoControl;
@@ -186,14 +186,11 @@ impl DeviceCatalog {
                 (None, None) => counters.and_then(|c| c.total_bps),
                 (send, receive) => Some(send.unwrap_or(0.0) + receive.unwrap_or(0.0)),
             };
-            let bandwidth = meta
-                .link_speed_bps
-                .map(|speed| speed as f64)
-                .or_else(|| {
-                    counters
-                        .and_then(|c| c.bandwidth_bps)
-                        .filter(|value| *value > 0.0)
-                });
+            let bandwidth = meta.link_speed_bps.map(|speed| speed as f64).or_else(|| {
+                counters
+                    .and_then(|c| c.bandwidth_bps)
+                    .filter(|value| *value > 0.0)
+            });
             let utilization_percent = match (total, bandwidth) {
                 (Some(total), Some(bandwidth)) if bandwidth > 0.0 => {
                     Some(((total * 8.0 / bandwidth) * 100.0).clamp(0.0, 100.0) as f32)
@@ -237,9 +234,8 @@ impl DeviceCatalog {
             .collect();
 
         let current_speed_mhz = pdh.cpu_frequency_mhz.or_else(|| {
-            pdh.cpu_performance_percent.map(|percent| {
-                ((self.cpu_base_speed_mhz as f32) * percent / 100.0).round() as u32
-            })
+            pdh.cpu_performance_percent
+                .map(|percent| ((self.cpu_base_speed_mhz as f32) * percent / 100.0).round() as u32)
         });
         let mut per_core_percent = pdh.per_core_percent.clone();
         if per_core_percent.is_empty() && self.cpu_logical_processors > 0 {
@@ -322,10 +318,7 @@ fn volume_space(letter: &str) -> Option<(u64, u64)> {
     (ok.is_ok() && total > 0).then_some((total, available))
 }
 
-fn find_network_counters<'a>(
-    pdh: &'a PdhSample,
-    meta: &NetworkMeta,
-) -> Option<&'a NetworkPdh> {
+fn find_network_counters<'a>(pdh: &'a PdhSample, meta: &NetworkMeta) -> Option<&'a NetworkPdh> {
     let description = meta.description.to_ascii_lowercase();
     let name = meta.name.to_ascii_lowercase();
     if let Some(counters) = pdh.network_instances.get(&description) {
@@ -387,14 +380,17 @@ fn probe_disk(index: u32) -> Option<DiskMeta> {
     .is_ok()
         && returned as usize >= 28;
     if ok {
-        let vendor_offset = u32::from_le_bytes(buffer[12..16].try_into().unwrap_or([0; 4])) as usize;
-        let product_offset = u32::from_le_bytes(buffer[16..20].try_into().unwrap_or([0; 4])) as usize;
+        let vendor_offset =
+            u32::from_le_bytes(buffer[12..16].try_into().unwrap_or([0; 4])) as usize;
+        let product_offset =
+            u32::from_le_bytes(buffer[16..20].try_into().unwrap_or([0; 4])) as usize;
         let bus_type = i32::from_le_bytes(buffer[28..32].try_into().unwrap_or([0; 4]));
         let vendor = c_string_from_buffer(&buffer, vendor_offset);
         let product = c_string_from_buffer(&buffer, product_offset);
         model = match (vendor.as_deref(), product.as_deref()) {
             (Some(vendor), Some(product))
-                if !vendor.is_empty() && !product.to_lowercase().contains(&vendor.to_lowercase()) =>
+                if !vendor.is_empty()
+                    && !product.to_lowercase().contains(&vendor.to_lowercase()) =>
             {
                 format!("{vendor} {product}")
             }
@@ -489,15 +485,16 @@ fn c_string_from_buffer(buffer: &[u8], offset: usize) -> Option<String> {
         return None;
     }
     let slice = &buffer[offset..];
-    let end = slice.iter().position(|&byte| byte == 0).unwrap_or(slice.len());
+    let end = slice
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(slice.len());
     let text = String::from_utf8_lossy(&slice[..end]).trim().to_string();
     (!text.is_empty()).then_some(text)
 }
 
 fn enumerate_disks() -> Vec<DiskMeta> {
-    let mut disks: Vec<DiskMeta> = (0..MAX_DISK_PROBES)
-        .filter_map(probe_disk)
-        .collect();
+    let mut disks: Vec<DiskMeta> = (0..MAX_DISK_PROBES).filter_map(probe_disk).collect();
     disks.sort_by_key(|disk| disk.index);
     disks
 }
@@ -595,7 +592,11 @@ fn enumerate_networks() -> Vec<NetworkMeta> {
                 friendly
             },
             description,
-            status: if up { "Up".to_string() } else { "Disconnected".to_string() },
+            status: if up {
+                "Up".to_string()
+            } else {
+                "Disconnected".to_string()
+            },
             is_up: up,
             is_extra,
             link_speed_bps,
@@ -664,10 +665,10 @@ fn lookup_gpu_driver_version(name: &str) -> Option<String> {
         let Some(description) = registry_string(&key, "DriverDesc") else {
             continue;
         };
-        if description.eq_ignore_ascii_case(name) {
-            if let Some(version) = registry_string(&key, "DriverVersion") {
-                return Some(version);
-            }
+        if description.eq_ignore_ascii_case(name)
+            && let Some(version) = registry_string(&key, "DriverVersion")
+        {
+            return Some(version);
         }
     }
     None
@@ -713,11 +714,7 @@ fn processor_topology() -> (u32, u32, u32) {
         .iter()
         .filter(|entry| entry.Relationship == RelationProcessorPackage)
         .count() as u32;
-    (
-        packages.max(1),
-        cores.max(1),
-        logical,
-    )
+    (packages.max(1), cores.max(1), logical)
 }
 
 fn registry_string(subkey: &str, value: &str) -> Option<String> {

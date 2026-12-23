@@ -15,12 +15,15 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
 ## What works now
 
 - GPUI 0.3 window (`tm-ui`) with live collector snapshots and a separate native action worker thread.
-- **Sidebar navigation:** Processes and Performance views (collapses to an icon rail on narrow windows; Ctrl+1 / Ctrl+2 switch views).
+- **Sidebar navigation:** Processes, Performance, Details, and Services views (collapses to an icon rail on narrow windows; Ctrl+1 / Ctrl+2 / Ctrl+3 / Ctrl+4 switch views). Settings opens from the bottom-left gear or Ctrl+, and is not a tab.
 - **Performance tab:** flat Task Manager-style layout with continuous 60-second line/area graphs and a dynamic resource list covering every physical disk, active network adapter, and hardware GPU plus CPU and Memory.
   - Each resource has its own tab: **CPU** (speed, base speed, sockets/cores/logical processors, virtualization, uptime, per-core graphs), **Memory** (usage graph, composition bar, cached/modified/standby/commit stats), **Disk N** (active-time + read/write graphs, model, type such as `SSD (NVMe)` / `HDD (SATA)`, letters, capacity, free space), **Network** (auto-scaled throughput graph, send/receive subgraphs, link speed, adapter description, status), **GPU N** (utilization + dedicated/shared memory graphs, adapter name, driver version).
   - Default network list mirrors Task Manager (active Ethernet/Wi-Fi adapters such as Realtek and VMware VMnet); **Show all adapters** in the header reveals disconnected/tunnel/virtual adapters (Wi-Fi, Bluetooth, Tailscale, Hyper-V, Wi-Fi Direct).
   - **Tab view / View all** toggle with adaptive flat grid; vertical list with mini sparklines on wide windows, horizontal tab strip when compact.
   - Selected resource, View all mode, and Show all adapters persist. Keyboard: `[`/`]`, Up/Down, number keys, `V`, `A`, Pause/Resume.
+- **Details tab:** flat sortable/searchable process table with Name, PID, Status, User name, CPU, Memory, Commit size, Paged pool, NP pool, Priority, CPU time, Threads, Handles, Platform, Architecture, Start time, Path, and Command line. Right-click actions reuse End task, End process tree, Efficiency mode, Details, Open file location, and Copy details. Protected processes show `-` for unavailable fields.
+- **Services tab:** SCM service table with Name, PID, Description, Status, and Group, live state polling, search, **Start**, **Stop**, **Restart**, and **Open Services**. Stop/Restart confirm first; access-denied errors are reported without auto-elevation or force-stopping dependencies.
+- **Settings:** flat rows opened from the bottom-left gear. Includes **Theme** (Dark / Light / System, following Windows appearance), one-time per-process network access, Windows Task Manager replacement, refresh interval (`1s` / `2s` / `5s`), confirm-before-ending tasks, restore last page/window, reset layout, reset all settings, and About.
 - Dense, virtualized process table modeled on modern Task Manager:
   - **Name**, **Status** (`Efficiency mode` when Windows EcoQoS is active), **Publisher**
   - **CPU %** with total CPU percentage in the column header
@@ -32,7 +35,7 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
 - No title banner, summary cards, or footer chrome — the toolbar and table fill the window.
 - **Processes toolbar:** title, search box (`name`, `publisher`, or PID, with clear button), **Run new task**, **End task**, **Efficiency mode**, and **Pause/Resume** actions.
 - **Keyboard:** Arrow keys select rows (Home/End/PageUp/PageDown jump), Enter expands a group, Delete opens End task, Ctrl+F focuses search, Ctrl+C copies selected details, Escape clears or closes.
-- **Persistence:** window size/position/maximized state, sort column/direction, and column widths restore from `%LOCALAPPDATA%\Oxet\Task Manager\ui-state.json`. Second instances focus the running window.
+- **Persistence:** window size/position/maximized state, sort column/direction, column widths, view, theme, settings, Performance resource/layout, and Details sorting restore from `%LOCALAPPDATA%\Oxet\Task Manager\ui-state.json`. Second instances focus the running window; saved windows restore on their previous monitor.
 - **Grouped categories:** `Apps (N)`, `Background processes (N)`, and `Windows processes (N)` sections. Same-name children (for example Firefox helpers) and helpers launched by a windowed app (for example Discord helpers) collapse under their app row with an aggregate resource row; child rows indent underneath. Children of Explorer are deliberately not absorbed into Explorer.
 - **Selection and expansion:** click a row to select it; click the `▾`/`▸` area (or double-click / press Space/Enter on a group row) to expand or collapse it. Category headers are not selectable.
 - **Context menu:** custom dark menu with Expand/Collapse, End task, End process tree, Efficiency mode / Turn off efficiency mode, Details, Open file location, and Copy details. Actions resolve the target by PID + creation time, never by row index.
@@ -49,20 +52,23 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
   - ETW `Microsoft-Windows-Kernel-Network` real-time session for per-process network bytes
 - Headless collector check: `oxet-task-manager --dump`.
 
-### Per-process network needs elevation
+### Per-process network access
 
-Windows requires Administrator or Performance Log Users membership to start a real-time ETW session. When Oxet Task Manager is not elevated, the Network **header** percentage still works through PDH, but per-process Network cells show `—`. The ETW monitor starts automatically when the process is elevated; an explicit elevation/helper flow is not built yet.
+Windows requires Administrator or **Performance Log Users** membership to start the real-time ETW session used for per-process network bytes. The Network **header** percentage always works through PDH, but per-process Network cells show `-` until ETW is available.
+
+In **Settings → Integration → Per-process network access**, choose **Grant access once**. Oxet opens a single UAC helper that adds your account to the local Performance Log Users group. Sign out and back in once. After that Oxet runs non-elevated and starts the ETW monitor every launch without UAC. The group membership remains until you remove it; Oxet does not remove it automatically. Running Oxet as administrator also enables the monitor for that session.
+
+### Replace Windows Task Manager
+
+**Settings → Integration → Replace Windows Task Manager** sets the standard `Image File Execution Options\taskmgr.exe` `Debugger` redirect to Oxet. It requires one UAC approval and is off by default. Oxet refuses to overwrite or remove a debugger installed by another app, and restores Windows Task Manager when turned off. The redirect covers `taskmgr.exe` launches such as `Ctrl+Shift+Esc`; it cannot replace the secure `Ctrl+Alt+Del` screen controls.
 
 ### Not yet
 
-- Icons, keyboard navigation/accelerators, multi-select, and "Go to details"/Properties
-- Performance history graphs and a dedicated Performance page
-- Persisted settings, single-instance behavior, local log files, crash handling
-- Explicit Narrator/UI Automation validation pass (native controls provide the standard UIA providers but we still need to test them)
-- Installer, signing, auto-updates, dark titlebar/theme polish
+- Multi-select in processes/Details; Startup apps, Users, and App history pages
+- Explicit Narrator/UI Automation validation pass
+- Installer, signing, auto-updates
 - Bulk `NtQuerySystemInformation` sampling (the current collector opens processes individually)
 - Grouping is heuristic (same image name + windowed-app helpers), not Windows' exact AppUserModelID grouping
-- Our Memory column still shows working set rather than private working set; Windows Task Manager uses private working set
 
 ## Build and run
 

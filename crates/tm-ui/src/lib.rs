@@ -1,10 +1,13 @@
 //! GPUI presentation layer for Oxet Task Manager.
 
+mod theme;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::size_of;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use flume::{Receiver, Sender};
@@ -13,16 +16,18 @@ use gpui::{
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
     ParentElement, PathBuilder, Pixels, QuitMode, Render, RenderImage, ScrollStrategy,
     SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription, TaskExt,
-    TitlebarOptions, UniformListScrollHandle, Window,
-    WindowBounds, WindowOptions, canvas, div, img, point, px, rgb, rgba, size, uniform_list,
+    TitlebarOptions, UniformListScrollHandle, Window, WindowAppearance, WindowBounds,
+    WindowOptions, canvas, div, img, point, px, size, uniform_list,
 };
-use serde::{Deserialize, Serialize};
 use gpui_platform::application;
+use serde::{Deserialize, Serialize};
+use theme::{rgb, rgba, set_light_theme};
 use tm_core::{
-    ActionResult, AppCommand, DiskDeviceSnapshot, GpuDeviceSnapshot, NetworkDeviceSnapshot,
-    ProcessCategory, ProcessKey, ProcessSnapshot, ProcessSort, ProcessSortColumn, ProcessTarget,
-    Snapshot, SortDirection, SystemSnapshot, build_process_groups, filter_processes, format_bytes,
-    format_disk_rate, format_gpu_percent, format_network_rate, format_percent,
+    ActionResult, AppCommand, DiskDeviceSnapshot, GpuDeviceSnapshot, NetworkAccess,
+    NetworkDeviceSnapshot, ProcessCategory, ProcessKey, ProcessSnapshot, ProcessSort,
+    ProcessSortColumn, ProcessTarget, ServiceAction, ServiceSnapshot, ServiceState, Snapshot,
+    SortDirection, SystemSnapshot, TaskManagerIntegration, build_process_groups, filter_processes,
+    format_bytes, format_disk_rate, format_gpu_percent, format_network_rate, format_percent,
     format_percent_header,
 };
 
@@ -42,6 +47,171 @@ const SIDEBAR_COMPACT_WIDTH: f32 = 58.0;
 enum View {
     Processes,
     Performance,
+    Details,
+    Services,
+    Settings,
+}
+
+impl View {
+    fn pref_value(self) -> usize {
+        match self {
+            View::Processes => 0,
+            View::Performance => 1,
+            View::Details => 2,
+            View::Services => 3,
+            View::Settings => 4,
+        }
+    }
+
+    fn from_pref(value: usize) -> Option<Self> {
+        match value {
+            0 => Some(View::Processes),
+            1 => Some(View::Performance),
+            2 => Some(View::Details),
+            3 => Some(View::Services),
+            4 => Some(View::Settings),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThemeMode {
+    Dark,
+    Light,
+    System,
+}
+
+impl ThemeMode {
+    fn from_pref(value: &str) -> Self {
+        match value {
+            "light" => ThemeMode::Light,
+            "system" => ThemeMode::System,
+            _ => ThemeMode::Dark,
+        }
+    }
+
+    fn pref_value(self) -> &'static str {
+        match self {
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
+            ThemeMode::System => "system",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DetailsColumn {
+    Name,
+    Pid,
+    Status,
+    User,
+    Cpu,
+    Memory,
+    Commit,
+    PagedPool,
+    NonpagedPool,
+    Priority,
+    CpuTime,
+    Threads,
+    Handles,
+    Platform,
+    Architecture,
+    StartTime,
+    Path,
+    CommandLine,
+}
+
+impl DetailsColumn {
+    const ALL: [DetailsColumn; 18] = [
+        DetailsColumn::Name,
+        DetailsColumn::Pid,
+        DetailsColumn::Status,
+        DetailsColumn::User,
+        DetailsColumn::Cpu,
+        DetailsColumn::Memory,
+        DetailsColumn::Commit,
+        DetailsColumn::PagedPool,
+        DetailsColumn::NonpagedPool,
+        DetailsColumn::Priority,
+        DetailsColumn::CpuTime,
+        DetailsColumn::Threads,
+        DetailsColumn::Handles,
+        DetailsColumn::Platform,
+        DetailsColumn::Architecture,
+        DetailsColumn::StartTime,
+        DetailsColumn::Path,
+        DetailsColumn::CommandLine,
+    ];
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    fn from_index(index: usize) -> Option<Self> {
+        Self::ALL.get(index).copied()
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            DetailsColumn::Name => "Name",
+            DetailsColumn::Pid => "PID",
+            DetailsColumn::Status => "Status",
+            DetailsColumn::User => "User name",
+            DetailsColumn::Cpu => "CPU",
+            DetailsColumn::Memory => "Memory",
+            DetailsColumn::Commit => "Commit size",
+            DetailsColumn::PagedPool => "Paged pool",
+            DetailsColumn::NonpagedPool => "NP pool",
+            DetailsColumn::Priority => "Priority",
+            DetailsColumn::CpuTime => "CPU time",
+            DetailsColumn::Threads => "Threads",
+            DetailsColumn::Handles => "Handles",
+            DetailsColumn::Platform => "Platform",
+            DetailsColumn::Architecture => "Architecture",
+            DetailsColumn::StartTime => "Start time",
+            DetailsColumn::Path => "Path",
+            DetailsColumn::CommandLine => "Command line",
+        }
+    }
+
+    fn width(self) -> f32 {
+        match self {
+            DetailsColumn::Name => 190.0,
+            DetailsColumn::Pid => 68.0,
+            DetailsColumn::Status => 88.0,
+            DetailsColumn::User => 190.0,
+            DetailsColumn::Cpu => 68.0,
+            DetailsColumn::Memory => 92.0,
+            DetailsColumn::Commit => 92.0,
+            DetailsColumn::PagedPool => 82.0,
+            DetailsColumn::NonpagedPool => 82.0,
+            DetailsColumn::Priority => 96.0,
+            DetailsColumn::CpuTime => 92.0,
+            DetailsColumn::Threads => 68.0,
+            DetailsColumn::Handles => 68.0,
+            DetailsColumn::Platform => 72.0,
+            DetailsColumn::Architecture => 88.0,
+            DetailsColumn::StartTime => 140.0,
+            DetailsColumn::Path => 280.0,
+            DetailsColumn::CommandLine => 360.0,
+        }
+    }
+
+    fn is_numeric(self) -> bool {
+        matches!(
+            self,
+            DetailsColumn::Pid
+                | DetailsColumn::Cpu
+                | DetailsColumn::Memory
+                | DetailsColumn::Commit
+                | DetailsColumn::PagedPool
+                | DetailsColumn::NonpagedPool
+                | DetailsColumn::CpuTime
+                | DetailsColumn::Threads
+                | DetailsColumn::Handles
+        )
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -89,11 +259,17 @@ enum GraphUnit {
     BitsPerSecond,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct DiskHistory {
     active: VecDeque<f64>,
     read: VecDeque<f64>,
     write: VecDeque<f64>,
+}
+
+impl Default for DiskHistory {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DiskHistory {
@@ -106,10 +282,16 @@ impl DiskHistory {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct NetworkHistory {
     send: VecDeque<f64>,
     receive: VecDeque<f64>,
+}
+
+impl Default for NetworkHistory {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl NetworkHistory {
@@ -129,11 +311,17 @@ impl NetworkHistory {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct GpuHistory {
     utilization: VecDeque<f64>,
     dedicated: VecDeque<f64>,
     shared: VecDeque<f64>,
+}
+
+impl Default for GpuHistory {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl GpuHistory {
@@ -194,19 +382,16 @@ impl ResourceHistories {
             }
         }
         for disk in &devices.disks {
-            let history = self
-                .disks
-                .entry(disk.index)
-                .or_insert_with(DiskHistory::new);
-            Self::push(&mut history.active, disk.active_percent.unwrap_or(0.0) as f64);
+            let history = self.disks.entry(disk.index).or_default();
+            Self::push(
+                &mut history.active,
+                disk.active_percent.unwrap_or(0.0) as f64,
+            );
             Self::push(&mut history.read, disk.read_bytes_per_sec.unwrap_or(0.0));
             Self::push(&mut history.write, disk.write_bytes_per_sec.unwrap_or(0.0));
         }
         for network in &devices.networks {
-            let history = self
-                .networks
-                .entry(network.key.clone())
-                .or_insert_with(NetworkHistory::new);
+            let history = self.networks.entry(network.key.clone()).or_default();
             Self::push(&mut history.send, network.send_bytes_per_sec.unwrap_or(0.0));
             Self::push(
                 &mut history.receive,
@@ -214,11 +399,11 @@ impl ResourceHistories {
             );
         }
         for gpu in &devices.gpus {
-            let history = self
-                .gpus
-                .entry(gpu.key.clone())
-                .or_insert_with(GpuHistory::new);
-            Self::push(&mut history.utilization, gpu.utilization_percent.unwrap_or(0.0) as f64);
+            let history = self.gpus.entry(gpu.key.clone()).or_default();
+            Self::push(
+                &mut history.utilization,
+                gpu.utilization_percent.unwrap_or(0.0) as f64,
+            );
             Self::push(
                 &mut history.dedicated,
                 gpu.dedicated_memory_used_bytes.unwrap_or(0) as f64,
@@ -479,7 +664,11 @@ fn build_resource_items(system: &SystemSnapshot, show_all_adapters: bool) -> Vec
 }
 
 fn has_extra_adapters(system: &SystemSnapshot) -> bool {
-    system.devices.networks.iter().any(|network| network.is_extra)
+    system
+        .devices
+        .networks
+        .iter()
+        .any(|network| network.is_extra)
 }
 const BG: u32 = 0x1c1c1c;
 const TABLE_BG: u32 = 0x1a1a1a;
@@ -584,6 +773,7 @@ struct FlatProcess {
 }
 
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 enum RowKind {
     Section(String),
     Process(FlatProcess),
@@ -640,6 +830,26 @@ struct UiPrefs {
     perf_view_all: bool,
     #[serde(default)]
     show_all_adapters: bool,
+    #[serde(default = "default_theme")]
+    theme: String,
+    #[serde(default = "default_true")]
+    confirm_end_task: bool,
+    #[serde(default = "default_true")]
+    restore_last_page: bool,
+    #[serde(default = "default_refresh_ms")]
+    refresh_ms: u64,
+    #[serde(default)]
+    details_sort_column: usize,
+    #[serde(default)]
+    details_sort_descending: bool,
+}
+
+fn default_theme() -> String {
+    "dark".to_string()
+}
+
+fn default_refresh_ms() -> u64 {
+    1000
 }
 
 fn default_perf_resource() -> String {
@@ -670,6 +880,12 @@ impl Default for UiPrefs {
             perf_resource: default_perf_resource(),
             perf_view_all: false,
             show_all_adapters: false,
+            theme: default_theme(),
+            confirm_end_task: true,
+            restore_last_page: true,
+            refresh_ms: default_refresh_ms(),
+            details_sort_column: 0,
+            details_sort_descending: false,
         }
     }
 }
@@ -701,11 +917,20 @@ impl UiPrefs {
         if self.sort_column >= COLUMN_COUNT {
             self.sort_column = default_sort_column();
         }
-        if self.view > 1 {
+        if View::from_pref(self.view).is_none() {
             self.view = 0;
         }
         if self.perf_resource.is_empty() {
             self.perf_resource = default_perf_resource();
+        }
+        if !matches!(self.theme.as_str(), "dark" | "light" | "system") {
+            self.theme = default_theme();
+        }
+        if !matches!(self.refresh_ms, 1000 | 2000 | 5000) {
+            self.refresh_ms = default_refresh_ms();
+        }
+        if self.details_sort_column >= DetailsColumn::ALL.len() {
+            self.details_sort_column = 0;
         }
         if let Some(window) = &mut self.window {
             if !window.x.is_finite()
@@ -774,6 +999,15 @@ enum ModalState {
     Details {
         process: Box<ProcessSnapshot>,
     },
+    ConfirmService {
+        name: String,
+        display_name: String,
+        action: ServiceAction,
+    },
+    GrantNetworkAccess,
+    ToggleTaskManager {
+        enable: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -806,6 +1040,8 @@ struct SpikeApp {
     paused: bool,
     focus: FocusHandle,
     list_scroll: UniformListScrollHandle,
+    details_scroll: UniformListScrollHandle,
+    services_scroll: UniformListScrollHandle,
     widths: [f32; COLUMN_COUNT],
     name_auto_grow: bool,
     resizing: Option<ResizeDrag>,
@@ -813,6 +1049,20 @@ struct SpikeApp {
     preferences: UiPrefs,
     prefs_seq: u64,
     bounds_subscription: Option<Subscription>,
+    appearance_subscription: Option<Subscription>,
+    theme_mode: ThemeMode,
+    confirm_end_task: bool,
+    restore_last_page: bool,
+    refresh_ms: u64,
+    refresh_interval: Arc<AtomicU64>,
+    details_query: String,
+    details_query_focused: bool,
+    details_selected: Option<ProcessKey>,
+    details_sort_column: DetailsColumn,
+    details_sort_descending: bool,
+    services_query: String,
+    services_query_focused: bool,
+    services_selected: Option<String>,
 }
 
 impl SpikeApp {
@@ -821,12 +1071,15 @@ impl SpikeApp {
         commands: Sender<AppCommand>,
         results: Receiver<ActionResult>,
         preferences: UiPrefs,
+        refresh_interval: Arc<AtomicU64>,
         cx: &mut Context<Self>,
     ) -> Self {
         cx.spawn(async move |this, cx| {
             loop {
                 let rx = snapshots.clone();
-                let next = cx.background_spawn(async move { rx.recv_async().await.ok() }).await;
+                let next = cx
+                    .background_spawn(async move { rx.recv_async().await.ok() })
+                    .await;
                 let Some(snapshot) = next else { break };
                 if this
                     .update(cx, |this, cx| {
@@ -846,7 +1099,9 @@ impl SpikeApp {
         cx.spawn(async move |this, cx| {
             loop {
                 let rx = results.clone();
-                let next = cx.background_spawn(async move { rx.recv_async().await.ok() }).await;
+                let next = cx
+                    .background_spawn(async move { rx.recv_async().await.ok() })
+                    .await;
                 let Some(result) = next else { break };
                 if this
                     .update(cx, |this, cx| {
@@ -863,14 +1118,22 @@ impl SpikeApp {
         let sort = preferences.sort();
         let widths = preferences.widths;
         let name_auto_grow = preferences.name_auto_grow;
-        let view = if preferences.view == 1 {
-            View::Performance
+        let view = if preferences.restore_last_page {
+            View::from_pref(preferences.view).unwrap_or(View::Processes)
         } else {
             View::Processes
         };
         let selected_resource = ResourceKey::from_pref(&preferences.perf_resource);
         let perf_view_all = preferences.perf_view_all;
         let show_all_adapters = preferences.show_all_adapters;
+        let theme_mode = ThemeMode::from_pref(&preferences.theme);
+        let confirm_end_task = preferences.confirm_end_task;
+        let restore_last_page = preferences.restore_last_page;
+        let refresh_ms = preferences.refresh_ms;
+        let details_sort_column = DetailsColumn::from_index(preferences.details_sort_column)
+            .unwrap_or(DetailsColumn::Name);
+        let details_sort_descending = preferences.details_sort_descending;
+        refresh_interval.store(refresh_ms, Ordering::Relaxed);
         Self {
             snapshot: None,
             processes: Vec::new(),
@@ -894,6 +1157,8 @@ impl SpikeApp {
             paused: false,
             focus: cx.focus_handle(),
             list_scroll: UniformListScrollHandle::new(),
+            details_scroll: UniformListScrollHandle::new(),
+            services_scroll: UniformListScrollHandle::new(),
             widths,
             name_auto_grow,
             resizing: None,
@@ -901,6 +1166,20 @@ impl SpikeApp {
             preferences,
             prefs_seq: 0,
             bounds_subscription: None,
+            appearance_subscription: None,
+            theme_mode,
+            confirm_end_task,
+            restore_last_page,
+            refresh_ms,
+            refresh_interval,
+            details_query: String::new(),
+            details_query_focused: false,
+            details_selected: None,
+            details_sort_column,
+            details_sort_descending,
+            services_query: String::new(),
+            services_query_focused: false,
+            services_selected: None,
         }
     }
 
@@ -927,13 +1206,16 @@ impl SpikeApp {
         preferences.sort_descending = self.sort.direction == SortDirection::Descending;
         preferences.widths = self.widths;
         preferences.name_auto_grow = self.name_auto_grow;
-        preferences.view = match self.view {
-            View::Processes => 0,
-            View::Performance => 1,
-        };
+        preferences.view = self.view.pref_value();
         preferences.perf_resource = self.selected_resource.pref_value();
         preferences.perf_view_all = self.perf_view_all;
         preferences.show_all_adapters = self.show_all_adapters;
+        preferences.theme = self.theme_mode.pref_value().to_string();
+        preferences.confirm_end_task = self.confirm_end_task;
+        preferences.restore_last_page = self.restore_last_page;
+        preferences.refresh_ms = self.refresh_ms;
+        preferences.details_sort_column = self.details_sort_column.index();
+        preferences.details_sort_descending = self.details_sort_descending;
         preferences
     }
 
@@ -1000,6 +1282,8 @@ impl SpikeApp {
             self.menu = None;
             self.modal = ModalState::None;
             self.query_focused = false;
+            self.details_query_focused = false;
+            self.services_query_focused = false;
             self.persist_preferences(cx);
         }
         window.focus(&self.focus, cx);
@@ -1012,7 +1296,9 @@ impl SpikeApp {
         let seq = self.prefs_seq;
         let preferences = self.preferences.clone();
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(350)).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(350))
+                .await;
             let _ = this.update(cx, |this, _| {
                 if this.prefs_seq == seq {
                     preferences.save();
@@ -1092,8 +1378,7 @@ impl SpikeApp {
                 }
                 group_count += 1;
                 let has_children = group.members.len() > 1;
-                let expanded =
-                    has_children && (searching || self.expanded.contains(&group.root));
+                let expanded = has_children && (searching || self.expanded.contains(&group.root));
                 let targets: Vec<ProcessTarget> = group
                     .members
                     .iter()
@@ -1146,10 +1431,13 @@ impl SpikeApp {
             }
         }
         self.rows = rows;
-        if let Some(selected) = self.selected {
-            if !self.rows.iter().any(|row| row.process_key() == Some(selected)) {
-                self.selected = None;
-            }
+        if let Some(selected) = self.selected
+            && !self
+                .rows
+                .iter()
+                .any(|row| row.process_key() == Some(selected))
+        {
+            self.selected = None;
         }
         if let Some(menu) = &self.menu {
             let key = self.selected.unwrap_or(menu.group_root);
@@ -1201,6 +1489,12 @@ impl SpikeApp {
 
     fn apply_resize_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         let Some(drag) = self.resizing else { return };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.resizing = None;
+            self.persist_preferences(cx);
+            cx.notify();
+            return;
+        }
         let delta = (event.position.x - drag.start_x).as_f32();
         let width = (drag.start_width + delta)
             .max(COLUMN_MIN[drag.column])
@@ -1215,6 +1509,90 @@ impl SpikeApp {
         self.sort = self.sort.toggled(column);
         self.rebuild_rows();
         self.persist_preferences(cx);
+        cx.notify();
+    }
+
+    fn toggle_details_sort(&mut self, column: DetailsColumn, cx: &mut Context<Self>) {
+        if self.details_sort_column == column {
+            self.details_sort_descending = !self.details_sort_descending;
+        } else {
+            self.details_sort_column = column;
+            self.details_sort_descending = column.is_numeric();
+        }
+        self.persist_preferences(cx);
+        cx.notify();
+    }
+
+    fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        if self.theme_mode != mode {
+            self.theme_mode = mode;
+            self.persist_preferences(cx);
+            cx.notify();
+        }
+    }
+
+    fn set_refresh_ms(&mut self, refresh_ms: u64, cx: &mut Context<Self>) {
+        if !matches!(refresh_ms, 1000 | 2000 | 5000) || self.refresh_ms == refresh_ms {
+            return;
+        }
+        self.refresh_ms = refresh_ms;
+        self.refresh_interval.store(refresh_ms, Ordering::Relaxed);
+        self.persist_preferences(cx);
+        cx.notify();
+    }
+
+    fn set_confirm_end_task(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.confirm_end_task != enabled {
+            self.confirm_end_task = enabled;
+            self.persist_preferences(cx);
+            cx.notify();
+        }
+    }
+
+    fn set_restore_last_page(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.restore_last_page != enabled {
+            self.restore_last_page = enabled;
+            self.persist_preferences(cx);
+            cx.notify();
+        }
+    }
+
+    fn reset_layout(&mut self, cx: &mut Context<Self>) {
+        self.widths = COLUMN_DEFAULT;
+        self.name_auto_grow = true;
+        self.sort = ProcessSort::default();
+        self.details_sort_column = DetailsColumn::Name;
+        self.details_sort_descending = false;
+        self.rebuild_rows();
+        self.persist_preferences(cx);
+        self.show_notice(true, "Table layout reset.", cx);
+        cx.notify();
+    }
+
+    fn reset_all_settings(&mut self, cx: &mut Context<Self>) {
+        let window = self.preferences.window.clone();
+        let defaults = UiPrefs {
+            window,
+            ..UiPrefs::default()
+        };
+        self.preferences = defaults;
+        self.theme_mode = ThemeMode::Dark;
+        self.confirm_end_task = true;
+        self.restore_last_page = true;
+        self.refresh_ms = 1000;
+        self.refresh_interval.store(1000, Ordering::Relaxed);
+        self.widths = COLUMN_DEFAULT;
+        self.name_auto_grow = true;
+        self.sort = ProcessSort::default();
+        self.details_sort_column = DetailsColumn::Name;
+        self.details_sort_descending = false;
+        self.selected_resource = ResourceKey::Cpu;
+        self.perf_view_all = false;
+        self.show_all_adapters = false;
+        self.view = View::Processes;
+        self.rebuild_rows();
+        self.persist_preferences(cx);
+        self.show_notice(true, "Settings reset to defaults.", cx);
         cx.notify();
     }
 
@@ -1236,7 +1614,12 @@ impl SpikeApp {
     }
 
     fn open_menu(&mut self, key: ProcessKey, x: Pixels, y: Pixels, cx: &mut Context<Self>) {
-        let Some(row) = self.rows.iter().find(|row| row.process_key() == Some(key)).cloned() else {
+        let Some(row) = self
+            .rows
+            .iter()
+            .find(|row| row.process_key() == Some(key))
+            .cloned()
+        else {
             return;
         };
         let Some(data) = row.process() else { return };
@@ -1271,7 +1654,9 @@ impl SpikeApp {
     }
 
     fn request_end_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(data) = self.selected_row() else { return };
+        let Some(data) = self.selected_row() else {
+            return;
+        };
         let label = Self::end_task_label(&data.process, data.is_root, data.group_size);
         self.open_end_dialog(label, data.targets, window, cx);
     }
@@ -1284,13 +1669,19 @@ impl SpikeApp {
         cx: &mut Context<Self>,
     ) {
         self.menu = None;
+        if !self.confirm_end_task {
+            self.send_command(AppCommand::EndTask { targets }, cx);
+            return;
+        }
         self.modal = ModalState::EndTask { label, targets };
         window.focus(&self.focus, cx);
         cx.notify();
     }
 
     fn toggle_selected_efficiency(&mut self, cx: &mut Context<Self>) {
-        let Some(data) = self.selected_row() else { return };
+        let Some(data) = self.selected_row() else {
+            return;
+        };
         let enabled = !data.targets.iter().all(|t| t.efficiency_mode);
         self.send_command(
             AppCommand::SetEfficiencyMode {
@@ -1358,8 +1749,9 @@ impl SpikeApp {
             Some(0) => 0,
             Some(_) => indices.len() - 1,
             None => match current {
-                Some(position) => (position as isize + offset)
-                    .clamp(0, indices.len() as isize - 1) as usize,
+                Some(position) => {
+                    (position as isize + offset).clamp(0, indices.len() as isize - 1) as usize
+                }
                 None => {
                     if offset >= 0 {
                         0
@@ -1388,6 +1780,312 @@ impl SpikeApp {
         }
     }
 
+    fn filtered_details(&self) -> Vec<ProcessSnapshot> {
+        let Some(snapshot) = &self.snapshot else {
+            return Vec::new();
+        };
+        let query = self.details_query.trim().to_ascii_lowercase();
+        let mut rows: Vec<ProcessSnapshot> = snapshot
+            .processes
+            .iter()
+            .filter(|process| {
+                if query.is_empty() {
+                    return true;
+                }
+                process.name.to_ascii_lowercase().contains(&query)
+                    || process.key.pid.to_string().contains(&query)
+                    || process
+                        .details
+                        .user_name
+                        .as_deref()
+                        .is_some_and(|value| value.to_ascii_lowercase().contains(&query))
+                    || process
+                        .executable_path
+                        .as_deref()
+                        .is_some_and(|value| value.to_ascii_lowercase().contains(&query))
+                    || process
+                        .details
+                        .command_line
+                        .as_deref()
+                        .is_some_and(|value| value.to_ascii_lowercase().contains(&query))
+            })
+            .cloned()
+            .collect();
+        let column = self.details_sort_column;
+        let descending = self.details_sort_descending;
+        rows.sort_by(|a, b| {
+            let order = match column {
+                DetailsColumn::Name => compare_text(&a.name, &b.name),
+                DetailsColumn::Pid => a.key.pid.cmp(&b.key.pid),
+                DetailsColumn::Status => a.details.suspended.cmp(&b.details.suspended),
+                DetailsColumn::User => {
+                    compare_option_text(&a.details.user_name, &b.details.user_name)
+                }
+                DetailsColumn::Cpu => compare_f32(a.cpu_percent, b.cpu_percent),
+                DetailsColumn::Memory => a
+                    .private_working_set_bytes
+                    .cmp(&b.private_working_set_bytes),
+                DetailsColumn::Commit => a.details.commit_bytes.cmp(&b.details.commit_bytes),
+                DetailsColumn::PagedPool => {
+                    a.details.paged_pool_bytes.cmp(&b.details.paged_pool_bytes)
+                }
+                DetailsColumn::NonpagedPool => a
+                    .details
+                    .nonpaged_pool_bytes
+                    .cmp(&b.details.nonpaged_pool_bytes),
+                DetailsColumn::Priority => {
+                    compare_option_text(&a.details.priority, &b.details.priority)
+                }
+                DetailsColumn::CpuTime => a.details.cpu_time_100ns.cmp(&b.details.cpu_time_100ns),
+                DetailsColumn::Threads => a.details.thread_count.cmp(&b.details.thread_count),
+                DetailsColumn::Handles => a.details.handle_count.cmp(&b.details.handle_count),
+                DetailsColumn::Platform => {
+                    compare_option_text(&a.details.platform, &b.details.platform)
+                }
+                DetailsColumn::Architecture => {
+                    compare_option_text(&a.details.architecture, &b.details.architecture)
+                }
+                DetailsColumn::StartTime => a.key.start_time_100ns.cmp(&b.key.start_time_100ns),
+                DetailsColumn::Path => compare_option_text(&a.executable_path, &b.executable_path),
+                DetailsColumn::CommandLine => {
+                    compare_option_text(&a.details.command_line, &b.details.command_line)
+                }
+            };
+            let order = if descending { order.reverse() } else { order };
+            order
+                .then_with(|| compare_text(&a.name, &b.name))
+                .then_with(|| a.key.pid.cmp(&b.key.pid))
+        });
+        rows
+    }
+
+    fn filtered_services(&self) -> Vec<ServiceSnapshot> {
+        let Some(snapshot) = &self.snapshot else {
+            return Vec::new();
+        };
+        let query = self.services_query.trim().to_ascii_lowercase();
+        snapshot
+            .system
+            .services
+            .iter()
+            .filter(|service| {
+                if query.is_empty() {
+                    return true;
+                }
+                service.name.to_ascii_lowercase().contains(&query)
+                    || service.display_name.to_ascii_lowercase().contains(&query)
+                    || service.description.to_ascii_lowercase().contains(&query)
+                    || service.group.to_ascii_lowercase().contains(&query)
+                    || service.state.label().to_ascii_lowercase().contains(&query)
+                    || service
+                        .pid
+                        .is_some_and(|pid| pid.to_string().contains(&query))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn select_details_row(
+        &mut self,
+        offset: isize,
+        absolute: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = self.filtered_details();
+        if rows.is_empty() {
+            return;
+        }
+        let current = self
+            .details_selected
+            .and_then(|key| rows.iter().position(|process| process.key == key));
+        let next = match absolute {
+            Some(0) => 0,
+            Some(_) => rows.len() - 1,
+            None => match current {
+                Some(position) => {
+                    (position as isize + offset).clamp(0, rows.len() as isize - 1) as usize
+                }
+                None => {
+                    if offset >= 0 {
+                        0
+                    } else {
+                        rows.len() - 1
+                    }
+                }
+            },
+        };
+        self.details_selected = Some(rows[next].key);
+        self.details_query_focused = false;
+        self.details_scroll
+            .scroll_to_item(next, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    fn select_service_row(
+        &mut self,
+        offset: isize,
+        absolute: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let services = self.filtered_services();
+        if services.is_empty() {
+            return;
+        }
+        let current = self
+            .services_selected
+            .as_ref()
+            .and_then(|name| services.iter().position(|service| &service.name == name));
+        let next = match absolute {
+            Some(0) => 0,
+            Some(_) => services.len() - 1,
+            None => match current {
+                Some(position) => {
+                    (position as isize + offset).clamp(0, services.len() as isize - 1) as usize
+                }
+                None => {
+                    if offset >= 0 {
+                        0
+                    } else {
+                        services.len() - 1
+                    }
+                }
+            },
+        };
+        self.services_selected = Some(services[next].name.clone());
+        self.services_query_focused = false;
+        self.services_scroll
+            .scroll_to_item(next, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    fn selected_detail(&self) -> Option<ProcessSnapshot> {
+        let key = self.details_selected?;
+        self.snapshot
+            .as_ref()?
+            .processes
+            .iter()
+            .find(|process| process.key == key)
+            .cloned()
+    }
+
+    fn selected_service(&self) -> Option<ServiceSnapshot> {
+        let name = self.services_selected.as_deref()?;
+        self.snapshot
+            .as_ref()?
+            .system
+            .services
+            .iter()
+            .find(|service| service.name == name)
+            .cloned()
+    }
+
+    fn request_end_selected_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(process) = self.selected_detail() else {
+            return;
+        };
+        let label = format!("{} (PID {})", process.name, process.key.pid);
+        let targets = vec![ProcessTarget {
+            key: process.key,
+            name: process.name.clone(),
+            efficiency_mode: process.efficiency_mode,
+        }];
+        self.open_end_dialog(label, targets, window, cx);
+    }
+
+    fn tree_targets_for_process(&self, process: &ProcessSnapshot) -> Vec<ProcessTarget> {
+        let mut targets = vec![ProcessTarget {
+            key: process.key,
+            name: process.name.clone(),
+            efficiency_mode: process.efficiency_mode,
+        }];
+        let Some(snapshot) = &self.snapshot else {
+            return targets;
+        };
+        let mut included: HashSet<ProcessKey> = HashSet::from([process.key]);
+        let mut parent_pids: HashSet<u32> = HashSet::from([process.key.pid]);
+        loop {
+            let mut added = false;
+            for candidate in &snapshot.processes {
+                if parent_pids.contains(&candidate.parent_pid) && included.insert(candidate.key) {
+                    parent_pids.insert(candidate.key.pid);
+                    targets.push(ProcessTarget {
+                        key: candidate.key,
+                        name: candidate.name.clone(),
+                        efficiency_mode: candidate.efficiency_mode,
+                    });
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        targets
+    }
+
+    fn open_details_menu(
+        &mut self,
+        process: ProcessSnapshot,
+        x: Pixels,
+        y: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        self.details_selected = Some(process.key);
+        self.details_query_focused = false;
+        self.modal = ModalState::None;
+        let targets = vec![ProcessTarget {
+            key: process.key,
+            name: process.name.clone(),
+            efficiency_mode: process.efficiency_mode,
+        }];
+        let tree_targets = self.tree_targets_for_process(&process);
+        self.menu = Some(MenuState {
+            x,
+            y,
+            group_root: process.key,
+            has_children: false,
+            expanded: false,
+            targets,
+            tree_targets,
+            details: process_details(&process),
+            display_name: process.name.clone(),
+            path: process.executable_path.clone(),
+            efficiency_enabled: !process.efficiency_mode,
+            process,
+        });
+        cx.notify();
+    }
+
+    fn request_service_action(
+        &mut self,
+        service: &ServiceSnapshot,
+        action: ServiceAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ServiceAction::Start => {
+                self.send_command(
+                    AppCommand::ControlService {
+                        name: service.name.clone(),
+                        display_name: service.display_name.clone(),
+                        action,
+                    },
+                    cx,
+                );
+            }
+            ServiceAction::Stop | ServiceAction::Restart => {
+                self.modal = ModalState::ConfirmService {
+                    name: service.name.clone(),
+                    display_name: service.display_name.clone(),
+                    action,
+                };
+                window.focus(&self.focus, cx);
+                cx.notify();
+            }
+        }
+    }
+
     fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let control = event.keystroke.modifiers.control;
@@ -1411,10 +2109,11 @@ impl SpikeApp {
                     if let ModalState::RunTask { admin } = &mut self.modal {
                         *admin = !*admin;
                     }
-                } else if let Some(ch) = typed {
-                    if !control && !alt {
-                        self.run_query.push_str(ch);
-                    }
+                } else if let Some(ch) = typed
+                    && !control
+                    && !alt
+                {
+                    self.run_query.push_str(ch);
                 }
                 cx.notify();
                 return;
@@ -1436,6 +2135,50 @@ impl SpikeApp {
                 }
                 return;
             }
+            ModalState::ConfirmService {
+                name,
+                display_name,
+                action,
+            } => {
+                if key == "escape" {
+                    self.modal = ModalState::None;
+                    window.focus(&self.focus, cx);
+                } else if key == "enter" {
+                    self.send_command(
+                        AppCommand::ControlService {
+                            name,
+                            display_name,
+                            action,
+                        },
+                        cx,
+                    );
+                }
+                cx.notify();
+                return;
+            }
+            ModalState::GrantNetworkAccess => {
+                if key == "escape" {
+                    self.modal = ModalState::None;
+                    window.focus(&self.focus, cx);
+                } else if key == "enter" {
+                    self.send_command(AppCommand::GrantNetworkAccess, cx);
+                }
+                cx.notify();
+                return;
+            }
+            ModalState::ToggleTaskManager { enable } => {
+                if key == "escape" {
+                    self.modal = ModalState::None;
+                    window.focus(&self.focus, cx);
+                } else if key == "enter" {
+                    self.send_command(
+                        AppCommand::SetTaskManagerReplacement { enabled: enable },
+                        cx,
+                    );
+                }
+                cx.notify();
+                return;
+            }
             ModalState::None => {}
         }
 
@@ -1455,12 +2198,31 @@ impl SpikeApp {
             self.set_view(View::Performance, window, cx);
             return;
         }
+        if control && key == "3" {
+            self.set_view(View::Details, window, cx);
+            return;
+        }
+        if control && key == "4" {
+            self.set_view(View::Services, window, cx);
+            return;
+        }
+        if control && key == "," {
+            self.set_view(View::Settings, window, cx);
+            return;
+        }
         if control && key.eq_ignore_ascii_case("f") {
-            if self.view != View::Processes {
-                self.view = View::Processes;
-                self.persist_preferences(cx);
+            match self.view {
+                View::Processes => {
+                    self.query_focused = true;
+                }
+                View::Details => {
+                    self.details_query_focused = true;
+                }
+                View::Services => {
+                    self.services_query_focused = true;
+                }
+                View::Performance | View::Settings => {}
             }
-            self.query_focused = true;
             window.focus(&self.focus, cx);
             cx.notify();
             return;
@@ -1483,12 +2245,89 @@ impl SpikeApp {
                         let next = !self.show_all_adapters;
                         self.set_show_all_adapters(next, cx);
                     }
-                    "escape" => {
-                        if self.perf_view_all {
-                            self.set_perf_view_all(false, cx);
-                        }
-                    }
+                    "escape" if self.perf_view_all => self.set_perf_view_all(false, cx),
                     _ => {}
+                }
+            }
+            return;
+        }
+        if self.view == View::Settings {
+            return;
+        }
+        if self.view == View::Details {
+            if control && key.eq_ignore_ascii_case("c") {
+                if let Some(process) = self.selected_detail() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(process_details(&process)));
+                    self.show_notice(true, "Process details copied to the clipboard.", cx);
+                }
+                return;
+            }
+            match key {
+                "down" => self.select_details_row(1, None, cx),
+                "up" => self.select_details_row(-1, None, cx),
+                "home" => self.select_details_row(0, Some(0), cx),
+                "end" => self.select_details_row(0, Some(usize::MAX), cx),
+                "pageup" => self.select_details_row(-10, None, cx),
+                "pagedown" => self.select_details_row(10, None, cx),
+                "delete" => {
+                    if self.details_selected.is_some() {
+                        self.request_end_selected_details(window, cx);
+                    }
+                }
+                "escape" => {
+                    if !self.details_query.is_empty() {
+                        self.details_query.clear();
+                    }
+                    self.details_query_focused = false;
+                    cx.notify();
+                }
+                "backspace" => {
+                    if self.details_query.pop().is_some() {
+                        cx.notify();
+                    }
+                }
+                _ => {
+                    if let Some(ch) = typed
+                        && !control
+                        && !alt
+                    {
+                        self.details_query_focused = true;
+                        self.details_query.push_str(ch);
+                        cx.notify();
+                    }
+                }
+            }
+            return;
+        }
+        if self.view == View::Services {
+            match key {
+                "down" => self.select_service_row(1, None, cx),
+                "up" => self.select_service_row(-1, None, cx),
+                "home" => self.select_service_row(0, Some(0), cx),
+                "end" => self.select_service_row(0, Some(usize::MAX), cx),
+                "pageup" => self.select_service_row(-10, None, cx),
+                "pagedown" => self.select_service_row(10, None, cx),
+                "escape" => {
+                    if !self.services_query.is_empty() {
+                        self.services_query.clear();
+                    }
+                    self.services_query_focused = false;
+                    cx.notify();
+                }
+                "backspace" => {
+                    if self.services_query.pop().is_some() {
+                        cx.notify();
+                    }
+                }
+                _ => {
+                    if let Some(ch) = typed
+                        && !control
+                        && !alt
+                    {
+                        self.services_query_focused = true;
+                        self.services_query.push_str(ch);
+                        cx.notify();
+                    }
                 }
             }
             return;
@@ -1528,13 +2367,14 @@ impl SpikeApp {
                 }
             }
             _ => {
-                if let Some(ch) = typed {
-                    if !control && !alt {
-                        self.query_focused = true;
-                        self.query.push_str(ch);
-                        self.rebuild_rows();
-                        cx.notify();
-                    }
+                if let Some(ch) = typed
+                    && !control
+                    && !alt
+                {
+                    self.query_focused = true;
+                    self.query.push_str(ch);
+                    self.rebuild_rows();
+                    cx.notify();
                 }
             }
         }
@@ -1543,6 +2383,15 @@ impl SpikeApp {
 
 impl Render for SpikeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let light = match self.theme_mode {
+            ThemeMode::Dark => false,
+            ThemeMode::Light => true,
+            ThemeMode::System => matches!(
+                window.appearance(),
+                WindowAppearance::Light | WindowAppearance::VibrantLight
+            ),
+        };
+        set_light_theme(light);
         let viewport = window.viewport_size();
         let compact = viewport.width.as_f32() < 1120.0;
         let sidebar_width = if compact {
@@ -1623,13 +2472,7 @@ impl Render for SpikeApp {
                     cx.notify();
                 }),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .child(search_text),
-            );
+            .child(div().flex_1().min_w(px(0.0)).truncate().child(search_text));
         if !query_empty {
             search = search.child(
                 div()
@@ -1658,7 +2501,7 @@ impl Render for SpikeApp {
             );
         }
 
-        let buttons = div()
+        let mut buttons = div()
             .flex()
             .flex_row()
             .items_center()
@@ -1694,6 +2537,24 @@ impl Render for SpikeApp {
                     cx.notify();
                 }),
             ));
+        let network_access = self
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.system.integration.network_access)
+            .unwrap_or(NetworkAccess::Unavailable);
+        if !matches!(network_access, NetworkAccess::Active | NetworkAccess::Ready) {
+            let label = match network_access {
+                NetworkAccess::SignOutRequired => "Network: sign in",
+                NetworkAccess::Unavailable => "Network unavailable",
+                _ => "Network data",
+            };
+            buttons = buttons.child(flat_action_button(
+                "tm-network-setup",
+                label,
+                true,
+                cx.listener(|this, _, window, cx| this.set_view(View::Settings, window, cx)),
+            ));
+        }
 
         let toolbar = if compact {
             div()
@@ -1725,7 +2586,13 @@ impl Render for SpikeApp {
                 .flex_shrink_0()
                 .bg(rgb(0x202020))
                 .child(title)
-                .child(div().flex().flex_1().justify_center().child(search.w(px(380.0))))
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .justify_center()
+                        .child(search.w(px(310.0))),
+                )
                 .child(buttons)
         };
 
@@ -1736,12 +2603,7 @@ impl Render for SpikeApp {
             .flex_shrink_0()
             .flex_1()
             .min_h(px(0.0))
-            .child(render_header(
-                self.sort,
-                percents,
-                render_widths,
-                cx,
-            ));
+            .child(render_header(self.sort, percents, render_widths, cx));
 
         if row_count == 0 {
             table_inner = table_inner.child(
@@ -1758,136 +2620,131 @@ impl Render for SpikeApp {
             );
         } else {
             table_inner = table_inner.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .child(
-                        uniform_list(
-                            "tm-rows",
-                            row_count,
-                            cx.processor(move |this, range: Range<usize>, _window, _cx| {
-                                let mut items = Vec::with_capacity(range.len());
-                                for index in range {
-                                    let Some(row) = this.rows.get(index).cloned() else {
-                                        continue;
-                                    };
-                                    match row.kind {
-                                        RowKind::Section(title) => {
-                                            items.push(
-                                                div()
-                                                    .id(("sec", index))
-                                                    .flex()
-                                                    .items_center()
-                                                    .h(px(32.0))
-                                                    .px_3()
-                                                    .bg(rgb(TABLE_BG))
-                                                    .text_color(rgb(TEXT))
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .child(title)
-                                                    .into_any_element(),
-                                            );
-                                        }
-                                        RowKind::Process(data) => {
-                                            let key = data.process.key;
-                                            let group_root = data.group_root;
-                                            let is_group = data.is_root && data.has_children;
-                                            let selected = this.selected == Some(key);
-                                            let left_entity = entity.clone();
-                                            let right_entity = entity.clone();
-                                            let mut row = div()
-                                                .id(("row", index))
+                div().flex().flex_col().flex_1().min_h(px(0.0)).child(
+                    uniform_list(
+                        "tm-rows",
+                        row_count,
+                        cx.processor(move |this, range: Range<usize>, _window, _cx| {
+                            let mut items = Vec::with_capacity(range.len());
+                            for index in range {
+                                let Some(row) = this.rows.get(index).cloned() else {
+                                    continue;
+                                };
+                                match row.kind {
+                                    RowKind::Section(title) => {
+                                        items.push(
+                                            div()
+                                                .id(("sec", index))
                                                 .flex()
-                                                .flex_row()
                                                 .items_center()
                                                 .h(px(32.0))
-                                                .w_full()
-                                                .bg(rgb(if selected { SELECTED_BG } else { TABLE_BG }))
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    move |_, _, cx| {
-                                                        let _ = left_entity.update(cx, |this, cx| {
-                                                            this.selected = Some(key);
-                                                            this.query_focused = false;
-                                                            if is_group {
-                                                                if !this.expanded.remove(&group_root) {
-                                                                    this.expanded.insert(group_root);
-                                                                }
-                                                                this.rebuild_rows();
-                                                            }
-                                                            cx.notify();
-                                                        });
-                                                    },
-                                                )
-                                                .on_mouse_down(MouseButton::Right, {
-                                                    let right_entity = right_entity.clone();
-                                                    move |event, _window, cx| {
-                                                        let _ = right_entity.update(cx, |this, cx| {
-                                                            this.open_menu(
-                                                                key,
-                                                                event.position.x,
-                                                                event.position.y,
-                                                                cx,
-                                                            );
-                                                        });
+                                                .px_3()
+                                                .bg(rgb(TABLE_BG))
+                                                .text_color(rgb(TEXT))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .child(title)
+                                                .into_any_element(),
+                                        );
+                                    }
+                                    RowKind::Process(data) => {
+                                        let key = data.process.key;
+                                        let group_root = data.group_root;
+                                        let is_group = data.is_root && data.has_children;
+                                        let selected = this.selected == Some(key);
+                                        let left_entity = entity.clone();
+                                        let right_entity = entity.clone();
+                                        let mut row = div()
+                                            .id(("row", index))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .h(px(32.0))
+                                            .w_full()
+                                            .bg(rgb(if selected { SELECTED_BG } else { TABLE_BG }))
+                                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                                left_entity.update(cx, |this, cx| {
+                                                    this.selected = Some(key);
+                                                    this.query_focused = false;
+                                                    if is_group {
+                                                        if !this.expanded.remove(&group_root) {
+                                                            this.expanded.insert(group_root);
+                                                        }
+                                                        this.rebuild_rows();
                                                     }
+                                                    cx.notify();
                                                 });
-                                            if !selected {
-                                                row = row.hover(|style| style.bg(rgb(0x26282b)));
-                                            }
-                                            row = row.child(name_cell(&data, render_widths[0]));
-                                            row = row.child(text_cell(
-                                                if data.process.efficiency_mode {
-                                                    "Efficiency mode"
-                                                } else {
-                                                    ""
-                                                },
-                                                render_widths[1],
-                                                if selected { TEXT } else { GREEN },
-                                            ));
-                                            row = row.child(text_cell(
-                                                data.process.publisher.as_deref().unwrap_or("—"),
-                                                render_widths[2],
-                                                if selected { TEXT } else { MUTED },
-                                            ));
-                                            row = row.child(metric_cell(
-                                                format!("{}%", format_percent(data.process.cpu_percent)),
-                                                render_widths[3],
-                                                heat_hex(3, &data.process, total_memory),
-                                            ));
-                                            row = row.child(metric_cell(
-                                                format_bytes(data.process.private_working_set_bytes),
-                                                render_widths[4],
-                                                heat_hex(4, &data.process, total_memory),
-                                            ));
-                                            row = row.child(metric_cell(
-                                                format_disk_rate(data.process.disk_bytes_per_sec),
-                                                render_widths[5],
-                                                heat_hex(5, &data.process, total_memory),
-                                            ));
-                                            row = row.child(metric_cell(
-                                                format_network_rate(
-                                                    data.process.network_megabits_per_sec,
-                                                ),
-                                                render_widths[6],
-                                                heat_hex(6, &data.process, total_memory),
-                                            ));
-                                            row = row.child(metric_cell(
-                                                format_gpu_percent(data.process.gpu_percent),
-                                                render_widths[7],
-                                                heat_hex(7, &data.process, total_memory),
-                                            ));
-                                            items.push(row.into_any_element());
+                                            })
+                                            .on_mouse_down(MouseButton::Right, {
+                                                let right_entity = right_entity.clone();
+                                                move |event, _window, cx| {
+                                                    right_entity.update(cx, |this, cx| {
+                                                        this.open_menu(
+                                                            key,
+                                                            event.position.x,
+                                                            event.position.y,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            });
+                                        if !selected {
+                                            row = row.hover(|style| style.bg(rgb(0x26282b)));
                                         }
+                                        row = row.child(name_cell(&data, render_widths[0]));
+                                        row = row.child(text_cell(
+                                            if data.process.efficiency_mode {
+                                                "Efficiency mode"
+                                            } else {
+                                                ""
+                                            },
+                                            render_widths[1],
+                                            if selected { TEXT } else { GREEN },
+                                        ));
+                                        row = row.child(text_cell(
+                                            data.process.publisher.as_deref().unwrap_or("—"),
+                                            render_widths[2],
+                                            if selected { TEXT } else { MUTED },
+                                        ));
+                                        row = row.child(metric_cell(
+                                            format!(
+                                                "{}%",
+                                                format_percent(data.process.cpu_percent)
+                                            ),
+                                            render_widths[3],
+                                            heat_hex(3, &data.process, total_memory),
+                                        ));
+                                        row = row.child(metric_cell(
+                                            format_bytes(data.process.private_working_set_bytes),
+                                            render_widths[4],
+                                            heat_hex(4, &data.process, total_memory),
+                                        ));
+                                        row = row.child(metric_cell(
+                                            format_disk_rate(data.process.disk_bytes_per_sec),
+                                            render_widths[5],
+                                            heat_hex(5, &data.process, total_memory),
+                                        ));
+                                        row = row.child(metric_cell(
+                                            format_network_rate(
+                                                data.process.network_megabits_per_sec,
+                                            ),
+                                            render_widths[6],
+                                            heat_hex(6, &data.process, total_memory),
+                                        ));
+                                        row = row.child(metric_cell(
+                                            format_gpu_percent(data.process.gpu_percent),
+                                            render_widths[7],
+                                            heat_hex(7, &data.process, total_memory),
+                                        ));
+                                        items.push(row.into_any_element());
                                     }
                                 }
-                                items
-                            }),
-                        )
-                        .track_scroll(&list_scroll)
-                        .size_full(),
-                    ),
+                            }
+                            items
+                        }),
+                    )
+                    .track_scroll(&list_scroll)
+                    .size_full(),
+                ),
             );
         }
 
@@ -1915,10 +2772,13 @@ impl Render for SpikeApp {
             );
 
         let sidebar = render_sidebar(self.view, compact, cx);
-        let system_snapshot = self.snapshot.as_ref().map(|snapshot| snapshot.system.clone());
+        let system_snapshot = self
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.system.clone());
         let history = self.history.clone();
-        let main_panel: AnyElement = if self.view == View::Processes {
-            div()
+        let main_panel: AnyElement = match self.view {
+            View::Processes => div()
                 .flex()
                 .flex_col()
                 .flex_1()
@@ -1934,9 +2794,8 @@ impl Render for SpikeApp {
                         .p_2()
                         .child(table_card),
                 )
-                .into_any_element()
-        } else {
-            performance_view(
+                .into_any_element(),
+            View::Performance => performance_view(
                 system_snapshot,
                 &history,
                 self.paused,
@@ -1945,7 +2804,35 @@ impl Render for SpikeApp {
                 self.perf_view_all,
                 self.show_all_adapters,
                 cx,
-            )
+            ),
+            View::Details => {
+                let rows = self.filtered_details();
+                details_view(
+                    rows,
+                    self.details_selected,
+                    self.details_sort_column,
+                    self.details_sort_descending,
+                    &self.details_query,
+                    self.details_query_focused,
+                    total_memory,
+                    self.details_scroll.clone(),
+                    compact,
+                    cx,
+                )
+            }
+            View::Services => {
+                let services = self.filtered_services();
+                services_view(
+                    services,
+                    self.services_selected.as_deref(),
+                    &self.services_query,
+                    self.services_query_focused,
+                    self.services_scroll.clone(),
+                    compact,
+                    cx,
+                )
+            }
+            View::Settings => settings_view(self, compact, cx),
         };
 
         let mut root = div()
@@ -2047,11 +2934,8 @@ impl Render for SpikeApp {
                 ));
                 menu_el = menu_el.child(div().h(px(1.0)).w_full().bg(rgb(0x3a3a3a)).my_1());
             }
-            let label = SpikeApp::end_task_label(
-                &menu.process,
-                menu.has_children,
-                menu.targets.len(),
-            );
+            let label =
+                SpikeApp::end_task_label(&menu.process, menu.has_children, menu.targets.len());
             let targets = menu.targets.clone();
             let end_label = label.clone();
             menu_el = menu_el.child(menu_item(
@@ -2075,12 +2959,7 @@ impl Render for SpikeApp {
                 "tm-menu-end-tree",
                 "End process tree",
                 cx.listener(move |this, _, window, cx| {
-                    this.open_end_dialog(
-                        tree_label.clone(),
-                        tree_targets.clone(),
-                        window,
-                        cx,
-                    );
+                    this.open_end_dialog(tree_label.clone(), tree_targets.clone(), window, cx);
                 }),
             ));
             let eff_targets = menu.targets.clone();
@@ -2116,6 +2995,16 @@ impl Render for SpikeApp {
                     cx.notify();
                 }),
             ));
+            let open_details_key = menu.process.key;
+            menu_el = menu_el.child(menu_item(
+                "tm-menu-open-details",
+                "Open in Details",
+                cx.listener(move |this, _, window, cx| {
+                    this.details_selected = Some(open_details_key);
+                    this.details_query.clear();
+                    this.set_view(View::Details, window, cx);
+                }),
+            ));
             if let Some(path) = menu.path.clone() {
                 let name = menu.display_name.clone();
                 menu_el = menu_el.child(menu_item(
@@ -2132,7 +3021,8 @@ impl Render for SpikeApp {
                     }),
                 ));
             } else {
-                menu_el = menu_el.child(menu_item_disabled("spike-menu-open", "Open file location"));
+                menu_el =
+                    menu_el.child(menu_item_disabled("spike-menu-open", "Open file location"));
             }
             let details = menu.details.clone();
             menu_el = menu_el.child(menu_item(
@@ -2419,19 +3309,22 @@ impl Render for SpikeApp {
                     } else {
                         row.items_center().h(px(26.0))
                     };
-                    rows_el = rows_el.child(row.child(
-                        div()
-                            .w(px(132.0))
-                            .flex_shrink_0()
-                            .text_color(rgb(MUTED))
-                            .child(label.to_string()),
-                    ).child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .text_color(rgb(TEXT))
-                            .child(value),
-                    ));
+                    rows_el = rows_el.child(
+                        row.child(
+                            div()
+                                .w(px(132.0))
+                                .flex_shrink_0()
+                                .text_color(rgb(MUTED))
+                                .child(label.to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_color(rgb(TEXT))
+                                .child(value),
+                        ),
+                    );
                 }
                 let card = div()
                     .id("tm-details-card")
@@ -2497,6 +3390,273 @@ impl Render for SpikeApp {
                         .child(card),
                 );
             }
+            ModalState::ConfirmService {
+                name,
+                display_name,
+                action,
+            } => {
+                let label = if display_name.is_empty() {
+                    name.clone()
+                } else {
+                    display_name.clone()
+                };
+                let verb = match action {
+                    ServiceAction::Start => "Start",
+                    ServiceAction::Stop => "Stop",
+                    ServiceAction::Restart => "Restart",
+                };
+                let backdrop = div()
+                    .id("tm-service-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .occlude()
+                    .bg(rgb(0x000000))
+                    .opacity(0.55)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.modal = ModalState::None;
+                            window.focus(&this.focus, cx);
+                            cx.notify();
+                        }),
+                    );
+                let card = div()
+                    .id("tm-service-card")
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .w(px(440.0))
+                    .p_5()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(0x3a3a3a))
+                    .bg(rgb(0x2b2b2b))
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(format!("{verb} service")),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(MUTED))
+                            .child(format!(
+                                "{verb} {label}? Windows will apply service dependencies and may stop dependent services."
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(menu_button(
+                                "tm-service-cancel",
+                                "Cancel",
+                                cx.listener(|this, _, window, cx| {
+                                    this.modal = ModalState::None;
+                                    window.focus(&this.focus, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(accent_button(
+                                "tm-service-confirm",
+                                verb,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.send_command(
+                                        AppCommand::ControlService {
+                                            name: name.clone(),
+                                            display_name: display_name.clone(),
+                                            action,
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            )),
+                    );
+                root = root.child(backdrop).child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(card),
+                );
+            }
+            ModalState::GrantNetworkAccess => {
+                let backdrop = div()
+                    .id("tm-network-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .occlude()
+                    .bg(rgb(0x000000))
+                    .opacity(0.55)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.modal = ModalState::None;
+                            window.focus(&this.focus, cx);
+                            cx.notify();
+                        }),
+                    );
+                let card = div()
+                    .id("tm-network-card")
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .w(px(500.0))
+                    .p_5()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(0x3a3a3a))
+                    .bg(rgb(0x2b2b2b))
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child("Grant per-process network access"),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(MUTED))
+                            .child("Windows will add your account to the local Performance Log Users group. This lets Oxet read per-process network traffic without running as administrator. Sign out and sign back in once after granting access."),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child("The group remains after you turn this off; remove it in Local Users and Groups if you no longer want it."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(menu_button(
+                                "tm-network-cancel",
+                                "Cancel",
+                                cx.listener(|this, _, window, cx| {
+                                    this.modal = ModalState::None;
+                                    window.focus(&this.focus, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(accent_button(
+                                "tm-network-confirm",
+                                "Grant access",
+                                cx.listener(|this, _, _, cx| {
+                                    this.send_command(AppCommand::GrantNetworkAccess, cx);
+                                }),
+                            )),
+                    );
+                root = root.child(backdrop).child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(card),
+                );
+            }
+            ModalState::ToggleTaskManager { enable } => {
+                let backdrop = div()
+                    .id("tm-replace-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .occlude()
+                    .bg(rgb(0x000000))
+                    .opacity(0.55)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.modal = ModalState::None;
+                            window.focus(&this.focus, cx);
+                            cx.notify();
+                        }),
+                    );
+                let title = if enable {
+                    "Replace Windows Task Manager"
+                } else {
+                    "Restore Windows Task Manager"
+                };
+                let body = if enable {
+                    "Requires administrator approval once. Windows will open Oxet when taskmgr.exe is launched, including Ctrl+Shift+Esc. The secure Ctrl+Alt+Del screen remains controlled by Windows. Oxet refuses to overwrite another debugger."
+                } else {
+                    "Requires administrator approval once. This removes only Oxet's redirect and restores the normal Windows Task Manager."
+                };
+                let confirm_label = if enable { "Replace" } else { "Restore" };
+                let card = div()
+                    .id("tm-replace-card")
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .w(px(500.0))
+                    .p_5()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(0x3a3a3a))
+                    .bg(rgb(0x2b2b2b))
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(title),
+                    )
+                    .child(div().text_color(rgb(MUTED)).child(body))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(menu_button(
+                                "tm-replace-cancel",
+                                "Cancel",
+                                cx.listener(|this, _, window, cx| {
+                                    this.modal = ModalState::None;
+                                    window.focus(&this.focus, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(accent_button(
+                                "tm-replace-confirm",
+                                confirm_label,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.send_command(
+                                        AppCommand::SetTaskManagerReplacement { enabled: enable },
+                                        cx,
+                                    );
+                                }),
+                            )),
+                    );
+                root = root.child(backdrop).child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(card),
+                );
+            }
             ModalState::None => {}
         }
 
@@ -2519,7 +3679,7 @@ fn render_sidebar(view: View, compact: bool, cx: &mut Context<SpikeApp>) -> AnyE
         .flex_shrink_0()
         .bg(rgb(0x171717))
         .border_r_1()
-        .border_color(rgb(0x2b2b2b))
+        .border_color(rgb(0x343434))
         .py(px(14.0))
         .px(px(if compact { 6.0 } else { 12.0 }))
         .gap_2();
@@ -2530,20 +3690,13 @@ fn render_sidebar(view: View, compact: bool, cx: &mut Context<SpikeApp>) -> AnyE
         .justify_center()
         .w(px(32.0))
         .h(px(30.0))
-        .rounded_md()
         .bg(rgb(0x2563eb))
         .text_color(rgb(0xffffff))
         .font_weight(gpui::FontWeight::BOLD)
         .text_lg()
         .child("O");
     if compact {
-        sidebar = sidebar.child(
-            div()
-                .flex()
-                .justify_center()
-                .mb_2()
-                .child(badge),
-        );
+        sidebar = sidebar.child(div().flex().justify_center().mb_2().child(badge));
     } else {
         sidebar = sidebar.child(
             div()
@@ -2584,10 +3737,10 @@ fn render_sidebar(view: View, compact: bool, cx: &mut Context<SpikeApp>) -> AnyE
     }
 
     let nav_item = |id: &'static str,
-                        glyph: &'static str,
-                        label: &'static str,
-                        target: View,
-                        active: bool|
+                    glyph: &'static str,
+                    label: &'static str,
+                    target: View,
+                    active: bool|
      -> AnyElement {
         let mut item = div()
             .id(id)
@@ -2597,7 +3750,6 @@ fn render_sidebar(view: View, compact: bool, cx: &mut Context<SpikeApp>) -> AnyE
             .items_center()
             .h(px(38.0))
             .w_full()
-            .rounded_md()
             .cursor_pointer()
             .aria_label(label)
             .bg(rgb(if active { 0x223247 } else { 0x171717 }))
@@ -2638,18 +3790,41 @@ fn render_sidebar(view: View, compact: bool, cx: &mut Context<SpikeApp>) -> AnyE
             "Performance",
             View::Performance,
             view == View::Performance,
+        ))
+        .child(nav_item(
+            "tm-nav-details",
+            "\u{E8A5}",
+            "Details",
+            View::Details,
+            view == View::Details,
+        ))
+        .child(nav_item(
+            "tm-nav-services",
+            "\u{E90F}",
+            "Services",
+            View::Services,
+            view == View::Services,
         ));
     sidebar = sidebar.child(div().flex_1());
     if !compact {
         sidebar = sidebar.child(
             div()
                 .px(px(8.0))
-                .pb(px(4.0))
+                .pb(px(6.0))
                 .text_xs()
                 .text_color(rgb(DIM))
-                .child("Ctrl+1  Processes\nCtrl+2  Performance"),
+                .child("Ctrl+1  Processes\nCtrl+2  Performance\nCtrl+3  Details\nCtrl+4  Services"),
         );
     }
+    sidebar = sidebar
+        .child(div().h(px(1.0)).w_full().bg(rgb(0x2a2a2a)).mb_1())
+        .child(nav_item(
+            "tm-nav-settings",
+            "\u{E713}",
+            "Settings",
+            View::Settings,
+            view == View::Settings,
+        ));
     sidebar.into_any_element()
 }
 
@@ -2911,7 +4086,10 @@ fn perf_resource_row(
             .child(item.current.clone()),
     );
     div()
-        .id(SharedString::from(format!("perf-tab-{}", item.key.pref_value())))
+        .id(SharedString::from(format!(
+            "perf-tab-{}",
+            item.key.pref_value()
+        )))
         .relative()
         .flex()
         .flex_row()
@@ -2959,14 +4137,13 @@ fn perf_resource_row(
         .into_any_element()
 }
 
-fn perf_tab_pill(
-    item: &ResourceItem,
-    active: bool,
-    cx: &mut Context<SpikeApp>,
-) -> AnyElement {
+fn perf_tab_pill(item: &ResourceItem, active: bool, cx: &mut Context<SpikeApp>) -> AnyElement {
     let key = item.key.clone();
     div()
-        .id(SharedString::from(format!("perf-tab-mini-{}", item.key.pref_value())))
+        .id(SharedString::from(format!(
+            "perf-tab-mini-{}",
+            item.key.pref_value()
+        )))
         .flex()
         .flex_1()
         .min_w(px(0.0))
@@ -3023,7 +4200,7 @@ fn memory_composition_bar(system: &SystemSnapshot) -> AnyElement {
                 .h(px(10.0))
                 .bg(rgb(0x242424))
                 .border_1()
-                .border_color(rgb(0x2b2b2b))
+                .border_color(rgb(0x343434))
                 .child(
                     canvas(
                         move |_, _, _| {},
@@ -3059,11 +4236,10 @@ fn memory_composition_bar(system: &SystemSnapshot) -> AnyElement {
                         .items_center()
                         .gap_2()
                         .child(div().w(px(8.0)).h(px(8.0)).bg(rgb(MEMORY_COLOR)))
-                        .child(
-                            div()
-                                .text_color(rgb(MUTED))
-                                .child(format!("In use {}", format_bytes(system.physical_used_bytes))),
-                        ),
+                        .child(div().text_color(rgb(MUTED)).child(format!(
+                            "In use {}",
+                            format_bytes(system.physical_used_bytes)
+                        ))),
                 )
                 .child(
                     div()
@@ -3109,7 +4285,10 @@ fn resource_stats(
     match &item.kind {
         ResourceKind::Cpu => {
             let cpu = &devices.cpu;
-            stats.push(("Utilization".into(), format!("{}%", format_percent(system.cpu_percent))));
+            stats.push((
+                "Utilization".into(),
+                format!("{}%", format_percent(system.cpu_percent)),
+            ));
             stats.push((
                 "Speed".into(),
                 cpu.current_speed_mhz
@@ -3119,15 +4298,19 @@ fn resource_stats(
             ));
             stats.push((
                 "Base speed".into(),
-                (cpu.base_speed_mhz > 0)
-                    .then(|| format_speed_ghz(cpu.base_speed_mhz))
-                    .unwrap_or_else(|| "—".into()),
+                if cpu.base_speed_mhz > 0 {
+                    format_speed_ghz(cpu.base_speed_mhz)
+                } else {
+                    "-".into()
+                },
             ));
             stats.push(("Sockets".into(), cpu.sockets.max(1).to_string()));
             stats.push(("Cores".into(), cpu.cores.to_string()));
             stats.push((
                 "Logical processors".into(),
-                cpu.logical_processors.max(system.logical_processor_count).to_string(),
+                cpu.logical_processors
+                    .max(system.logical_processor_count)
+                    .to_string(),
             ));
             stats.push((
                 "Virtualization".into(),
@@ -3154,10 +4337,7 @@ fn resource_stats(
                     format_percent(system.memory_used_percent())
                 ),
             ));
-            stats.push((
-                "Available".into(),
-                format_bytes(total.saturating_sub(used)),
-            ));
+            stats.push(("Available".into(), format_bytes(total.saturating_sub(used))));
             stats.push((
                 "Committed".into(),
                 format!(
@@ -3320,7 +4500,7 @@ fn small_graph_panel(
         .gap_1()
         .p_2()
         .border_1()
-        .border_color(rgb(0x2b2b2b))
+        .border_color(rgb(0x343434))
         .child(
             div()
                 .flex()
@@ -3342,7 +4522,9 @@ fn small_graph_panel(
                         .child(current.to_string()),
                 ),
         )
-        .child(line_graph(series, accent, height, true, false, unit, floor_max))
+        .child(line_graph(
+            series, accent, height, true, false, unit, floor_max,
+        ))
         .into_any_element()
 }
 
@@ -3415,7 +4597,7 @@ fn performance_detail(
             div()
                 .w_full()
                 .border_1()
-                .border_color(rgb(0x2b2b2b))
+                .border_color(rgb(0x343434))
                 .child(line_graph(
                     &main_series,
                     item.accent,
@@ -3433,7 +4615,11 @@ fn performance_detail(
             if core_count > 0 {
                 let per_row = if compact { 2 } else { 4 };
                 let mut grid = div().flex().flex_col().gap_2().w_full();
-                for (row_index, chunk) in (0..core_count).collect::<Vec<_>>().chunks(per_row).enumerate() {
+                for (row_index, chunk) in (0..core_count)
+                    .collect::<Vec<_>>()
+                    .chunks(per_row)
+                    .enumerate()
+                {
                     let mut row = div().flex().flex_row().gap_2().w_full();
                     for core in chunk {
                         let core_series: Vec<f64> = histories
@@ -3582,12 +4768,7 @@ fn performance_detail(
                     .flex_1()
                     .min_w(px(0.0))
                     .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(DIM))
-                            .child(label.clone()),
-                    )
+                    .child(div().text_xs().text_color(rgb(DIM)).child(label.clone()))
                     .child(
                         div()
                             .text_lg()
@@ -3622,7 +4803,10 @@ fn performance_tile(
         item.detail.clone()
     };
     div()
-        .id(SharedString::from(format!("perf-tile-{}", item.key.pref_value())))
+        .id(SharedString::from(format!(
+            "perf-tile-{}",
+            item.key.pref_value()
+        )))
         .flex()
         .flex_col()
         .w_full()
@@ -3655,7 +4839,13 @@ fn performance_tile(
                         .items_center()
                         .gap_2()
                         .min_w(px(0.0))
-                        .child(div().w(px(8.0)).h(px(8.0)).flex_shrink_0().bg(rgb(item.accent)))
+                        .child(
+                            div()
+                                .w(px(8.0))
+                                .h(px(8.0))
+                                .flex_shrink_0()
+                                .bg(rgb(item.accent)),
+                        )
                         .child(
                             div()
                                 .text_sm()
@@ -3688,7 +4878,13 @@ fn performance_tile(
                     floor,
                 )),
         )
-        .child(div().text_xs().text_color(rgb(DIM)).truncate().child(footer))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(DIM))
+                .truncate()
+                .child(footer),
+        )
         .into_any_element()
 }
 
@@ -3715,9 +4911,7 @@ fn performance_view(
             .map(|item| item.key.clone())
             .unwrap_or(ResourceKey::Cpu)
     };
-    let has_extra = system
-        .as_ref()
-        .is_some_and(|system| has_extra_adapters(system));
+    let has_extra = system.as_ref().is_some_and(has_extra_adapters);
 
     let mut controls = div()
         .flex()
@@ -3781,16 +4975,11 @@ fn performance_view(
                         .text_color(rgb(TEXT))
                         .child("Performance"),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(DIM))
-                        .child(if paused {
-                            "Paused — history frozen"
-                        } else {
-                            "Live system activity · 60 second history"
-                        }),
-                ),
+                .child(div().text_xs().text_color(rgb(DIM)).child(if paused {
+                    "Paused — history frozen"
+                } else {
+                    "Live system activity · 60 second history"
+                })),
         )
         .child(controls);
 
@@ -3914,6 +5103,1203 @@ fn performance_view(
         .child(body)
         .into_any_element()
 }
+fn compare_text(a: &str, b: &str) -> std::cmp::Ordering {
+    a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())
+}
+
+fn compare_option_text(a: &Option<String>, b: &Option<String>) -> std::cmp::Ordering {
+    compare_text(a.as_deref().unwrap_or(""), b.as_deref().unwrap_or(""))
+}
+
+fn compare_f32(a: f32, b: f32) -> std::cmp::Ordering {
+    a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
+}
+
+fn format_cpu_time(ticks_100ns: u64) -> String {
+    let total_seconds = ticks_100ns / 10_000_000;
+    let days = total_seconds / 86_400;
+    let hours = (total_seconds % 86_400) / 3_600;
+    let minutes = (total_seconds % 3_600) / 60;
+    let seconds = total_seconds % 60;
+    if days > 0 {
+        format!("{days}:{hours:02}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    }
+}
+
+fn flat_action_button(
+    id: &'static str,
+    label: &str,
+    enabled: bool,
+    handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let mut button = div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(28.0))
+        .px_3()
+        .border_1()
+        .border_color(rgb(0x343434))
+        .bg(rgb(0x1f1f1f))
+        .text_sm()
+        .text_color(rgb(if enabled { TEXT } else { 0x6f6f6f }))
+        .aria_label(label.to_string())
+        .child(label.to_string());
+    if enabled {
+        button = button
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(0x262b31)))
+            .on_mouse_down(MouseButton::Left, handler);
+    }
+    button.into_any_element()
+}
+
+fn detail_cell(text: String, width: f32, align_right: bool, color: u32) -> AnyElement {
+    let mut cell = div()
+        .flex()
+        .items_center()
+        .w(px(width))
+        .flex_shrink_0()
+        .h_full()
+        .px_2()
+        .truncate()
+        .text_color(rgb(color))
+        .child(text);
+    if align_right {
+        cell = cell.justify_end();
+    }
+    cell.into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn details_view(
+    rows: Vec<ProcessSnapshot>,
+    selected: Option<ProcessKey>,
+    sort_column: DetailsColumn,
+    sort_descending: bool,
+    query: &str,
+    query_focused: bool,
+    total_memory: u64,
+    scroll: UniformListScrollHandle,
+    compact: bool,
+    cx: &mut Context<SpikeApp>,
+) -> AnyElement {
+    let table_width: f32 = DetailsColumn::ALL.iter().map(|column| column.width()).sum();
+    let row_count = rows.len();
+
+    let search_text = if query.is_empty() {
+        "Type a name, PID, user, path, or command line to search".to_string()
+    } else {
+        format!("{query}{}", if query_focused { "|" } else { "" })
+    };
+    let query_empty = query.is_empty();
+    let mut search = div()
+        .id("details-search")
+        .flex()
+        .flex_row()
+        .items_center()
+        .h(px(32.0))
+        .pl(px(12.0))
+        .pr(px(6.0))
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(if query_focused { 0x4c7fb8 } else { 0x383838 }))
+        .bg(rgb(0x282828))
+        .text_color(rgb(if query_empty { DIM } else { TEXT }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                this.details_query_focused = true;
+                window.focus(&this.focus, cx);
+                cx.notify();
+            }),
+        )
+        .child(div().flex_1().min_w(px(0.0)).truncate().child(search_text));
+    if !query_empty {
+        search = search.child(
+            div()
+                .id("details-search-clear")
+                .ml(px(4.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(22.0))
+                .h(px(22.0))
+                .text_color(rgb(MUTED))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(0x3a3a3a)).text_color(rgb(TEXT)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.details_query.clear();
+                        this.details_query_focused = true;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    }),
+                )
+                .child("x"),
+        );
+    }
+
+    let toolbar = if compact {
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_3()
+            .px_4()
+            .py_3()
+            .bg(rgb(0x202020))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_2xl()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Details"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(DIM))
+                            .child(format!("{row_count} processes")),
+                    ),
+            )
+            .child(search.w_full())
+    } else {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_4()
+            .h(px(64.0))
+            .px_5()
+            .flex_shrink_0()
+            .bg(rgb(0x202020))
+            .child(
+                div()
+                    .text_2xl()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Details"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .justify_center()
+                    .child(search.w(px(460.0))),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(DIM))
+                    .child(format!("{row_count} processes")),
+            )
+    };
+
+    let mut header = div()
+        .id("details-header")
+        .flex()
+        .flex_row()
+        .items_stretch()
+        .h(px(42.0))
+        .w(px(table_width))
+        .flex_shrink_0()
+        .bg(rgb(HEADER_BG))
+        .border_b_1()
+        .border_color(rgb(0x343434));
+    for column in DetailsColumn::ALL {
+        let width = column.width();
+        let arrow = if sort_column == column {
+            if sort_descending { "  v" } else { "  ^" }
+        } else {
+            ""
+        };
+        let mut cell = div()
+            .id(SharedString::from(format!(
+                "details-head-{}",
+                column.index()
+            )))
+            .relative()
+            .flex()
+            .items_center()
+            .h_full()
+            .w(px(width))
+            .flex_shrink_0()
+            .px_2()
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(0x2d2d2d)))
+            .text_xs()
+            .text_color(rgb(if sort_column == column { TEXT } else { MUTED }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| this.toggle_details_sort(column, cx)),
+            )
+            .child(format!("{}{}", column.label(), arrow));
+        if column.is_numeric() {
+            cell = cell.justify_end();
+        }
+        header = header.child(cell);
+    }
+
+    let entity = cx.entity();
+    let body = if row_count == 0 {
+        div()
+            .flex()
+            .justify_center()
+            .pt(px(48.0))
+            .text_color(rgb(DIM))
+            .child(if query_empty {
+                "Waiting for process details."
+            } else {
+                "No processes match your search."
+            })
+            .into_any_element()
+    } else {
+        let entity_for_rows = entity.clone();
+        uniform_list(
+            "details-rows",
+            row_count,
+            cx.processor(move |_this, range: Range<usize>, _window, _cx| {
+                let mut items = Vec::with_capacity(range.len());
+                for index in range {
+                    let Some(process) = rows.get(index) else {
+                        continue;
+                    };
+                    let key = process.key;
+                    let is_selected = selected == Some(key);
+                    let left_entity = entity_for_rows.clone();
+                    let right_entity = entity_for_rows.clone();
+                    let right_process = process.clone();
+                    let mut row = div()
+                        .id(("details-row", index))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .h(px(32.0))
+                        .w(px(table_width))
+                        .flex_shrink_0()
+                        .bg(rgb(if is_selected { SELECTED_BG } else { TABLE_BG }))
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            left_entity.update(cx, |this, cx| {
+                                this.details_selected = Some(key);
+                                this.details_query_focused = false;
+                                cx.notify();
+                            });
+                        })
+                        .on_mouse_down(MouseButton::Right, move |event, _, cx| {
+                            right_entity.update(cx, |this, cx| {
+                                this.open_details_menu(
+                                    right_process.clone(),
+                                    event.position.x,
+                                    event.position.y,
+                                    cx,
+                                );
+                            });
+                        });
+                    if !is_selected {
+                        row = row.hover(|style| style.bg(rgb(0x26282b)));
+                    }
+                    let text_color = TEXT;
+                    let muted_color = if is_selected { TEXT } else { MUTED };
+                    let details = &process.details;
+                    row = row
+                        .child(detail_cell(
+                            process.name.clone(),
+                            DetailsColumn::Name.width(),
+                            false,
+                            text_color,
+                        ))
+                        .child(detail_cell(
+                            process.key.pid.to_string(),
+                            DetailsColumn::Pid.width(),
+                            true,
+                            muted_color,
+                        ))
+                        .child(detail_cell(
+                            if details.suspended {
+                                "Suspended".to_string()
+                            } else {
+                                "Running".to_string()
+                            },
+                            DetailsColumn::Status.width(),
+                            false,
+                            muted_color,
+                        ))
+                        .child(detail_cell(
+                            details.user_name.clone().unwrap_or_else(|| "-".to_string()),
+                            DetailsColumn::User.width(),
+                            false,
+                            muted_color,
+                        ))
+                        .child(metric_cell(
+                            format!("{}%", format_percent(process.cpu_percent)),
+                            DetailsColumn::Cpu.width(),
+                            heat_hex(3, process, 0),
+                        ))
+                        .child(metric_cell(
+                            format_bytes(process.private_working_set_bytes),
+                            DetailsColumn::Memory.width(),
+                            heat_hex(4, process, total_memory),
+                        ))
+                        .child(detail_cell(
+                            format_bytes(details.commit_bytes),
+                            DetailsColumn::Commit.width(),
+                            true,
+                            muted_color,
+                        ))
+                        .child(detail_cell(
+                            format_bytes(details.paged_pool_bytes),
+                            DetailsColumn::PagedPool.width(),
+                            true,
+                            muted_color,
+                        ))
+                        .child(detail_cell(
+                            format_bytes(details.nonpaged_pool_bytes),
+                            DetailsColumn::NonpagedPool.width(),
+                            true,
+                            muted_color,
+                        ))
+                        .child(detail_cell(
+                            details.priority.clone().unwrap_or_else(|| "-".to_string()),
+                            DetailsColumn::Priority.width(),
+                            false,
+                            muted_color,
+                        ))
+                        .child(detail_cell(
+                            format_cpu_time(details.cpu_time_100ns),
+                            DetailsColumn::CpuTime.width(),
+                            true,
+                            muted_color,
+                        ))
+                        .child(detail_cell(
+                            details.thread_count.to_string(),
+                            DetailsColumn::Threads.width(),
+                            true,
+                            muted_color,
+                        ))
+                        .child(detail_cell(
+                            details.handle_count.to_string(),
+                            DetailsColumn::Handles.width(),
+                            true,
+                            muted_color,
+                        ))
+                        .child(detail_cell(
+                            details.platform.clone().unwrap_or_else(|| "-".to_string()),
+                            DetailsColumn::Platform.width(),
+                            false,
+                            muted_color,
+                        ))
+                        .child(detail_cell(
+                            details
+                                .architecture
+                                .clone()
+                                .unwrap_or_else(|| "-".to_string()),
+                            DetailsColumn::Architecture.width(),
+                            false,
+                            muted_color,
+                        ))
+                        .child(detail_cell(
+                            format_started_time(process.key.start_time_100ns),
+                            DetailsColumn::StartTime.width(),
+                            false,
+                            muted_color,
+                        ))
+                        .child(detail_cell(
+                            process
+                                .executable_path
+                                .clone()
+                                .unwrap_or_else(|| "-".to_string()),
+                            DetailsColumn::Path.width(),
+                            false,
+                            muted_color,
+                        ))
+                        .child(detail_cell(
+                            details
+                                .command_line
+                                .clone()
+                                .unwrap_or_else(|| "-".to_string()),
+                            DetailsColumn::CommandLine.width(),
+                            false,
+                            muted_color,
+                        ));
+                    items.push(row.into_any_element());
+                }
+                items
+            }),
+        )
+        .track_scroll(&scroll)
+        .size_full()
+        .into_any_element()
+    };
+
+    let table_card = div()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .min_w(px(0.0))
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(0x333333))
+        .bg(rgb(TABLE_BG))
+        .child(
+            div()
+                .id("details-scroll")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .overflow_x_scroll()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w(px(table_width))
+                        .flex_shrink_0()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .child(header)
+                        .child(div().flex().flex_col().flex_1().min_h(px(0.0)).child(body)),
+                ),
+        );
+
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .child(toolbar)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .p_2()
+                .child(table_card),
+        )
+        .into_any_element()
+}
+
+fn services_view(
+    services: Vec<ServiceSnapshot>,
+    selected: Option<&str>,
+    query: &str,
+    query_focused: bool,
+    scroll: UniformListScrollHandle,
+    compact: bool,
+    cx: &mut Context<SpikeApp>,
+) -> AnyElement {
+    const NAME_W: f32 = 220.0;
+    const PID_W: f32 = 72.0;
+    const DESC_W: f32 = 520.0;
+    const STATUS_W: f32 = 110.0;
+    const GROUP_W: f32 = 210.0;
+    let table_width = NAME_W + PID_W + DESC_W + STATUS_W + GROUP_W;
+    let row_count = services.len();
+    let selected_service = selected.and_then(|name| {
+        services
+            .iter()
+            .find(|service| service.name == name)
+            .cloned()
+    });
+    let can_start = selected_service
+        .as_ref()
+        .is_some_and(|service| service.state.is_stopped());
+    let can_stop = selected_service
+        .as_ref()
+        .is_some_and(|service| service.state.is_running() && service.accepts_stop);
+    let can_restart = selected_service.as_ref().is_some_and(|service| {
+        (service.state.is_running() && service.accepts_stop) || service.state.is_stopped()
+    });
+
+    let query_empty = query.is_empty();
+    let search_text = if query_empty {
+        "Type a name, PID, description, status, or group to search".to_string()
+    } else {
+        format!("{query}{}", if query_focused { "|" } else { "" })
+    };
+    let mut search = div()
+        .id("services-search")
+        .flex()
+        .flex_row()
+        .items_center()
+        .h(px(32.0))
+        .pl(px(12.0))
+        .pr(px(6.0))
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(if query_focused { 0x4c7fb8 } else { 0x383838 }))
+        .bg(rgb(0x282828))
+        .text_color(rgb(if query_empty { DIM } else { TEXT }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                this.services_query_focused = true;
+                window.focus(&this.focus, cx);
+                cx.notify();
+            }),
+        )
+        .child(div().flex_1().min_w(px(0.0)).truncate().child(search_text));
+    if !query_empty {
+        search = search.child(
+            div()
+                .id("services-search-clear")
+                .ml(px(4.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(22.0))
+                .h(px(22.0))
+                .text_color(rgb(MUTED))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(0x3a3a3a)).text_color(rgb(TEXT)))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.services_query.clear();
+                        this.services_query_focused = true;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    }),
+                )
+                .child("x"),
+        );
+    }
+
+    let action_button = |id: &'static str,
+                         label: &'static str,
+                         enabled: bool,
+                         action: ServiceAction,
+                         cx: &mut Context<SpikeApp>| {
+        flat_action_button(
+            id,
+            label,
+            enabled,
+            cx.listener(move |this, _, window, cx| {
+                if let Some(service) = this.selected_service() {
+                    this.request_service_action(&service, action, window, cx);
+                }
+            }),
+        )
+    };
+    let buttons = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(action_button(
+            "service-start",
+            "Start",
+            can_start,
+            ServiceAction::Start,
+            cx,
+        ))
+        .child(action_button(
+            "service-stop",
+            "Stop",
+            can_stop,
+            ServiceAction::Stop,
+            cx,
+        ))
+        .child(action_button(
+            "service-restart",
+            "Restart",
+            can_restart,
+            ServiceAction::Restart,
+            cx,
+        ))
+        .child(flat_action_button(
+            "service-open",
+            "Open Services",
+            true,
+            cx.listener(|this, _, _, cx| this.send_command(AppCommand::OpenServices, cx)),
+        ));
+
+    let toolbar = if compact {
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .gap_3()
+            .px_4()
+            .py_3()
+            .bg(rgb(0x202020))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_2xl()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Services"),
+                    )
+                    .child(buttons),
+            )
+            .child(search.w_full())
+    } else {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_4()
+            .h(px(64.0))
+            .px_5()
+            .flex_shrink_0()
+            .bg(rgb(0x202020))
+            .child(
+                div()
+                    .text_2xl()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child("Services"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .justify_center()
+                    .child(search.w(px(420.0))),
+            )
+            .child(buttons)
+    };
+
+    let widths = [NAME_W, PID_W, DESC_W, STATUS_W, GROUP_W];
+    let labels = ["Name", "PID", "Description", "Status", "Group"];
+    let right_flags = [false, true, false, false, false];
+    let mut header = div()
+        .id("services-header")
+        .flex()
+        .flex_row()
+        .items_stretch()
+        .h(px(42.0))
+        .w(px(table_width))
+        .flex_shrink_0()
+        .bg(rgb(HEADER_BG))
+        .border_b_1()
+        .border_color(rgb(0x343434));
+    for index in 0..labels.len() {
+        let mut cell = div()
+            .flex()
+            .items_center()
+            .h_full()
+            .w(px(widths[index]))
+            .flex_shrink_0()
+            .px_2()
+            .text_xs()
+            .text_color(rgb(MUTED))
+            .child(labels[index]);
+        if right_flags[index] {
+            cell = cell.justify_end();
+        }
+        header = header.child(cell);
+    }
+
+    let entity = cx.entity();
+    let body = if row_count == 0 {
+        div()
+            .flex()
+            .justify_center()
+            .pt(px(48.0))
+            .text_color(rgb(DIM))
+            .child(if query_empty {
+                "Waiting for service data."
+            } else {
+                "No services match your search."
+            })
+            .into_any_element()
+    } else {
+        let entity_for_rows = entity.clone();
+        let selected_name = selected.map(str::to_string);
+        uniform_list(
+            "services-rows",
+            row_count,
+            cx.processor(move |_this, range: Range<usize>, _window, _cx| {
+                let mut items = Vec::with_capacity(range.len());
+                for index in range {
+                    let Some(service) = services.get(index) else {
+                        continue;
+                    };
+                    let name = service.name.clone();
+                    let is_selected = selected_name.as_deref() == Some(service.name.as_str());
+                    let left_entity = entity_for_rows.clone();
+                    let mut row = div()
+                        .id(("service-row", index))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .h(px(32.0))
+                        .w(px(table_width))
+                        .flex_shrink_0()
+                        .bg(rgb(if is_selected { SELECTED_BG } else { TABLE_BG }))
+                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            left_entity.update(cx, |this, cx| {
+                                this.services_selected = Some(name.clone());
+                                this.services_query_focused = false;
+                                cx.notify();
+                            });
+                        });
+                    if !is_selected {
+                        row = row.hover(|style| style.bg(rgb(0x26282b)));
+                    }
+                    let status_color = match service.state {
+                        ServiceState::Running => GREEN,
+                        ServiceState::Stopped => MUTED,
+                        ServiceState::Unknown => DIM,
+                        _ => NETWORK_COLOR,
+                    };
+                    row = row
+                        .child(detail_cell(service.name.clone(), NAME_W, false, TEXT))
+                        .child(detail_cell(
+                            service
+                                .pid
+                                .map(|pid| pid.to_string())
+                                .unwrap_or_else(|| "-".to_string()),
+                            PID_W,
+                            true,
+                            if is_selected { TEXT } else { MUTED },
+                        ))
+                        .child(detail_cell(
+                            if service.description.is_empty() {
+                                "-".to_string()
+                            } else {
+                                service.description.clone()
+                            },
+                            DESC_W,
+                            false,
+                            if is_selected { TEXT } else { MUTED },
+                        ))
+                        .child(detail_cell(
+                            service.state.label().to_string(),
+                            STATUS_W,
+                            false,
+                            if is_selected { TEXT } else { status_color },
+                        ))
+                        .child(detail_cell(
+                            if service.group.is_empty() {
+                                "-".to_string()
+                            } else {
+                                service.group.clone()
+                            },
+                            GROUP_W,
+                            false,
+                            if is_selected { TEXT } else { MUTED },
+                        ));
+                    items.push(row.into_any_element());
+                }
+                items
+            }),
+        )
+        .track_scroll(&scroll)
+        .size_full()
+        .into_any_element()
+    };
+
+    let table_card = div()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .min_w(px(0.0))
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(0x333333))
+        .bg(rgb(TABLE_BG))
+        .child(
+            div()
+                .id("services-scroll")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .min_w(px(0.0))
+                .overflow_x_scroll()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w(px(table_width))
+                        .flex_shrink_0()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .child(header)
+                        .child(div().flex().flex_col().flex_1().min_h(px(0.0)).child(body)),
+                ),
+        );
+
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .child(toolbar)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .p_2()
+                .child(table_card),
+        )
+        .into_any_element()
+}
+
+fn settings_row(title: &str, description: &str, control: AnyElement) -> AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_6()
+        .py_4()
+        .border_b_1()
+        .border_color(rgb(0x2a2a2a))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT))
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(DIM))
+                        .child(description.to_string()),
+                ),
+        )
+        .child(div().flex_shrink_0().child(control))
+        .into_any_element()
+}
+
+fn settings_section(title: &str, rows: Vec<AnyElement>) -> AnyElement {
+    let mut section = div().flex().flex_col().w_full().child(
+        div()
+            .pt_2()
+            .text_xs()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(rgb(MUTED))
+            .child(title.to_ascii_uppercase()),
+    );
+    for row in rows {
+        section = section.child(row);
+    }
+    section.into_any_element()
+}
+
+fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> AnyElement {
+    let integration = app
+        .snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.system.integration.clone())
+        .unwrap_or_default();
+
+    let mut theme_buttons = div().flex().flex_row().gap_1();
+    for (label, mode, id) in [
+        ("Dark", ThemeMode::Dark, "settings-theme-dark"),
+        ("Light", ThemeMode::Light, "settings-theme-light"),
+        ("System", ThemeMode::System, "settings-theme-system"),
+    ] {
+        theme_buttons = theme_buttons.child(flat_button(
+            id,
+            label,
+            app.theme_mode == mode,
+            cx.listener(move |this, _, _, cx| this.set_theme_mode(mode, cx)),
+        ));
+    }
+
+    let mut refresh_buttons = div().flex().flex_row().gap_1();
+    for (label, ms, id) in [
+        ("1s", 1000u64, "settings-refresh-1"),
+        ("2s", 2000u64, "settings-refresh-2"),
+        ("5s", 5000u64, "settings-refresh-5"),
+    ] {
+        refresh_buttons = refresh_buttons.child(flat_button(
+            id,
+            label,
+            app.refresh_ms == ms,
+            cx.listener(move |this, _, _, cx| this.set_refresh_ms(ms, cx)),
+        ));
+    }
+
+    let network_control: AnyElement = match integration.network_access {
+        NetworkAccess::NeedsSetup => flat_action_button(
+            "settings-network-grant",
+            "Grant access once",
+            true,
+            cx.listener(|this, _, window, cx| {
+                this.modal = ModalState::GrantNetworkAccess;
+                window.focus(&this.focus, cx);
+                cx.notify();
+            }),
+        ),
+        NetworkAccess::SignOutRequired => div()
+            .flex()
+            .items_center()
+            .h(px(28.0))
+            .px_3()
+            .border_1()
+            .border_color(rgb(0x3f6f9f))
+            .bg(rgb(0x223247))
+            .text_color(rgb(0xdbeafe))
+            .child("Sign out and sign back in once")
+            .into_any_element(),
+        NetworkAccess::Active => div()
+            .flex()
+            .items_center()
+            .h(px(28.0))
+            .px_3()
+            .text_color(rgb(GREEN))
+            .child("Active")
+            .into_any_element(),
+        NetworkAccess::Ready => div()
+            .flex()
+            .items_center()
+            .h(px(28.0))
+            .px_3()
+            .text_color(rgb(GREEN))
+            .child("Ready")
+            .into_any_element(),
+        NetworkAccess::Unavailable => div()
+            .flex()
+            .items_center()
+            .h(px(28.0))
+            .px_3()
+            .text_color(rgb(DIM))
+            .child("Unavailable")
+            .into_any_element(),
+    };
+    let network_description = match integration.network_access {
+        NetworkAccess::NeedsSetup => {
+            "Per-process Network cells need Windows ETW access. Grant once with administrator approval; Oxet then stays non-elevated."
+        }
+        NetworkAccess::SignOutRequired => {
+            "The Performance Log Users membership is saved. Sign out and back in once, then launch Oxet normally."
+        }
+        NetworkAccess::Active => {
+            "Per-process network traffic is live. The Network column shows real Mbps for every process."
+        }
+        NetworkAccess::Ready => {
+            "Access is granted. Per-process network traffic starts with the next Oxet launch."
+        }
+        NetworkAccess::Unavailable => "Per-process network access is unavailable on this system.",
+    };
+
+    let (tm_active, tm_conflict) = match &integration.task_manager {
+        TaskManagerIntegration::Active => (true, None),
+        TaskManagerIntegration::Stale => (false, None),
+        TaskManagerIntegration::Conflict(value) => (false, Some(value.clone())),
+        TaskManagerIntegration::Off => (false, None),
+    };
+    let tm_description = match &integration.task_manager {
+        TaskManagerIntegration::Off => {
+            "Turn on to open Oxet when Windows taskmgr.exe is launched, including Ctrl+Shift+Esc. Requires UAC once; only redirects taskmgr.exe, not the secure Ctrl+Alt+Del screen."
+        }
+        TaskManagerIntegration::Active => {
+            "Oxet is the taskmgr.exe replacement. Turn off to restore Windows Task Manager."
+        }
+        TaskManagerIntegration::Stale => {
+            "The redirect points to an older Oxet path. Turn it on to repair it to this executable."
+        }
+        TaskManagerIntegration::Conflict(_) => {
+            "Another debugger is configured for taskmgr.exe. Oxet will not overwrite or remove it."
+        }
+    };
+    let tm_control: AnyElement = if let Some(conflict) = tm_conflict {
+        div()
+            .flex()
+            .items_center()
+            .max_w(px(300.0))
+            .h(px(28.0))
+            .px_3()
+            .border_1()
+            .border_color(rgb(0x844545))
+            .text_color(rgb(MUTED))
+            .truncate()
+            .child(format!("Conflict: {conflict}"))
+            .into_any_element()
+    } else {
+        flat_action_button(
+            "settings-task-manager-toggle",
+            if tm_active { "On" } else { "Off" },
+            true,
+            cx.listener(move |this, _, window, cx| {
+                this.modal = ModalState::ToggleTaskManager { enable: !tm_active };
+                window.focus(&this.focus, cx);
+                cx.notify();
+            }),
+        )
+    };
+
+    let behavior = vec![
+        settings_row(
+            "Refresh interval",
+            "How often Oxet samples processes, services, and devices.",
+            refresh_buttons.into_any_element(),
+        ),
+        settings_row(
+            "Confirm before ending tasks",
+            "Show a confirmation dialog before ending a process or process tree.",
+            flat_button(
+                "settings-confirm-end",
+                if app.confirm_end_task { "On" } else { "Off" },
+                app.confirm_end_task,
+                cx.listener(|this, _, _, cx| {
+                    let next = !this.confirm_end_task;
+                    this.set_confirm_end_task(next, cx);
+                }),
+            ),
+        ),
+        settings_row(
+            "Restore last page and window",
+            "Reopen on the last view you used with the saved window position and size.",
+            flat_button(
+                "settings-restore-page",
+                if app.restore_last_page { "On" } else { "Off" },
+                app.restore_last_page,
+                cx.listener(|this, _, _, cx| {
+                    let next = !this.restore_last_page;
+                    this.set_restore_last_page(next, cx);
+                }),
+            ),
+        ),
+    ];
+
+    let layout = vec![
+        settings_row(
+            "Reset table layout",
+            "Restore default process column widths, sorting, and Details sorting.",
+            flat_action_button(
+                "settings-reset-layout",
+                "Reset layout",
+                true,
+                cx.listener(|this, _, _, cx| this.reset_layout(cx)),
+            ),
+        ),
+        settings_row(
+            "Reset all settings",
+            "Restore appearance, behavior, integration view state, and layouts to defaults. Window position is kept.",
+            flat_action_button(
+                "settings-reset-all",
+                "Reset all settings",
+                true,
+                cx.listener(|this, _, _, cx| this.reset_all_settings(cx)),
+            ),
+        ),
+    ];
+
+    let content = div()
+        .id("settings-scroll")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .overflow_y_scroll()
+        .px(px(if compact { 16.0 } else { 24.0 }))
+        .py_4()
+        .gap_4()
+        .child(settings_section(
+            "Appearance",
+            vec![settings_row(
+                "Theme",
+                "Choose a dark palette, a light palette, or follow the Windows app theme.",
+                theme_buttons.into_any_element(),
+            )],
+        ))
+        .child(settings_section(
+            "Integration",
+            vec![
+                settings_row(
+                    "Per-process network access",
+                    network_description,
+                    network_control,
+                ),
+                settings_row(
+                    "Replace Windows Task Manager",
+                    tm_description,
+                    tm_control,
+                ),
+            ],
+        ))
+        .child(settings_section("Behavior", behavior))
+        .child(settings_section("Layout", layout))
+        .child(settings_section(
+            "About",
+            vec![
+                settings_row(
+                    "Oxet Task Manager",
+                    "Native GPUI interface and Win32 collectors. No webview, browser engine, or embedded JavaScript runtime.",
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                        .into_any_element(),
+                ),
+                settings_row(
+                    "Resource target",
+                    "Private working set stays under 50 MB at idle with no background process after exit.",
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child("No telemetry")
+                        .into_any_element(),
+                ),
+            ],
+        ));
+
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .h(px(64.0))
+        .px(px(if compact { 16.0 } else { 20.0 }))
+        .flex_shrink_0()
+        .bg(rgb(0x202020))
+        .border_b_1()
+        .border_color(rgb(0x2a2a2a))
+        .child(
+            div()
+                .text_2xl()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child("Settings"),
+        )
+        .child(div().text_xs().text_color(rgb(DIM)).child("Ctrl+,"));
+
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w(px(0.0))
+        .min_h(px(0.0))
+        .child(header)
+        .child(content)
+        .into_any_element()
+}
+
 fn render_header(
     sort: ProcessSort,
     percents: [String; 5],
@@ -3964,7 +6350,7 @@ fn render_header(
             .flex_shrink_0()
             .px_2()
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x2b2b2b)))
+            .hover(|s| s.bg(rgb(0x2d2d2d)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -4011,9 +6397,17 @@ fn render_header(
                 .top_0()
                 .h(px(48.0))
                 .w(px(10.0))
-                .occlude()
                 .cursor_col_resize()
                 .hover(|s| s.bg(rgb(0x4a4a4a)))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        if this.resizing.take().is_some() {
+                            this.persist_preferences(cx);
+                            cx.notify();
+                        }
+                    }),
+                )
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
@@ -4135,7 +6529,6 @@ fn accent_button(
         .justify_center()
         .h(px(30.0))
         .px_4()
-        .rounded_md()
         .bg(rgb(0x2f6fb0))
         .text_color(rgb(0xffffff))
         .cursor_pointer()
@@ -4184,16 +6577,15 @@ fn name_cell(data: &FlatProcess, width: f32) -> impl IntoElement {
             .bg(rgb(0x343a40))
             .into_any_element(),
     };
-    cell.child(icon)
-        .child(
-            div()
-                .ml(px(8.0))
-                .flex_1()
-                .min_w(px(0.0))
-                .truncate()
-                .text_color(rgb(if data.is_root { TEXT } else { MUTED }))
-                .child(data.process.name.clone()),
-        )
+    cell.child(icon).child(
+        div()
+            .ml(px(8.0))
+            .flex_1()
+            .min_w(px(0.0))
+            .truncate()
+            .text_color(rgb(if data.is_root { TEXT } else { MUTED }))
+            .child(data.process.name.clone()),
+    )
 }
 
 fn text_cell(text: &str, width: f32, color: u32) -> impl IntoElement {
@@ -4219,7 +6611,6 @@ fn metric_cell(text: String, width: f32, bg: u32) -> impl IntoElement {
         .flex_shrink_0()
         .h(px(26.0))
         .px_1()
-        .rounded_sm()
         .bg(rgb(bg))
         .text_color(rgb(color))
         .child(text)
@@ -4245,8 +6636,16 @@ fn heat_hex(index: usize, process: &ProcessSnapshot, total_memory: u64) -> u32 {
         7 => (process.gpu_percent.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
         _ => 0.0,
     };
-    let t = if raw <= 0.0005 { 0.0 } else { 0.18 + 0.82 * raw.sqrt() };
-    blend_hex(HEAT_BASE, HEAT_TOP, t)
+    let t = if raw <= 0.0005 {
+        0.0
+    } else {
+        0.18 + 0.82 * raw.sqrt()
+    };
+    if theme::is_light() {
+        blend_hex(0xe8f1fb, 0xb6d7fa, t)
+    } else {
+        blend_hex(HEAT_BASE, HEAT_TOP, t)
+    }
 }
 
 fn blend_hex(a: u32, b: u32, t: f32) -> u32 {
@@ -4260,8 +6659,9 @@ fn blend_hex(a: u32, b: u32, t: f32) -> u32 {
 }
 
 fn process_details(process: &ProcessSnapshot) -> String {
+    let details = &process.details;
     format!(
-        "{} (PID {})\nPublisher: {}\nStatus: {}\nCPU: {}%\nPrivate working set: {}\nWorking set (total): {}\nPrivate commit: {}\nDisk: {}\nNetwork: {}\nGPU: {}\nPath: {}",
+        "{} (PID {})\nPublisher: {}\nStatus: {}\nUser: {}\nArchitecture: {}\nPriority: {}\nCPU: {}%\nCPU time: {}\nPrivate working set: {}\nWorking set (total): {}\nPrivate commit: {}\nPaged pool: {}\nNP pool: {}\nThreads: {}\nHandles: {}\nDisk: {}\nNetwork: {}\nGPU: {}\nStarted: {}\nPath: {}\nCommand line: {}",
         process.name,
         process.key.pid,
         process.publisher.as_deref().unwrap_or("—"),
@@ -4270,14 +6670,24 @@ fn process_details(process: &ProcessSnapshot) -> String {
         } else {
             "Normal"
         },
+        details.user_name.as_deref().unwrap_or("—"),
+        details.architecture.as_deref().unwrap_or("—"),
+        details.priority.as_deref().unwrap_or("—"),
         format_percent(process.cpu_percent),
+        format_cpu_time(details.cpu_time_100ns),
         format_bytes(process.private_working_set_bytes),
         format_bytes(process.working_set_bytes),
         format_bytes(process.private_bytes),
+        format_bytes(details.paged_pool_bytes),
+        format_bytes(details.nonpaged_pool_bytes),
+        details.thread_count,
+        details.handle_count,
         format_disk_rate(process.disk_bytes_per_sec),
         format_network_rate(process.network_megabits_per_sec),
         format_gpu_percent(process.gpu_percent),
+        format_started_time(process.key.start_time_100ns),
         process.executable_path.as_deref().unwrap_or("—"),
+        details.command_line.as_deref().unwrap_or("—"),
     )
 }
 
@@ -4302,12 +6712,7 @@ fn format_started_time(start_time_100ns: u64) -> String {
         if converted {
             return format!(
                 "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-                local.wYear,
-                local.wMonth,
-                local.wDay,
-                local.wHour,
-                local.wMinute,
-                local.wSecond
+                local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute, local.wSecond
             );
         }
     }
@@ -4346,10 +6751,7 @@ fn details_rows(process: &ProcessSnapshot) -> Vec<(&'static str, String)> {
             format_network_rate(process.network_megabits_per_sec),
         ),
         ("GPU", format_gpu_percent(process.gpu_percent)),
-        (
-            "Started",
-            format_started_time(process.key.start_time_100ns),
-        ),
+        ("Started", format_started_time(process.key.start_time_100ns)),
         (
             "Path",
             process
@@ -4362,11 +6764,9 @@ fn details_rows(process: &ProcessSnapshot) -> Vec<(&'static str, String)> {
 
 #[cfg(windows)]
 fn load_icon(path: Option<&str>) -> Option<Arc<RenderImage>> {
-    use windows::core::PCWSTR;
     use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGetFileInfoW};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        DestroyIcon, IDI_APPLICATION, LoadIconW,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, IDI_APPLICATION, LoadIconW};
+    use windows::core::PCWSTR;
 
     unsafe {
         match path {
@@ -4397,7 +6797,9 @@ fn load_icon(path: Option<&str>) -> Option<Arc<RenderImage>> {
 
 #[cfg(windows)]
 #[allow(unsafe_op_in_unsafe_fn)]
-unsafe fn hicon_to_image(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) -> Option<Arc<RenderImage>> {
+unsafe fn hicon_to_image(
+    hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
+) -> Option<Arc<RenderImage>> {
     use windows::Win32::Graphics::Gdi::{
         BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
         GetDIBits, GetObjectW, HGDIOBJ,
@@ -4429,14 +6831,16 @@ unsafe fn hicon_to_image(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) 
     let width = bitmap.bmWidth;
     let height = bitmap.bmHeight;
     let hdc = CreateCompatibleDC(None);
-    let mut info = BITMAPINFO::default();
-    info.bmiHeader = BITMAPINFOHEADER {
-        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: width,
-        biHeight: -height,
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: 0,
+    let mut info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: 0,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let mut pixels = vec![0u8; (width as usize) * (height as usize) * 4];
@@ -4456,9 +6860,9 @@ unsafe fn hicon_to_image(hicon: windows::Win32::UI::WindowsAndMessaging::HICON) 
     }
     // GetDIBits returns BGRA, which is the channel order GPUI's RenderImage
     // expects. Do not swap to RGBA here or red and blue will be inverted.
-    let has_alpha = pixels.chunks_exact(4).any(|pixel| pixel[3] != 0);
-    for pixel in pixels.chunks_exact_mut(4) {
-        if !has_alpha {
+    let has_alpha = pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0);
+    if !has_alpha {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
             if pixel[0] == 0 && pixel[1] == 0 && pixel[2] == 0 {
                 pixel[3] = 0;
             } else {
@@ -4497,8 +6901,10 @@ fn wide_string(value: &str) -> Vec<u16> {
 
 #[cfg(windows)]
 fn current_window_rect(maximized: bool) -> Option<SavedWindow> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetWindowPlacement, WINDOWPLACEMENT,
+    };
     use windows::core::PCWSTR;
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowPlacement, WINDOWPLACEMENT};
 
     let title = wide_string("Oxet Task Manager");
     unsafe {
@@ -4529,11 +6935,11 @@ fn current_window_rect(_maximized: bool) -> Option<SavedWindow> {
 
 #[cfg(windows)]
 fn restore_window_placement(saved: SavedWindow) {
-    use windows::core::PCWSTR;
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, HWND_TOP, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_MAXIMIZE, SW_SHOW,
+        FindWindowW, HWND_TOP, SW_MAXIMIZE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
         SetForegroundWindow, SetWindowPos, ShowWindow,
     };
+    use windows::core::PCWSTR;
 
     let title = wide_string("Oxet Task Manager");
     let mut shown = false;
@@ -4565,14 +6971,57 @@ fn restore_window_placement(saved: SavedWindow) {
         shown = true;
         break;
     }
-    if !shown {
+    if !shown
+        && let Ok(hwnd) = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) }
+        && !hwnd.0.is_null()
+    {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+#[cfg(windows)]
+fn restore_window_placement(saved: SavedWindow) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SW_SHOW, SW_SHOWMAXIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+        ShowWindow,
+    };
+    use windows::core::PCWSTR;
+
+    let title: Vec<u16> = "Oxet Task Manager"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while std::time::Instant::now() < deadline {
+        // SAFETY: `title` is a NUL-terminated wide string valid for the call.
         if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) } {
             if !hwnd.0.is_null() {
+                // SAFETY: hwnd is a live top-level window owned by this app.
+                // Move the outer window rect to the saved monitor before it is
+                // shown, so multi-monitor placement is not clamped to primary.
                 unsafe {
-                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        saved.x.round() as i32,
+                        saved.y.round() as i32,
+                        saved.width.round() as i32,
+                        saved.height.round() as i32,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    if saved.maximized {
+                        let _ = ShowWindow(hwnd, SW_SHOWMAXIMIZED);
+                    } else {
+                        let _ = ShowWindow(hwnd, SW_SHOW);
+                    }
                 }
+                return;
             }
         }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -4583,8 +7032,11 @@ pub fn run(
     snapshots: Receiver<Snapshot>,
     commands: Sender<AppCommand>,
     results: Receiver<ActionResult>,
+    refresh_interval: Arc<AtomicU64>,
 ) {
     let preferences = UiPrefs::load();
+    refresh_interval.store(preferences.refresh_ms, Ordering::Relaxed);
+    let interval_for_app = refresh_interval.clone();
     application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
@@ -4630,13 +7082,17 @@ pub fn run(
                     let commands = commands.clone();
                     let results = results.clone();
                     let prefs = initial_preferences.clone();
-                    let app = cx.new(|cx| SpikeApp::new(snapshots, commands, results, prefs, cx));
+                    let interval = interval_for_app.clone();
+                    let app = cx
+                        .new(|cx| SpikeApp::new(snapshots, commands, results, prefs, interval, cx));
                     app.update(cx, |this, cx| {
                         this.bounds_subscription =
                             Some(cx.observe_window_bounds(window, |this, window, cx| {
                                 this.capture_window_bounds(window, cx);
                                 cx.notify();
                             }));
+                        this.appearance_subscription =
+                            Some(cx.observe_window_appearance(window, |_, _, cx| cx.notify()));
                     });
                     app
                 },
