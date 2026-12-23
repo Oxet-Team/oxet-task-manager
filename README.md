@@ -16,7 +16,11 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
 
 - GPUI 0.3 window (`tm-ui`) with live collector snapshots and a separate native action worker thread.
 - **Sidebar navigation:** Processes and Performance views (collapses to an icon rail on narrow windows; Ctrl+1 / Ctrl+2 switch views).
-- **Performance tab:** flat Task Manager-style layout with continuous 60-second line/area graphs, resource tabs for CPU, Memory, Disk, Network, and GPU (vertical list with mini sparklines on wide windows, horizontal tab strip when compact), and a **Tab view / View all** toggle with an adaptive flat grid. Includes CPU counters (logical processors, processes, threads, handles), Memory composition bar with used/available/commit stats, per-metric peak/average, Pause/Resume history freeze, and `[`/`]`, Up/Down, `1`–`5`, or `V` shortcuts. Selected resource and layout persist.
+- **Performance tab:** flat Task Manager-style layout with continuous 60-second line/area graphs and a dynamic resource list covering every physical disk, active network adapter, and hardware GPU plus CPU and Memory.
+  - Each resource has its own tab: **CPU** (speed, base speed, sockets/cores/logical processors, virtualization, uptime, per-core graphs), **Memory** (usage graph, composition bar, cached/modified/standby/commit stats), **Disk N** (active-time + read/write graphs, model, type such as `SSD (NVMe)` / `HDD (SATA)`, letters, capacity, free space), **Network** (auto-scaled throughput graph, send/receive subgraphs, link speed, adapter description, status), **GPU N** (utilization + dedicated/shared memory graphs, adapter name, driver version).
+  - Default network list mirrors Task Manager (active Ethernet/Wi-Fi adapters such as Realtek and VMware VMnet); **Show all adapters** in the header reveals disconnected/tunnel/virtual adapters (Wi-Fi, Bluetooth, Tailscale, Hyper-V, Wi-Fi Direct).
+  - **Tab view / View all** toggle with adaptive flat grid; vertical list with mini sparklines on wide windows, horizontal tab strip when compact.
+  - Selected resource, View all mode, and Show all adapters persist. Keyboard: `[`/`]`, Up/Down, number keys, `V`, `A`, Pause/Resume.
 - Dense, virtualized process table modeled on modern Task Manager:
   - **Name**, **Status** (`Efficiency mode` when Windows EcoQoS is active), **Publisher**
   - **CPU %** with total CPU percentage in the column header

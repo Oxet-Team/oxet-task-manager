@@ -31,6 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
+use crate::devices::DeviceCatalog;
 use crate::network::NetworkMonitor;
 use crate::pdh::{PdhSample, PdhSampler};
 
@@ -54,6 +55,7 @@ pub enum CollectError {
 /// version resources.
 pub struct WindowsCollector {
     pdh: Option<PdhSampler>,
+    devices: DeviceCatalog,
     network: Option<NetworkMonitor>,
     network_totals: HashMap<ProcessKey, u64>,
     windows_dir: Option<String>,
@@ -78,6 +80,7 @@ impl WindowsCollector {
         }
         Self {
             pdh: PdhSampler::new(),
+            devices: DeviceCatalog::new(),
             network,
             network_totals: HashMap::new(),
             windows_dir: std::env::var("SystemRoot")
@@ -99,7 +102,9 @@ impl WindowsCollector {
             .as_mut()
             .map(PdhSampler::sample)
             .unwrap_or_default();
-        let system = collect_system(&pdh_sample)?;
+        self.devices.refresh_if_needed();
+        let mut system = collect_system(&pdh_sample)?;
+        system.devices = self.devices.snapshot(&pdh_sample);
         let network_window = self
             .network
             .as_ref()
@@ -394,6 +399,7 @@ fn collect_system(pdh: &PdhSample) -> Result<SystemReading, CollectError> {
         disk_busy_percent: pdh.disk_busy_percent,
         network_percent: pdh.network_percent,
         gpu_percent: pdh.gpu_percent,
+        devices: Default::default(),
     })
 }
 

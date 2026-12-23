@@ -12,6 +12,8 @@ mod actions;
 #[cfg(windows)]
 mod collector;
 #[cfg(windows)]
+mod devices;
+#[cfg(windows)]
 mod network;
 #[cfg(windows)]
 mod pdh;

@@ -1,4 +1,4 @@
-//! Performance Data Helper (PDH) sampling for disk, network, and GPU totals.
+//! Performance Data Helper (PDH) sampling for system resources and devices.
 
 use std::collections::HashMap;
 use std::mem::size_of;
@@ -11,15 +11,50 @@ use windows::Win32::System::Performance::{
 use windows::core::{PCWSTR, PWSTR};
 
 const STATUS_OK: u32 = 0;
-const CSTATUS_VALID_DATA: u32 = 0;
-const CSTATUS_NEW_DATA: u32 = 1;
 
-const DISK_PATH: &str = r"\PhysicalDisk(_Total)\% Disk Time";
+const DISK_ACTIVE_PATH: &str = r"\PhysicalDisk(*)\% Disk Time";
+const DISK_READ_PATH: &str = r"\PhysicalDisk(*)\Disk Read Bytes/sec";
+const DISK_WRITE_PATH: &str = r"\PhysicalDisk(*)\Disk Write Bytes/sec";
 const NET_BANDWIDTH_PATH: &str = r"\Network Interface(*)\Current Bandwidth";
 const NET_BYTES_PATH: &str = r"\Network Interface(*)\Bytes Total/sec";
+const NET_SEND_PATH: &str = r"\Network Interface(*)\Bytes Sent/sec";
+const NET_RECEIVE_PATH: &str = r"\Network Interface(*)\Bytes Received/sec";
 const GPU_ENGINE_PATH: &str = r"\GPU Engine(*)\Utilization Percentage";
+const GPU_DEDICATED_PATH: &str = r"\GPU Adapter Memory(*)\Dedicated Usage";
+const GPU_SHARED_PATH: &str = r"\GPU Adapter Memory(*)\Shared Usage";
+const CPU_CORE_PATH: &str = r"\Processor(*)\% Processor Time";
+const CPU_FREQUENCY_PATH: &str = r"\Processor Information(_Total)\Processor Frequency";
+const CPU_PERFORMANCE_PATH: &str = r"\Processor Information(_Total)\% Processor Performance";
+const MEM_CACHE_PATH: &str = r"\Memory\Cache Bytes";
+const MEM_MODIFIED_PATH: &str = r"\Memory\Modified Page List Bytes";
+const MEM_STANDBY_NORMAL_PATH: &str = r"\Memory\Standby Cache Normal Priority Bytes";
+const MEM_STANDBY_RESERVE_PATH: &str = r"\Memory\Standby Cache Reserve Bytes";
+const MEM_STANDBY_CORE_PATH: &str = r"\Memory\Standby Cache Core Bytes";
 const PROCESS_PRIVATE_WS_PATH: &str = r"\Process(*)\Working Set - Private";
 const PROCESS_ID_PATH: &str = r"\Process(*)\ID Process";
+
+#[derive(Debug, Clone, Default)]
+pub struct DiskPdh {
+    pub active_percent: Option<f32>,
+    pub read_bps: Option<f64>,
+    pub write_bps: Option<f64>,
+    pub letters: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NetworkPdh {
+    pub send_bps: Option<f64>,
+    pub receive_bps: Option<f64>,
+    pub total_bps: Option<f64>,
+    pub bandwidth_bps: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GpuAdapterPdh {
+    pub utilization_percent: Option<f32>,
+    pub dedicated_used_bytes: Option<u64>,
+    pub shared_used_bytes: Option<u64>,
+}
 
 /// One PDH collection. Missing counters are represented as `None`.
 #[derive(Debug, Clone, Default)]
@@ -29,24 +64,44 @@ pub struct PdhSample {
     pub gpu_percent: Option<f32>,
     pub gpu_percent_by_pid: HashMap<u32, f32>,
     pub private_working_set_by_pid: HashMap<u32, u64>,
+    pub disk_instances: HashMap<u32, DiskPdh>,
+    pub network_instances: HashMap<String, NetworkPdh>,
+    pub gpu_instances: HashMap<String, GpuAdapterPdh>,
+    pub per_core_percent: Vec<f32>,
+    pub cpu_frequency_mhz: Option<u32>,
+    pub cpu_performance_percent: Option<f32>,
+    pub memory_cached_bytes: Option<u64>,
+    pub memory_modified_bytes: Option<u64>,
+    pub memory_standby_bytes: Option<u64>,
 }
 
-/// Persistent PDH query. The wildcard GPU and network counters are expanded by
-/// PDH on every collection, so new adapters and engine instances are picked up
-/// without rebuilding the query.
+/// Persistent PDH query. Wildcard counters expand on every collection so new
+/// adapters and devices appear without rebuilding the query.
 pub struct PdhSampler {
     query: PDH_HQUERY,
-    disk: Option<PDH_HCOUNTER>,
+    disk_active: Option<PDH_HCOUNTER>,
+    disk_read: Option<PDH_HCOUNTER>,
+    disk_write: Option<PDH_HCOUNTER>,
     net_bandwidth: Option<PDH_HCOUNTER>,
-    net_bytes: Option<PDH_HCOUNTER>,
+    net_total: Option<PDH_HCOUNTER>,
+    net_send: Option<PDH_HCOUNTER>,
+    net_receive: Option<PDH_HCOUNTER>,
     gpu: Option<PDH_HCOUNTER>,
+    gpu_dedicated: Option<PDH_HCOUNTER>,
+    gpu_shared: Option<PDH_HCOUNTER>,
+    cpu_core: Option<PDH_HCOUNTER>,
+    cpu_frequency: Option<PDH_HCOUNTER>,
+    cpu_performance: Option<PDH_HCOUNTER>,
+    mem_cache: Option<PDH_HCOUNTER>,
+    mem_modified: Option<PDH_HCOUNTER>,
+    mem_standby_normal: Option<PDH_HCOUNTER>,
+    mem_standby_reserve: Option<PDH_HCOUNTER>,
+    mem_standby_core: Option<PDH_HCOUNTER>,
     process_private_ws: Option<PDH_HCOUNTER>,
     process_id: Option<PDH_HCOUNTER>,
 }
 
 impl PdhSampler {
-    /// Open the query and prime rate counters. Returns `None` if PDH itself is
-    /// unavailable; individual missing counters simply yield `None` values.
     pub fn new() -> Option<Self> {
         let mut query = PDH_HQUERY::default();
         // SAFETY: `query` is valid writable memory; a null data source means a
@@ -58,10 +113,24 @@ impl PdhSampler {
 
         let sampler = Self {
             query,
-            disk: add_counter(query, DISK_PATH),
+            disk_active: add_counter(query, DISK_ACTIVE_PATH),
+            disk_read: add_counter(query, DISK_READ_PATH),
+            disk_write: add_counter(query, DISK_WRITE_PATH),
             net_bandwidth: add_counter(query, NET_BANDWIDTH_PATH),
-            net_bytes: add_counter(query, NET_BYTES_PATH),
+            net_total: add_counter(query, NET_BYTES_PATH),
+            net_send: add_counter(query, NET_SEND_PATH),
+            net_receive: add_counter(query, NET_RECEIVE_PATH),
             gpu: add_counter(query, GPU_ENGINE_PATH),
+            gpu_dedicated: add_counter(query, GPU_DEDICATED_PATH),
+            gpu_shared: add_counter(query, GPU_SHARED_PATH),
+            cpu_core: add_counter(query, CPU_CORE_PATH),
+            cpu_frequency: add_counter(query, CPU_FREQUENCY_PATH),
+            cpu_performance: add_counter(query, CPU_PERFORMANCE_PATH),
+            mem_cache: add_counter(query, MEM_CACHE_PATH),
+            mem_modified: add_counter(query, MEM_MODIFIED_PATH),
+            mem_standby_normal: add_counter(query, MEM_STANDBY_NORMAL_PATH),
+            mem_standby_reserve: add_counter(query, MEM_STANDBY_RESERVE_PATH),
+            mem_standby_core: add_counter(query, MEM_STANDBY_CORE_PATH),
             process_private_ws: add_counter(query, PROCESS_PRIVATE_WS_PATH),
             process_id: add_counter(query, PROCESS_ID_PATH),
         };
@@ -78,20 +147,67 @@ impl PdhSampler {
             return PdhSample::default();
         }
 
-        let disk_busy_percent = self
-            .disk
-            .and_then(read_scalar)
-            .map(|value| value.clamp(0.0, 100.0) as f32);
+        let disk_instances = disk_instances(self.disk_active, self.disk_read, self.disk_write);
+        let disk_busy_percent = disk_instances
+            .values()
+            .filter_map(|disk| disk.active_percent)
+            .fold(None::<f32>, |current, value| {
+                Some(current.map_or(value, |old| old.max(value)))
+            });
 
-        let network_percent = network_utilization(self.net_bandwidth, self.net_bytes);
+        let network_instances = network_instances(
+            self.net_bandwidth,
+            self.net_total,
+            self.net_send,
+            self.net_receive,
+        );
+        let network_percent = network_instances
+            .values()
+            .filter_map(|network| network_utilization_percent(network))
+            .fold(None::<f32>, |current, value| {
+                Some(current.map_or(value, |old| old.max(value)))
+            });
 
-        let (gpu_percent, gpu_percent_by_pid) = match self.gpu {
+        let (gpu_percent, gpu_percent_by_pid, mut gpu_instances) = match self.gpu {
             Some(counter) => gpu_utilization(counter),
-            None => (None, HashMap::new()),
+            None => (None, HashMap::new(), HashMap::new()),
         };
+        gpu_memory(self.gpu_dedicated, self.gpu_shared, &mut gpu_instances);
+        let gpu_percent = gpu_instances
+            .values()
+            .filter_map(|adapter| adapter.utilization_percent)
+            .fold(gpu_percent, |current, value| {
+                Some(current.map_or(value, |old| old.max(value)))
+            });
+
+        let per_core_percent = cpu_per_core(self.cpu_core);
+        let cpu_frequency_mhz = self
+            .cpu_frequency
+            .and_then(read_scalar)
+            .filter(|value| *value > 0.0)
+            .map(|value| value.round() as u32);
+        let cpu_performance_percent = self.cpu_performance.and_then(read_scalar).map(|value| {
+            value.clamp(0.0, 1000.0) as f32
+        });
 
         let private_working_set_by_pid =
             process_private_working_set(self.process_private_ws, self.process_id);
+
+        let memory_cached_bytes = self.mem_cache.and_then(read_scalar).map(bytes_from_f64);
+        let memory_modified_bytes = self.mem_modified.and_then(read_scalar).map(bytes_from_f64);
+        let standby_parts = [
+            self.mem_standby_normal,
+            self.mem_standby_reserve,
+            self.mem_standby_core,
+        ]
+        .into_iter()
+        .filter_map(|counter| counter.and_then(read_scalar))
+        .collect::<Vec<_>>();
+        let memory_standby_bytes = if standby_parts.is_empty() {
+            None
+        } else {
+            Some(bytes_from_f64(standby_parts.iter().sum()))
+        };
 
         PdhSample {
             disk_busy_percent,
@@ -99,8 +215,350 @@ impl PdhSampler {
             gpu_percent,
             gpu_percent_by_pid,
             private_working_set_by_pid,
+            disk_instances,
+            network_instances,
+            gpu_instances,
+            per_core_percent,
+            cpu_frequency_mhz,
+            cpu_performance_percent,
+            memory_cached_bytes,
+            memory_modified_bytes,
+            memory_standby_bytes,
         }
     }
+}
+
+impl Drop for PdhSampler {
+    fn drop(&mut self) {
+        // SAFETY: `self.query` was opened by `PdhOpenQueryW` in `new`.
+        let _ = unsafe { PdhCloseQuery(self.query) };
+    }
+}
+
+fn bytes_from_f64(value: f64) -> u64 {
+    if value.is_finite() && value > 0.0 {
+        value as u64
+    } else {
+        0
+    }
+}
+
+fn add_counter(query: PDH_HQUERY, path: &str) -> Option<PDH_HCOUNTER> {
+    let wide = wide_string(path);
+    let mut counter = PDH_HCOUNTER::default();
+    // SAFETY: `query` is live and `wide` is a nul-terminated UTF-16 path.
+    let status = unsafe { PdhAddEnglishCounterW(query, PCWSTR(wide.as_ptr()), 0, &mut counter) };
+    (status == STATUS_OK && !counter.is_invalid()).then_some(counter)
+}
+
+fn read_scalar(counter: PDH_HCOUNTER) -> Option<f64> {
+    let mut value = PDH_FMT_COUNTERVALUE::default();
+    // SAFETY: `counter` belongs to a live query and `value` is writable.
+    let status = unsafe {
+        PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, None, &mut value)
+    };
+    // SAFETY: `PDH_FMT_DOUBLE` was requested, so the double union field is active.
+    (status == STATUS_OK && value.CStatus == STATUS_OK).then(|| unsafe { value.Anonymous.doubleValue })
+        .filter(|value| value.is_finite())
+}
+
+fn read_array(counter: PDH_HCOUNTER) -> Vec<(String, f64)> {
+    let mut buffer_size = 0u32;
+    let mut item_count = 0u32;
+    // SAFETY: A null item buffer asks PDH for the required buffer size.
+    let status = unsafe {
+        PdhGetFormattedCounterArrayW(
+            counter,
+            PDH_FMT_DOUBLE,
+            &mut buffer_size,
+            &mut item_count,
+            None,
+        )
+    };
+    if status != PDH_MORE_DATA || buffer_size == 0 || item_count == 0 {
+        return Vec::new();
+    }
+
+    let item_size = size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+    let capacity = (buffer_size as usize).div_ceil(item_size).max(1);
+    let mut buffer = vec![PDH_FMT_COUNTERVALUE_ITEM_W::default(); capacity];
+    let mut actual_size = buffer_size;
+    let mut actual_count = item_count;
+    // SAFETY: The buffer holds at least `actual_size` bytes and PDH writes at
+    // most `actual_count` items into it.
+    let status = unsafe {
+        PdhGetFormattedCounterArrayW(
+            counter,
+            PDH_FMT_DOUBLE,
+            &mut actual_size,
+            &mut actual_count,
+            Some(buffer.as_mut_ptr()),
+        )
+    };
+    if status != PDH_MORE_DATA && status != STATUS_OK {
+        return Vec::new();
+    }
+
+    let mut values = Vec::with_capacity(actual_count as usize);
+    for item in buffer.iter().take(actual_count as usize) {
+        // SAFETY: `PDH_FMT_DOUBLE` was requested, so the double union field is active.
+        let value = unsafe { item.FmtValue.Anonymous.doubleValue };
+        if !value.is_finite() {
+            continue;
+        }
+        // SAFETY: PDH returns a valid nul-terminated UTF-16 instance name that
+        // stays valid for the lifetime of `buffer`.
+        let name = unsafe { pwstr_to_string(item.szName) };
+        if !name.is_empty() {
+            values.push((name, value));
+        }
+    }
+    values
+}
+
+fn array_map(counter: Option<PDH_HCOUNTER>) -> HashMap<String, f64> {
+    counter
+        .map(read_array)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(name, value)| (name.to_ascii_lowercase(), value))
+        .collect()
+}
+
+fn disk_instances(
+    active_counter: Option<PDH_HCOUNTER>,
+    read_counter: Option<PDH_HCOUNTER>,
+    write_counter: Option<PDH_HCOUNTER>,
+) -> HashMap<u32, DiskPdh> {
+    let mut names: HashMap<u32, String> = HashMap::new();
+    let active = active_counter.map(read_array).unwrap_or_default();
+    for (name, _) in &active {
+        if let Some((index, _)) = parse_disk_instance(name) {
+            if !name.eq_ignore_ascii_case("_total") {
+                names.entry(index).or_insert_with(|| name.clone());
+            }
+        }
+    }
+    let read = array_map(read_counter);
+    let write = array_map(write_counter);
+    let mut result: HashMap<u32, DiskPdh> = HashMap::new();
+    for (name, value) in active {
+        let Some((index, letters)) = parse_disk_instance(&name) else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("_total") {
+            continue;
+        }
+        let key = name.to_ascii_lowercase();
+        let entry = result.entry(index).or_default();
+        entry.active_percent = Some(value.clamp(0.0, 100.0) as f32);
+        if entry.letters.is_empty() {
+            entry.letters = letters;
+        }
+        entry.read_bps = read.get(&key).copied().filter(|value| *value >= 0.0);
+        entry.write_bps = write.get(&key).copied().filter(|value| *value >= 0.0);
+    }
+    for (index, name) in names {
+        if !result.contains_key(&index) {
+            let key = name.to_ascii_lowercase();
+            let letters = parse_disk_instance(&name).map(|(_, l)| l).unwrap_or_default();
+            result.insert(
+                index,
+                DiskPdh {
+                    active_percent: None,
+                    read_bps: read.get(&key).copied(),
+                    write_bps: write.get(&key).copied(),
+                    letters,
+                },
+            );
+        }
+    }
+    result
+}
+
+/// Parse a PhysicalDisk instance name like `0 D:` or `1 C: D:`.
+fn parse_disk_instance(name: &str) -> Option<(u32, Vec<String>)> {
+    let mut parts = name.split_whitespace();
+    let index = parts.next()?.parse::<u32>().ok()?;
+    let letters = parts
+        .filter(|part| part.len() == 2 && part.ends_with(':'))
+        .map(|part| part.to_ascii_uppercase())
+        .collect();
+    Some((index, letters))
+}
+
+fn network_instances(
+    bandwidth_counter: Option<PDH_HCOUNTER>,
+    total_counter: Option<PDH_HCOUNTER>,
+    send_counter: Option<PDH_HCOUNTER>,
+    receive_counter: Option<PDH_HCOUNTER>,
+) -> HashMap<String, NetworkPdh> {
+    let bandwidth = array_map(bandwidth_counter);
+    let total = array_map(total_counter);
+    let send = array_map(send_counter);
+    let receive = array_map(receive_counter);
+    let mut result: HashMap<String, NetworkPdh> = HashMap::new();
+    let mut names: Vec<String> = Vec::new();
+    names.extend(bandwidth.keys().cloned());
+    names.extend(total.keys().cloned());
+    names.extend(send.keys().cloned());
+    names.extend(receive.keys().cloned());
+    names.sort();
+    names.dedup();
+    for name in names {
+        result.insert(
+            name.clone(),
+            NetworkPdh {
+                bandwidth_bps: bandwidth.get(&name).copied().filter(|value| *value > 0.0),
+                total_bps: total.get(&name).copied().filter(|value| *value >= 0.0),
+                send_bps: send.get(&name).copied().filter(|value| *value >= 0.0),
+                receive_bps: receive.get(&name).copied().filter(|value| *value >= 0.0),
+            },
+        );
+    }
+    result
+}
+
+fn network_utilization_percent(network: &NetworkPdh) -> Option<f32> {
+    let bandwidth = network.bandwidth_bps?;
+    let bytes = network.total_bps?;
+    if bandwidth <= 0.0 || bytes < 0.0 {
+        return None;
+    }
+    Some(((bytes * 8.0 / bandwidth) * 100.0).clamp(0.0, 100.0) as f32)
+}
+
+fn gpu_utilization(
+    counter: PDH_HCOUNTER,
+) -> (Option<f32>, HashMap<u32, f32>, HashMap<String, GpuAdapterPdh>) {
+    let mut by_pid: HashMap<u32, f32> = HashMap::new();
+    let mut by_adapter_engine: HashMap<(String, String), f32> = HashMap::new();
+
+    for (instance, value) in read_array(counter) {
+        let Some(parsed) = parse_gpu_instance(&instance) else {
+            continue;
+        };
+        let value = value.max(0.0) as f32;
+        *by_pid.entry(parsed.pid).or_default() += value;
+        *by_adapter_engine
+            .entry((parsed.luid_key, parsed.engine_key))
+            .or_default() += value;
+    }
+
+    for value in by_pid.values_mut() {
+        *value = value.clamp(0.0, 100.0);
+    }
+
+    let mut gpu_instances: HashMap<String, GpuAdapterPdh> = HashMap::new();
+    for ((luid_key, _engine), value) in by_adapter_engine {
+        let entry = gpu_instances.entry(luid_key).or_default();
+        let value = value.clamp(0.0, 100.0);
+        entry.utilization_percent = Some(
+            entry
+                .utilization_percent
+                .map_or(value, |current| current.max(value)),
+        );
+    }
+
+    let overall = gpu_instances
+        .values()
+        .filter_map(|adapter| adapter.utilization_percent)
+        .fold(0.0_f32, f32::max);
+    (Some(overall), by_pid, gpu_instances)
+}
+
+fn gpu_memory(
+    dedicated_counter: Option<PDH_HCOUNTER>,
+    shared_counter: Option<PDH_HCOUNTER>,
+    adapters: &mut HashMap<String, GpuAdapterPdh>,
+) {
+    for (counter, dedicated) in [(dedicated_counter, true), (shared_counter, false)] {
+        let Some(counter) = counter else { continue };
+        let mut totals: HashMap<String, u64> = HashMap::new();
+        for (instance, value) in read_array(counter) {
+            let Some(luid_key) = parse_gpu_memory_instance(&instance) else {
+                continue;
+            };
+            if value > 0.0 {
+                *totals.entry(luid_key).or_default() += value as u64;
+            }
+        }
+        for (key, total) in totals {
+            let entry = adapters.entry(key).or_default();
+            if dedicated {
+                entry.dedicated_used_bytes = Some(total);
+            } else {
+                entry.shared_used_bytes = Some(total);
+            }
+        }
+    }
+}
+
+fn cpu_per_core(counter: Option<PDH_HCOUNTER>) -> Vec<f32> {
+    let mut cores: Vec<(u32, f32)> = counter
+        .map(read_array)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(name, value)| {
+            if name.eq_ignore_ascii_case("_total") {
+                return None;
+            }
+            name.parse::<u32>()
+                .ok()
+                .map(|index| (index, value.clamp(0.0, 100.0) as f32))
+        })
+        .collect();
+    cores.sort_by_key(|(index, _)| *index);
+    cores.into_iter().map(|(_, value)| value).collect()
+}
+
+struct ParsedGpuInstance {
+    pid: u32,
+    luid_key: String,
+    engine_key: String,
+}
+
+/// Parse `pid_1234_luid_0x00000000_0x0000f0f0_phys_0_eng_7_engtype_3d`.
+fn parse_gpu_instance(instance: &str) -> Option<ParsedGpuInstance> {
+    let rest = instance.strip_prefix("pid_")?;
+    let (pid, remainder) = rest.split_once('_')?;
+    let pid = pid.parse::<u32>().ok()?;
+    let luid_key = parse_luid_key(remainder)?;
+    Some(ParsedGpuInstance {
+        pid,
+        luid_key,
+        engine_key: remainder.to_ascii_lowercase(),
+    })
+}
+
+fn parse_gpu_memory_instance(instance: &str) -> Option<String> {
+    parse_luid_key(instance)
+}
+
+/// Parse the LUID portion of a GPU counter instance. The two 32-bit halves are
+/// normalized so instance formatting differences cannot break adapter mapping.
+fn parse_luid_key(instance: &str) -> Option<String> {
+    let mut parts = instance.split('_');
+    let first = parts.next()?;
+    if !first.eq_ignore_ascii_case("luid") {
+        return None;
+    }
+    let high = parse_hex_u32(parts.next()?)?;
+    let low = parse_hex_u32(parts.next()?)?;
+    Some(luid_key(high, low))
+}
+
+fn parse_hex_u32(value: &str) -> Option<u32> {
+    let value = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .unwrap_or(value);
+    u32::from_str_radix(value, 16).ok()
+}
+
+pub fn luid_key(a: u32, b: u32) -> String {
+    let (low, high) = if a <= b { (a, b) } else { (b, a) };
+    format!("{low:08x}_{high:08x}")
 }
 
 fn process_private_working_set(
@@ -118,177 +576,22 @@ fn process_private_working_set(
         })
         .collect();
 
-    let mut values = HashMap::new();
-    for (name, bytes) in read_array(private_ws_counter) {
-        if let Some(pid) = pids_by_instance.get(&name.to_ascii_lowercase())
-            && bytes >= 0.0
-        {
-            values.insert(*pid, bytes.round() as u64);
-        }
-    }
-    values
-}
-
-impl Drop for PdhSampler {
-    fn drop(&mut self) {
-        // SAFETY: The query is live, owned by this sampler, and closed once.
-        unsafe {
-            let _ = PdhCloseQuery(self.query);
-        }
-    }
-}
-
-fn add_counter(query: PDH_HQUERY, path: &str) -> Option<PDH_HCOUNTER> {
-    let wide = wide_string(path);
-    let mut counter = PDH_HCOUNTER::default();
-    // SAFETY: The counter path is a valid nul-terminated UTF-16 string for the
-    // duration of the call and `counter` is valid writable memory.
-    let status = unsafe { PdhAddEnglishCounterW(query, PCWSTR(wide.as_ptr()), 0, &mut counter) };
-    (status == STATUS_OK && !counter.is_invalid()).then_some(counter)
-}
-
-fn read_scalar(counter: PDH_HCOUNTER) -> Option<f64> {
-    let mut value = PDH_FMT_COUNTERVALUE::default();
-    // SAFETY: `counter` belongs to a live query and `value` is writable.
-    let status = unsafe { PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, None, &mut value) };
-    if status != STATUS_OK || !is_valid_cstatus(value.CStatus) {
-        return None;
-    }
-    // SAFETY: `PDH_FMT_DOUBLE` was requested, so the double union field is active.
-    let data = unsafe { value.Anonymous.doubleValue };
-    data.is_finite().then_some(data)
-}
-
-fn read_array(counter: PDH_HCOUNTER) -> Vec<(String, f64)> {
-    let mut buffer_size = 0u32;
-    let mut item_count = 0u32;
-
-    // SAFETY: A null item buffer asks PDH for the required buffer size.
-    let status = unsafe {
-        PdhGetFormattedCounterArrayW(
-            counter,
-            PDH_FMT_DOUBLE,
-            &mut buffer_size,
-            &mut item_count,
-            None,
-        )
-    };
-    if status != PDH_MORE_DATA || buffer_size == 0 || item_count == 0 {
-        return Vec::new();
-    }
-
-    let item_size = size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
-    let capacity = (buffer_size as usize).div_ceil(item_size) + 1;
-    let mut buffer = vec![PDH_FMT_COUNTERVALUE_ITEM_W::default(); capacity];
-    let mut actual_size = (capacity * item_size) as u32;
-
-    // SAFETY: The buffer holds at least `actual_size` bytes and PDH writes at
-    // most `item_count` items into it.
-    let status = unsafe {
-        PdhGetFormattedCounterArrayW(
-            counter,
-            PDH_FMT_DOUBLE,
-            &mut actual_size,
-            &mut item_count,
-            Some(buffer.as_mut_ptr()),
-        )
-    };
-    if status != STATUS_OK {
-        return Vec::new();
-    }
-
-    let count = (item_count as usize).min(capacity);
-    let mut values = Vec::with_capacity(count);
-    for item in &buffer[..count] {
-        if !is_valid_cstatus(item.FmtValue.CStatus) {
-            continue;
-        }
-        // SAFETY: `PDH_FMT_DOUBLE` was requested, so the double union field is active.
-        let value = unsafe { item.FmtValue.Anonymous.doubleValue };
-        if !value.is_finite() || item.szName.0.is_null() {
-            continue;
-        }
-        // SAFETY: PDH returns a valid nul-terminated UTF-16 instance name that
-        // lives as long as `buffer`.
-        let name = unsafe { pwstr_to_string(item.szName) };
-        values.push((name, value));
-    }
-    values
-}
-
-fn is_valid_cstatus(status: u32) -> bool {
-    status == CSTATUS_VALID_DATA || status == CSTATUS_NEW_DATA
-}
-
-fn network_utilization(
-    bandwidth_counter: Option<PDH_HCOUNTER>,
-    bytes_counter: Option<PDH_HCOUNTER>,
-) -> Option<f32> {
-    let bandwidth_counter = bandwidth_counter?;
-    let bytes_counter = bytes_counter?;
-
-    let bandwidths: HashMap<String, f64> = read_array(bandwidth_counter)
-        .into_iter()
-        .map(|(name, value)| (name.to_ascii_lowercase(), value))
-        .collect();
-
-    let mut max_percent: Option<f32> = None;
-    for (name, bytes_per_sec) in read_array(bytes_counter) {
-        let Some(&bandwidth) = bandwidths.get(&name.to_ascii_lowercase()) else {
+    let mut result = HashMap::new();
+    for (name, value) in read_array(private_ws_counter) {
+        let Some(pid) = pids_by_instance.get(&name.to_ascii_lowercase()).copied() else {
             continue;
         };
-        if bandwidth <= 0.0 || bytes_per_sec < 0.0 {
-            continue;
+        if value >= 0.0 {
+            result.insert(pid, value.round() as u64);
         }
-        let percent = ((bytes_per_sec * 8.0 / bandwidth) * 100.0).clamp(0.0, 100.0) as f32;
-        max_percent = Some(max_percent.map_or(percent, |current| current.max(percent)));
     }
-    max_percent
-}
-
-fn gpu_utilization(counter: PDH_HCOUNTER) -> (Option<f32>, HashMap<u32, f32>) {
-    let mut by_pid: HashMap<u32, f32> = HashMap::new();
-    let mut by_engine: HashMap<String, f32> = HashMap::new();
-
-    for (instance, value) in read_array(counter) {
-        let Some((pid, engine)) = parse_gpu_instance(&instance) else {
-            continue;
-        };
-        let value = value.max(0.0) as f32;
-        *by_pid.entry(pid).or_default() += value;
-        *by_engine.entry(engine).or_default() += value;
-    }
-
-    for value in by_pid.values_mut() {
-        *value = value.clamp(0.0, 100.0);
-    }
-
-    // Task Manager's overall GPU figure tracks the busiest engine rather than
-    // the sum of every engine on the adapter.
-    let overall = by_engine
-        .values()
-        .copied()
-        .fold(0.0_f32, f32::max)
-        .clamp(0.0, 100.0);
-
-    (Some(overall), by_pid)
-}
-
-/// Parse `pid_1234_luid_0x..._eng_0_engtype_3d` into the owning PID and the
-/// engine key shared by all processes using that engine.
-fn parse_gpu_instance(instance: &str) -> Option<(u32, String)> {
-    let rest = instance.strip_prefix("pid_")?;
-    let (pid, engine) = rest.split_once('_')?;
-    let pid = pid.parse::<u32>().ok()?;
-    Some((pid, engine.to_ascii_lowercase()))
+    result
 }
 
 fn wide_string(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Convert a valid nul-terminated UTF-16 pointer into a `String`.
-///
 /// # Safety
 /// `pointer` must be null or point to a nul-terminated UTF-16 buffer that stays
 /// valid for the duration of the call.
@@ -312,13 +615,14 @@ mod tests {
 
     #[test]
     fn parses_gpu_engine_instances() {
-        let (pid, engine) = parse_gpu_instance(
+        let parsed = parse_gpu_instance(
             "pid_13232_luid_0x00000000_0x0000f0f0_phys_0_eng_7_engtype_videoencode",
         )
         .expect("instance should parse");
-        assert_eq!(pid, 13232);
+        assert_eq!(parsed.pid, 13232);
+        assert_eq!(parsed.luid_key, luid_key(0, 0x0000f0f0));
         assert_eq!(
-            engine,
+            parsed.engine_key,
             "luid_0x00000000_0x0000f0f0_phys_0_eng_7_engtype_videoencode"
         );
         assert!(parse_gpu_instance("not_a_gpu_instance").is_none());
@@ -326,14 +630,22 @@ mod tests {
     }
 
     #[test]
+    fn parses_disk_instance_names() {
+        let (index, letters) = parse_disk_instance("0 D:").expect("disk instance");
+        assert_eq!(index, 0);
+        assert_eq!(letters, vec!["D:".to_string()]);
+        let (index, letters) = parse_disk_instance("1 C: E:").expect("disk instance");
+        assert_eq!(index, 1);
+        assert_eq!(letters, vec!["C:".to_string(), "E:".to_string()]);
+        assert!(parse_disk_instance("_Total").is_none());
+    }
+
+    #[test]
     fn pdh_sampler_can_be_constructed_and_sampled() {
         let Some(mut sampler) = PdhSampler::new() else {
-            // PDH itself should exist on Windows, but do not fail a test on an
-            // unusual environment where performance counters are disabled.
             return;
         };
-        let _first = sampler.sample();
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        let _ = sampler.sample();
         let second = sampler.sample();
         if let Some(disk) = second.disk_busy_percent {
             assert!((0.0..=100.0).contains(&disk));

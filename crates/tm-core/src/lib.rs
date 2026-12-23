@@ -15,7 +15,9 @@ pub use format::{
 };
 pub use group::{ProcessCategory, ProcessGroup, build_process_groups};
 pub use model::{
-    CpuTimes, ProcessKey, ProcessReading, ProcessSnapshot, Snapshot, SystemReading, SystemSnapshot,
+    CpuDeviceSnapshot, CpuTimes, DevicesSnapshot, DiskDeviceSnapshot, GpuDeviceSnapshot,
+    NetworkDeviceSnapshot, ProcessKey, ProcessReading, ProcessSnapshot, Snapshot, SystemReading,
+    SystemSnapshot,
 };
 pub use query::{ProcessSort, ProcessSortColumn, SortDirection, filter_processes, sort_processes};
 pub use tracker::RateTracker;

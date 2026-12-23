@@ -160,6 +160,7 @@ impl RateTracker {
                 disk_busy_percent: clamp_percent(system.disk_busy_percent),
                 network_percent: clamp_percent(system.network_percent),
                 gpu_percent: clamp_percent(system.gpu_percent),
+                devices: system.devices,
             },
             processes,
         }
@@ -213,6 +214,7 @@ mod tests {
             disk_busy_percent: Some(12.5),
             network_percent: Some(3.0),
             gpu_percent: Some(7.0),
+            devices: Default::default(),
         }
     }
 

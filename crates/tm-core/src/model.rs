@@ -27,8 +27,80 @@ impl CpuTimes {
     }
 }
 
+/// CPU device details shown on the Performance page.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CpuDeviceSnapshot {
+    pub name: String,
+    pub base_speed_mhz: u32,
+    pub current_speed_mhz: Option<u32>,
+    pub sockets: u32,
+    pub cores: u32,
+    pub logical_processors: u32,
+    pub virtualization_enabled: Option<bool>,
+    pub uptime_seconds: u64,
+    pub per_core_percent: Vec<f32>,
+}
+
+/// One physical disk drive and its live activity.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DiskDeviceSnapshot {
+    pub key: String,
+    pub index: u32,
+    pub model: String,
+    pub bus_type: String,
+    pub media_type: String,
+    pub drive_letters: Vec<String>,
+    pub capacity_bytes: Option<u64>,
+    pub free_bytes: Option<u64>,
+    pub active_percent: Option<f32>,
+    pub read_bytes_per_sec: Option<f64>,
+    pub write_bytes_per_sec: Option<f64>,
+}
+
+/// One network adapter and its live throughput.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NetworkDeviceSnapshot {
+    pub key: String,
+    pub title: String,
+    pub name: String,
+    pub description: String,
+    pub status: String,
+    pub is_up: bool,
+    pub is_extra: bool,
+    pub link_speed_bps: Option<u64>,
+    pub utilization_percent: Option<f32>,
+    pub send_bytes_per_sec: Option<f64>,
+    pub receive_bytes_per_sec: Option<f64>,
+}
+
+/// One hardware GPU adapter and its live usage.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GpuDeviceSnapshot {
+    pub key: String,
+    pub index: u32,
+    pub name: String,
+    pub utilization_percent: Option<f32>,
+    pub dedicated_memory_used_bytes: Option<u64>,
+    pub dedicated_memory_limit_bytes: Option<u64>,
+    pub shared_memory_used_bytes: Option<u64>,
+    pub shared_memory_limit_bytes: Option<u64>,
+    pub driver_version: Option<String>,
+}
+
+/// Device-level details for the Performance page.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DevicesSnapshot {
+    pub cpu: CpuDeviceSnapshot,
+    pub disks: Vec<DiskDeviceSnapshot>,
+    pub networks: Vec<NetworkDeviceSnapshot>,
+    pub gpus: Vec<GpuDeviceSnapshot>,
+    pub memory_cached_bytes: Option<u64>,
+    pub memory_modified_bytes: Option<u64>,
+    pub memory_standby_bytes: Option<u64>,
+}
+
 /// One raw collection of system-wide counters.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SystemReading {
     pub cpu_times: CpuTimes,
     pub physical_total_bytes: u64,
@@ -45,6 +117,8 @@ pub struct SystemReading {
     pub network_percent: Option<f32>,
     /// Overall GPU engine utilization, when available.
     pub gpu_percent: Option<f32>,
+    /// CPU, per-disk, per-adapter, and per-GPU details.
+    pub devices: DevicesSnapshot,
 }
 
 /// One raw process reading. Time and byte counters are cumulative.
@@ -96,6 +170,7 @@ pub struct SystemSnapshot {
     pub disk_busy_percent: Option<f32>,
     pub network_percent: Option<f32>,
     pub gpu_percent: Option<f32>,
+    pub devices: DevicesSnapshot,
 }
 
 impl SystemSnapshot {
