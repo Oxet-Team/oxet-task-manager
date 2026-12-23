@@ -3,7 +3,7 @@
 
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tm_core::{ActionResult, IntegrationStatus, NetworkAccess, TaskManagerIntegration};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WIN32_ERROR};
@@ -191,35 +191,66 @@ pub fn set_task_manager_replacement(enabled: bool) -> ActionResult {
                 "Task Manager now points to another debugger: {value}. It was left unchanged."
             ));
         }
-        let wide_key = wide_string(TASKMGR_IFEO_KEY);
-        let mut key = HKEY::default();
-        let status = unsafe {
-            RegOpenKeyExW(
-                HKEY_LOCAL_MACHINE,
-                PCWSTR(wide_key.as_ptr()),
-                None,
-                KEY_SET_VALUE,
-                &mut key,
-            )
-        };
-        if status.0 != ERROR_SUCCESS {
-            return registry_error("open the Task Manager registration", status);
+        delete_task_manager_debugger()
+    }
+}
+
+fn delete_task_manager_debugger() -> ActionResult {
+    let wide_key = wide_string(TASKMGR_IFEO_KEY);
+    let mut key = HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(wide_key.as_ptr()),
+            None,
+            KEY_SET_VALUE,
+            &mut key,
+        )
+    };
+    if status.0 != ERROR_SUCCESS {
+        return registry_error("open the Task Manager registration", status);
+    }
+    let wide_name = wide_string(DEBUGGER_VALUE);
+    let status = unsafe { RegDeleteValueW(key, PCWSTR(wide_name.as_ptr())) };
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+    if status.0 != ERROR_SUCCESS {
+        return registry_error("restore Windows Task Manager", status);
+    }
+    ActionResult::success("Windows Task Manager restored.")
+}
+
+/// Remove the Task Manager redirect during uninstall only when it still points
+/// at this exact installed executable. Foreign debuggers and redirects to
+/// another Oxet copy are left untouched.
+pub fn remove_task_manager_replacement_for_current_exe() -> ActionResult {
+    let Ok(exe) = std::env::current_exe() else {
+        return ActionResult::error("Could not resolve the Oxet executable path.");
+    };
+    let expected = task_manager_command_for(&exe);
+    match read_debugger_value() {
+        None => ActionResult::success("Windows Task Manager is already restored."),
+        Some(value) if is_task_manager_command_for(&value, &expected) => {
+            delete_task_manager_debugger()
         }
-        let wide_name = wide_string(DEBUGGER_VALUE);
-        let status = unsafe { RegDeleteValueW(key, PCWSTR(wide_name.as_ptr())) };
-        unsafe {
-            let _ = RegCloseKey(key);
-        }
-        if status.0 != ERROR_SUCCESS {
-            return registry_error("restore Windows Task Manager", status);
-        }
-        ActionResult::success("Windows Task Manager restored.")
+        Some(_) => ActionResult::success(
+            "Windows Task Manager points elsewhere; its configuration was left unchanged.",
+        ),
     }
 }
 
 fn expected_task_manager_command() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
-    Some(format!("\"{}\" --replace-task-manager", exe.display()))
+    Some(task_manager_command_for(&exe))
+}
+
+fn task_manager_command_for(exe: &Path) -> String {
+    format!("\"{}\" --replace-task-manager", exe.display())
+}
+
+fn is_task_manager_command_for(value: &str, expected: &str) -> bool {
+    value.eq_ignore_ascii_case(expected)
 }
 
 fn is_our_task_manager_command(value: &str) -> bool {
@@ -495,4 +526,28 @@ pub fn mark_network_access_granted() {
 
 fn wide_string(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_task_manager_command_for, task_manager_command_for};
+    use std::path::Path;
+
+    #[test]
+    fn uninstall_cleanup_only_matches_same_install_path() {
+        let installed = task_manager_command_for(Path::new(
+            r"C:\Program Files\Oxet Task Manager\oxet-task-manager.exe",
+        ));
+        assert!(is_task_manager_command_for(&installed, &installed));
+        assert!(is_task_manager_command_for(
+            &installed.to_ascii_uppercase(),
+            &installed
+        ));
+
+        let portable = task_manager_command_for(Path::new(r"C:\Tools\Oxet\oxet-task-manager.exe"));
+        assert!(!is_task_manager_command_for(&portable, &installed));
+
+        let foreign = r#""C:\Tools\Other.exe" --replace-task-manager"#;
+        assert!(!is_task_manager_command_for(foreign, &installed));
+    }
 }

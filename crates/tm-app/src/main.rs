@@ -38,6 +38,9 @@ fn main() -> ExitCode {
             };
             helper_mode(result)
         }
+        Some("--remove-task-manager-replacement") => {
+            helper_mode(tm_win::remove_task_manager_replacement_for_current_exe())
+        }
         // Image File Execution Options launches the debugger with the target
         // image path appended. Ignore that path and start the normal UI.
         Some("--replace-task-manager") => run_gui(),

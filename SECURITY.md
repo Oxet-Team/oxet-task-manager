@@ -10,6 +10,6 @@ Include the Windows version, app version, reproduction steps, and any logs or cr
 
 ## Scope notes
 
-- The app does not require elevation in M0 and performs no process termination yet.
+- The normal app runs without elevation; elevation is requested only for optional administrator actions such as per-process network data, Task Manager replacement, service control, and elevated task launches.
 - No telemetry is collected or sent.
-- Release artifacts will be signed and verified before beta distribution; until then, only build from source.
+- Official releases are published on GitHub Releases with SHA-256 checksums. Release builds are currently unsigned; verify `SHA256SUMS.txt` and expect Windows SmartScreen warnings. Download releases only from the official repository.

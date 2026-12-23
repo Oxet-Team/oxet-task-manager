@@ -2,7 +2,7 @@
 
 A fast Windows process monitor built in Rust with a GPUI interface and native Win32 collectors.
 
-> Status: **interactive preview** — GPUI process table with live CPU, memory, disk, network, and GPU columns, grouped categories, search, custom dark context menu and dialogs, keyboard navigation, and process actions. Private repository until launch.
+> Status: **public preview** — GPUI process table with live CPU, memory, disk, network, and GPU columns, grouped categories, search, custom dark context menu and dialogs, keyboard navigation, and process actions.
 
 ## Non-negotiables
 
@@ -49,7 +49,7 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
   - Executable version resources (`CompanyName`) for Publisher, cached per process/path
   - PDH counters for system disk, network link utilization, overall GPU, and per-PID GPU
   - `GetProcessIoCounters` deltas for per-process disk throughput
-  - ETW `Microsoft-Windows-Kernel-Network` real-time session for per-process network bytes
+  - ETW system TCP/IP network events for per-process network bytes
 - Headless collector check: `oxet-task-manager --dump`.
 
 ### Per-process network access
@@ -66,9 +66,21 @@ To turn on per-process Network in the normal app, choose **Network: activate** i
 
 - Multi-select in processes/Details; Startup apps, Users, and App history pages
 - Explicit Narrator/UI Automation validation pass
-- Installer, signing, auto-updates
+- Code signing and auto-updates
 - Bulk `NtQuerySystemInformation` sampling (the current collector opens processes individually)
 - Grouping is heuristic (same image name + windowed-app helpers), not Windows' exact AppUserModelID grouping
+
+## Install
+
+Download release assets from [GitHub Releases](https://github.com/Oxet-Team/oxet-task-manager/releases):
+
+- `OxetTaskManager-Setup-<version>-x64.exe` — per-machine installer (recommended). Installs under `Program Files`, adds Start Menu and optional desktop shortcuts, and requires one UAC approval.
+- `OxetTaskManager-<version>-x64-portable.zip` — portable executable, README, and license files. Extract and run `oxet-task-manager.exe`.
+- `SHA256SUMS.txt` — SHA-256 checksums for the release assets.
+
+Upgrades replace the installed files and preserve settings in `%LOCALAPPDATA%\Oxet\Task Manager`. The uninstaller restores Oxet's `taskmgr.exe` redirect only if it still points at the installed Oxet executable. User settings are kept on uninstall; delete `%LOCALAPPDATA%\Oxet\Task Manager` manually to remove them.
+
+Release builds are currently unsigned, so Windows SmartScreen may warn about downloaded binaries. Download releases only from the official repository and verify `SHA256SUMS.txt`.
 
 ## Build and run
 
@@ -92,6 +104,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+Build the installer and portable zip locally (requires Inno Setup 6):
+
+```powershell
+pwsh ./scripts/package.ps1
+```
+
+Outputs are written to `dist/`. Pushing a `v*` tag that matches the workspace version runs `.github/workflows/release.yml` and publishes a GitHub Release. Running the Release workflow manually builds and uploads the same assets as workflow artifacts without publishing a release.
+
 ## Workspace
 
 ```text
@@ -101,8 +121,10 @@ oxet-task-manager/
 │  ├─ tm-win/       # Windows data collection and action worker
 │  ├─ tm-ui/        # GPUI table, dialogs, menus, icons and keyboard UI
 │  └─ tm-app/       # executable, sampler thread, CLI modes
+├─ installer/       # Inno Setup installer definition
+├─ scripts/         # release packaging script
 ├─ docs/adr/        # architecture decisions
-└─ .github/         # CI
+└─ .github/         # CI and release workflows
 ```
 
 Data flow:
@@ -123,7 +145,7 @@ These are our own clearly stated definitions, not exact Windows Task Manager par
 - **CPU:** per-process CPU time delta divided by total system CPU capacity delta across all logical processors; header is system busy percentage.
 - **Memory:** private working set from PDH (`\Process(*)\Working Set - Private` mapped by `ID Process`), matching Windows Task Manager's Memory column. The header is `(physical total - available) / physical total`. Full working set and private commit remain available in `Copy details`. If PDH cannot supply a process's private working set, it falls back to `GetProcessMemoryInfo` working set.
 - **Disk:** per-process bytes read plus written per second (`GetProcessIoCounters` deltas). Header is `\PhysicalDisk(_Total)\% Disk Time` via PDH, capped at 100%.
-- **Network:** per-process TCP/UDP payload bytes from ETW (`Microsoft-Windows-Kernel-Network` events 10/11/26/27/42/43/58/59), excluding loopback, converted to Mbps. Header is the busiest adapter's link utilization from PDH (`Bytes Total/sec` vs `Current Bandwidth`).
+- **Network:** per-process TCP/UDP payload bytes from elevated ETW system TCP/IP events, excluding loopback, converted to Mbps. Header is the busiest adapter's link utilization from PDH (`Bytes Total/sec` vs `Current Bandwidth`).
 - **GPU:** per-process sum of `\GPU Engine(*)\Utilization Percentage` across engines for its PID, capped at 100%. Header is the busiest engine's summed utilization, capped at 100%. Missing counters show `—`.
 - **Efficiency mode:** `ProcessPowerThrottling` state has `PROCESS_POWER_THROTTLING_EXECUTION_SPEED`; blank otherwise.
 - **Publisher:** `CompanyName` from the executable's version resource; `—` when unavailable or access is denied.
