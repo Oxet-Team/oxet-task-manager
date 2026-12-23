@@ -44,24 +44,7 @@ pub fn execute(command: AppCommand) -> ActionResult {
             },
             "Task Manager integration updated.",
         ),
-        AppCommand::SignOut => sign_out(),
         AppCommand::RelaunchElevated => relaunch_elevated(),
-        AppCommand::GrantNetworkAccess => {
-            let arguments = match crate::current_user_account_name() {
-                Some(account) if !account.trim().is_empty() => {
-                    format!("--grant-network-access \"{}\"", account.trim())
-                }
-                _ => "--grant-network-access".to_string(),
-            };
-            let result = run_elevated_helper(
-                &arguments,
-                "Network access granted. Sign out and sign back in once.",
-            );
-            if result.ok {
-                crate::mark_network_access_granted();
-            }
-            result
-        }
     }
 }
 
@@ -207,17 +190,6 @@ fn stop_service(
             format!("Could not stop {label}: {}", action_error(&error))
         }
     })
-}
-
-fn sign_out() -> ActionResult {
-    match Command::new("shutdown.exe")
-        .arg("/l")
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-    {
-        Ok(_) => ActionResult::success("Signing out..."),
-        Err(error) => ActionResult::error(format!("Could not sign out: {error}")),
-    }
 }
 
 fn relaunch_elevated() -> ActionResult {

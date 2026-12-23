@@ -16,7 +16,7 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
 
 - GPUI 0.3 window (`tm-ui`) with live collector snapshots and a separate native action worker thread.
 - **Sidebar navigation:** Processes, Performance, Details, and Services views (collapses to an icon rail on narrow windows; Ctrl+1 / Ctrl+2 / Ctrl+3 / Ctrl+4 switch views). Settings opens from the bottom-left gear or Ctrl+, and is not a tab.
-- **Performance tab:** flat Task Manager-style layout with continuous 60-second line/area graphs and a dynamic resource list covering every physical disk, active network adapter, and hardware GPU plus CPU and Memory.
+- **Performance tab:** flat Task Manager-style layout with continuous 60-sample line/area graphs (60 seconds at the default `1s` refresh) and a dynamic resource list covering every physical disk, active network adapter, and hardware GPU plus CPU and Memory.
   - Each resource has its own tab: **CPU** (speed, base speed, sockets/cores/logical processors, virtualization, uptime, per-core graphs), **Memory** (usage graph, composition bar, cached/modified/standby/commit stats), **Disk N** (active-time + read/write graphs, model, type such as `SSD (NVMe)` / `HDD (SATA)`, letters, capacity, free space), **Network** (auto-scaled throughput graph, send/receive subgraphs, link speed, adapter description, status), **GPU N** (utilization + dedicated/shared memory graphs, adapter name, driver version).
   - Default network list mirrors Task Manager (active Ethernet/Wi-Fi adapters such as Realtek and VMware VMnet); **Show all adapters** in the header reveals disconnected/tunnel/virtual adapters (Wi-Fi, Bluetooth, Tailscale, Hyper-V, Wi-Fi Direct).
   - **Tab view / View all** toggle with adaptive flat grid; vertical list with mini sparklines on wide windows, horizontal tab strip when compact.
@@ -27,16 +27,16 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
 - Dense, virtualized process table modeled on modern Task Manager:
   - **Name**, **Status** (`Efficiency mode` when Windows EcoQoS is active), **Publisher**
   - **CPU %** with total CPU percentage in the column header
-  - **Memory** (working set) with total memory percentage in the header
+  - **Memory** (private working set) with total memory percentage in the header
   - **Disk** throughput with system disk-active percentage in the header
   - **Network** Mbps with busiest-adapter link percentage in the header
   - **GPU %** with overall GPU percentage in the header
-- Clickable column headers for sorting; the table updates once per second. Tables scroll vertically with the wheel, and horizontally with `Shift`+wheel or a horizontal trackpad gesture; vertical and horizontal scrolling never move together.
+- Clickable column headers for sorting; the table updates at the selected refresh interval (`1s` / `2s` / `5s`, default `1s`). Tables scroll vertically with the wheel, and horizontally with `Shift`+wheel or a horizontal trackpad gesture; vertical and horizontal scrolling never move together.
 - No title banner, summary cards, or footer chrome — the toolbar and table fill the window.
 - **Processes toolbar:** title, search box (`name`, `publisher`, or PID, with clear button), **Run new task**, **End task**, **Efficiency mode**, and **Pause/Resume** actions.
 - **Keyboard:** Arrow keys select rows (Home/End/PageUp/PageDown jump), Enter expands a group, Delete opens End task, Ctrl+F focuses search, Ctrl+C copies selected details, Escape clears or closes.
 - **Persistence:** window size/position/maximized state, sort column/direction, column widths, view, theme, settings, Performance resource/layout, and Details sorting restore from `%LOCALAPPDATA%\Oxet\Task Manager\ui-state.json`. Second instances focus the running window; saved windows restore on their previous monitor.
-- **Grouped categories:** `Apps (N)`, `Background processes (N)`, and `Windows processes (N)` sections. Same-name children (for example Firefox helpers) and helpers launched by a windowed app (for example Discord helpers) collapse under their app row with an aggregate resource row; child rows indent underneath. Children of Explorer are deliberately not absorbed into Explorer.
+- **Grouped categories:** `Apps (N)`, `Background processes (N)`, and `Windows processes (N)` sections. Packaged apps group processes that share an AppUserModelID under the app row; classic apps group same-executable-name descendants only. Different-name helpers stay separate `Background processes` or `Windows processes` rows; child rows indent underneath and the group row shows an aggregate. Children of Explorer are deliberately not absorbed into Explorer.
 - **Selection and expansion:** click a row to select it; click the `▾`/`▸` area (or double-click / press Space/Enter on a group row) to expand or collapse it. Category headers are not selectable.
 - **Context menu:** custom dark menu with Expand/Collapse, End task, End process tree, Efficiency mode / Turn off efficiency mode, Details, Open file location, and Copy details. Actions resolve the target by PID + creation time, never by row index.
 - **End task flow:** custom dark confirmation dialog; revalidates PID + creation time before terminating; blocks PID 0/4, self, and processes Windows marks critical; reports access-denied errors without auto-elevating. End process tree includes descendants found in the live snapshot.
@@ -68,7 +68,7 @@ To turn on per-process Network in the normal app, choose **Network: activate** i
 - Explicit Narrator/UI Automation validation pass
 - Code signing and auto-updates
 - Bulk `NtQuerySystemInformation` sampling (the current collector opens processes individually)
-- Grouping is heuristic (same image name + windowed-app helpers), not Windows' exact AppUserModelID grouping
+- Grouping is best-effort: packaged apps group by shared AppUserModelID, and classic apps group same-executable-name descendants. Different-name helpers stay separate, and grouping may still differ from Windows Task Manager
 
 ## Install
 
@@ -110,7 +110,7 @@ Build the installer and portable zip locally (requires Inno Setup 6):
 pwsh ./scripts/package.ps1
 ```
 
-Outputs are written to `dist/`. Pushing a `v*` tag that matches the workspace version runs `.github/workflows/release.yml` and publishes a GitHub Release. Running the Release workflow manually builds and uploads the same assets as workflow artifacts without publishing a release.
+Outputs are written to `dist/`. Pushing a `v*` tag that matches the workspace version runs `.github/workflows/release.yml` and publishes a GitHub Release. Running the Release workflow manually from a branch builds and uploads the same assets as workflow artifacts without publishing a release; a manual dispatch from a release tag publishes the release.
 
 ## Workspace
 
@@ -134,7 +134,7 @@ tm-win collector → tm-core RateTracker → bounded snapshot channel → tm-ui 
 ```
 
 - The UI thread never calls Win32 process APIs.
-- The sampler thread produces snapshots once per second.
+- The sampler thread produces snapshots at the selected refresh interval (default once per second).
 - `RateTracker` keys processes by `(PID, creation_time)`, so PID reuse cannot inherit CPU history.
 - Process CPU is normalized across all logical processors (`delta_process / delta_system_capacity`).
 
@@ -150,7 +150,7 @@ These are our own clearly stated definitions, not exact Windows Task Manager par
 - **Efficiency mode:** `ProcessPowerThrottling` state has `PROCESS_POWER_THROTTLING_EXECUTION_SPEED`; blank otherwise.
 - **Publisher:** `CompanyName` from the executable's version resource; `—` when unavailable or access is denied.
 
-Processes that cannot be opened are still listed, with zero counters and no publisher. CPU sampling currently opens each process every second; bulk collection via `NtQuerySystemInformation` is a planned optimization.
+Processes that cannot be opened are still listed, with zero counters and no publisher. CPU sampling currently opens each process on every refresh (default once per second); bulk collection via `NtQuerySystemInformation` is a planned optimization.
 
 ## Initial resource targets
 
@@ -170,12 +170,12 @@ These targets are calibrated after the first measurements and are enforced durin
 
 ## Roadmap
 
-- **M0 — Foundation:** repo, CI, WGPUI window, collector, process table, baseline metrics.
-- **M1 — Vertical slice:** table with full metric columns, categories/groups, selection, search, toolbar actions, context menu, safe end-task flow, and Efficiency mode toggle (done); icons, explicit elevation flow for network, pause when minimized.
-- **M2 — V1 feature complete:** settings, UIA/Narrator validation passes, accuracy tests, idle CPU/VM/low-end hardware baselines, private-working-set Memory column.
-- **M3 — Beta:** hardening, soak tests, installer, signing, update manifest, docs.
+- **M0 — Foundation (done):** repo, CI, GPUI 0.3 window, collector, process table, baseline metrics.
+- **M1 — Vertical slice (in progress):** table with full metric columns, categories/groups, selection, search, toolbar actions, context menu, safe end-task flow, Efficiency mode toggle, icons, and explicit elevation flow for network (done); pause when minimized remains.
+- **M2 — V1 feature complete (in progress):** settings and private-working-set Memory column (done); accuracy tests, UIA/Narrator validation passes, and idle CPU/VM/low-end hardware baselines remain.
+- **M3 — Beta (in progress):** installer and docs (done); hardening, soak tests, signing, and update manifest remain.
 
-See [`docs/adr/0001-native-ui-and-collector.md`](docs/adr/0001-native-ui-and-collector.md) for the architecture decision.
+See [`docs/adr/0003-gpui-ui.md`](docs/adr/0003-gpui-ui.md) for the current architecture decision.
 
 ## License
 

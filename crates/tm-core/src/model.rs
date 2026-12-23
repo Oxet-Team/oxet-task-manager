@@ -167,7 +167,6 @@ pub enum NetworkAccess {
     #[default]
     Unavailable,
     NeedsSetup,
-    SignOutRequired,
     Ready,
     Active,
 }
@@ -177,7 +176,6 @@ impl NetworkAccess {
         match self {
             Self::Unavailable => "Unavailable",
             Self::NeedsSetup => "Needs administrator access",
-            Self::SignOutRequired => "Sign out required",
             Self::Ready => "Ready",
             Self::Active => "Active",
         }

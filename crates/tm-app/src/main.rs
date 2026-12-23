@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -13,20 +15,21 @@ fn main() -> ExitCode {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        Some("--dump") => match dump_snapshot() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("Oxet Task Manager: {error}");
-                ExitCode::FAILURE
+        Some("--dump") => {
+            attach_parent_console();
+            match dump_snapshot() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("Oxet Task Manager: {error}");
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
         Some("--help" | "-h") => {
+            attach_parent_console();
             print_help();
             ExitCode::SUCCESS
         }
-        Some("--grant-network-access") => helper_mode(tm_win::grant_network_access_for(
-            args.get(1).map(String::as_str),
-        )),
         Some("--relaunch-elevated") => {
             relaunch_helper(args.get(1).and_then(|value| value.parse::<u32>().ok()))
         }
@@ -45,6 +48,7 @@ fn main() -> ExitCode {
         // image path appended. Ignore that path and start the normal UI.
         Some("--replace-task-manager") => run_gui(),
         Some(other) => {
+            attach_parent_console();
             eprintln!("Unknown argument: {other}\n");
             print_help();
             ExitCode::FAILURE
@@ -52,6 +56,59 @@ fn main() -> ExitCode {
         None => run_gui(),
     }
 }
+
+#[cfg(all(windows, not(debug_assertions)))]
+fn attach_parent_console() {
+    use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_TYPE_UNKNOWN, GetFileType, OPEN_EXISTING,
+    };
+    use windows::Win32::System::Console::{
+        AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+    };
+    use windows::core::PCWSTR;
+
+    // Release builds use the Windows GUI subsystem so launching the app does
+    // not allocate a console window. CLI modes attach to the parent terminal
+    // when one exists.
+    // SAFETY: AttachConsole takes no pointers; failure means there is no
+    // parent console, as when launched from Explorer.
+    if unsafe { AttachConsole(u32::MAX) }.is_err() {
+        return;
+    }
+
+    for std_handle in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // Keep inherited handles for redirected output and pipes.
+        // SAFETY: GetStdHandle and GetFileType take no pointers.
+        let usable = unsafe { GetStdHandle(std_handle) }
+            .is_ok_and(|handle| unsafe { GetFileType(handle) } != FILE_TYPE_UNKNOWN);
+        if usable {
+            continue;
+        }
+        let name: Vec<u16> = "CONOUT$\0".encode_utf16().collect();
+        // SAFETY: `name` is NUL-terminated; null security attributes and
+        // template handle are valid when opening the console output device.
+        let Ok(console) = (unsafe {
+            CreateFileW(
+                PCWSTR(name.as_ptr()),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_MODE(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0),
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+        }) else {
+            continue;
+        };
+        // SAFETY: `console` is a valid handle returned by CreateFileW.
+        let _ = unsafe { SetStdHandle(std_handle, console) };
+    }
+}
+
+#[cfg(not(all(windows, not(debug_assertions))))]
+fn attach_parent_console() {}
 
 fn helper_mode(result: ActionResult) -> ExitCode {
     tm_win::write_integration_result(&result);

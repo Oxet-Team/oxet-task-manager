@@ -2594,15 +2594,12 @@ impl Render for SpikeApp {
         };
         if network_inactive {
             let label = match network_access {
-                NetworkAccess::NeedsSetup | NetworkAccess::SignOutRequired => "Network: activate",
+                NetworkAccess::NeedsSetup => "Network: activate",
                 NetworkAccess::Ready => "Network: error",
                 NetworkAccess::Unavailable => "Network unavailable",
                 _ => "Network data",
             };
-            let open_activation_modal = matches!(
-                network_access,
-                NetworkAccess::NeedsSetup | NetworkAccess::SignOutRequired
-            );
+            let open_activation_modal = matches!(network_access, NetworkAccess::NeedsSetup);
             buttons = buttons.child(flat_action_button(
                 "tm-network-setup",
                 label,
@@ -4546,8 +4543,8 @@ fn resource_stats(
             stats.push(("Adapter".into(), gpu.name.clone()));
         }
     }
-    stats.push(("Peak (60 s)".into(), peak_text));
-    stats.push(("Average (60 s)".into(), average_text));
+    stats.push(("Peak (60 samples)".into(), peak_text));
+    stats.push(("Average (60 samples)".into(), average_text));
     stats
 }
 
@@ -5046,7 +5043,7 @@ fn performance_view(
                 .child(div().text_xs().text_color(rgb(DIM)).child(if paused {
                     "Paused — history frozen"
                 } else {
-                    "Live system activity · 60 second history"
+                    "Live system activity · 60-sample history"
                 })),
         )
         .child(controls);
@@ -6123,7 +6120,7 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
     }
 
     let network_control: AnyElement = match integration.network_access {
-        NetworkAccess::NeedsSetup | NetworkAccess::SignOutRequired => flat_action_button(
+        NetworkAccess::NeedsSetup => flat_action_button(
             "settings-network-admin-setup",
             "Restart as administrator",
             true,
@@ -6186,7 +6183,7 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
             .into_any_element(),
     };
     let network_description = match integration.network_access {
-        NetworkAccess::NeedsSetup | NetworkAccess::SignOutRequired => {
+        NetworkAccess::NeedsSetup => {
             "Per-process Network cells need Windows ETW access. Windows grants this provider only to administrators, so restart Oxet as administrator. No sign-out is needed."
         }
         NetworkAccess::Active => {

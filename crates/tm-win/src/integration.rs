@@ -7,23 +7,16 @@ use std::path::{Path, PathBuf};
 
 use tm_core::{ActionResult, IntegrationStatus, NetworkAccess, TaskManagerIntegration};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WIN32_ERROR};
-use windows::Win32::NetworkManagement::NetManagement::{
-    LOCALGROUP_MEMBERS_INFO_3, NetLocalGroupAddMembers,
-};
-use windows::Win32::Security::{
-    CreateWellKnownSid, GetTokenInformation, LookupAccountSidW, PSID, TOKEN_ELEVATION, TOKEN_QUERY,
-    TOKEN_USER, TokenElevation, TokenUser, WinBuiltinPerfLoggingUsersSid,
-};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::PCWSTR;
 
 const ERROR_SUCCESS: u32 = 0;
 const ERROR_ACCESS_DENIED: u32 = 5;
-const ERROR_MEMBER_IN_GROUP: u32 = 1320;
 const TASKMGR_IFEO_KEY: &str =
     r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\taskmgr.exe";
 const DEBUGGER_VALUE: &str = "Debugger";
@@ -68,54 +61,6 @@ fn process_is_elevated() -> bool {
     };
     let _ = unsafe { CloseHandle(token) };
     result.is_ok() && elevation.TokenIsElevated != 0
-}
-
-/// Add the current account to the local Performance Log Users group. This is
-/// called by an elevated helper and takes effect after the next sign-in.
-pub fn grant_network_access() -> ActionResult {
-    grant_network_access_for(None)
-}
-
-/// Add a specific account (usually passed by the non-elevated UI) or the
-/// current account to the local Performance Log Users group.
-pub fn grant_network_access_for(account: Option<&str>) -> ActionResult {
-    let account = match account.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(account) => account.to_string(),
-        None => match current_user_account() {
-            Some(account) => account,
-            None => return ActionResult::error("Could not resolve the current Windows account."),
-        },
-    };
-    let Some(group_name) = performance_log_users_group_name() else {
-        return ActionResult::error("Could not resolve the Performance Log Users group.");
-    };
-
-    let mut account_wide: Vec<u16> = account.encode_utf16().chain(std::iter::once(0)).collect();
-    let info = LOCALGROUP_MEMBERS_INFO_3 {
-        lgrmi3_domainandname: PWSTR(account_wide.as_mut_ptr()),
-    };
-    // SAFETY: `group_name` and `account_wide` are NUL-terminated wide strings
-    // that live for the duration of the call.
-    let status = unsafe {
-        NetLocalGroupAddMembers(
-            PCWSTR::null(),
-            PCWSTR(group_name.as_ptr()),
-            3,
-            &info as *const LOCALGROUP_MEMBERS_INFO_3 as *const u8,
-            1,
-        )
-    };
-    if status == ERROR_SUCCESS || status == ERROR_MEMBER_IN_GROUP {
-        ActionResult::success(
-            "Per-process network access granted. Sign out and sign back in once to activate it.",
-        )
-    } else if status == ERROR_ACCESS_DENIED {
-        ActionResult::error("Administrator access is required to grant network access.")
-    } else {
-        ActionResult::error(format!(
-            "Could not add {account} to Performance Log Users (error {status})."
-        ))
-    }
 }
 
 pub fn task_manager_status() -> TaskManagerIntegration {
@@ -331,152 +276,9 @@ fn registry_error(action: &str, status: WIN32_ERROR) -> ActionResult {
     }
 }
 
-fn performance_log_users_group_name() -> Option<Vec<u16>> {
-    let sid = well_known_performance_log_users_sid()?;
-    let (name, _) = lookup_sid(PSID(sid.0.as_ptr() as *mut c_void))?;
-    Some(wide_string(&name))
-}
-
-fn well_known_performance_log_users_sid() -> Option<SidBuffer> {
-    let mut buffer = SidBuffer([0u8; 68]);
-    let mut size = buffer.0.len() as u32;
-    // SAFETY: `buffer` has room for any well-known SID.
-    unsafe {
-        CreateWellKnownSid(
-            WinBuiltinPerfLoggingUsersSid,
-            None,
-            Some(PSID(buffer.0.as_mut_ptr() as *mut c_void)),
-            &mut size,
-        )
-    }
-    .ok()?;
-    Some(buffer)
-}
-
-struct SidBuffer([u8; 68]);
-
-struct CurrentUserSid {
-    sid: PSID,
-    token_buffer: Vec<u8>,
-    _token: HANDLE,
-}
-
-fn current_user_sid() -> Option<CurrentUserSid> {
-    let mut token = HANDLE::default();
-    // SAFETY: token is a valid out pointer; the returned handle is closed by
-    // CurrentUserSid::drop.
-    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.ok()?;
-    let mut needed = 0u32;
-    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
-    if needed == 0 {
-        unsafe {
-            let _ = CloseHandle(token);
-        }
-        return None;
-    }
-    let mut buffer = vec![0u8; needed as usize];
-    // SAFETY: buffer is large enough for TOKEN_USER and its SID.
-    unsafe {
-        GetTokenInformation(
-            token,
-            TokenUser,
-            Some(buffer.as_mut_ptr() as *mut c_void),
-            needed,
-            &mut needed,
-        )
-    }
-    .ok()?;
-    if buffer.len() < size_of::<TOKEN_USER>() {
-        unsafe {
-            let _ = CloseHandle(token);
-        }
-        return None;
-    }
-    // SAFETY: GetTokenInformation initialized TOKEN_USER at the start.
-    let token_user = unsafe { std::ptr::read_unaligned(buffer.as_ptr() as *const TOKEN_USER) };
-    Some(CurrentUserSid {
-        sid: token_user.User.Sid,
-        token_buffer: buffer,
-        _token: token,
-    })
-}
-
-impl Drop for CurrentUserSid {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self._token);
-        }
-    }
-}
-
-/// Account name of the process owner, used when the UI launches an elevated
-/// helper under a different administrator account.
-pub fn current_user_account_name() -> Option<String> {
-    current_user_account()
-}
-
-fn current_user_account() -> Option<String> {
-    let user = current_user_sid()?;
-    let (name, domain) = lookup_sid(user.sid)?;
-    let _keep_alive = &user.token_buffer;
-    if domain.is_empty() {
-        Some(name)
-    } else {
-        Some(format!("{domain}\\{name}"))
-    }
-}
-
-fn lookup_sid(sid: PSID) -> Option<(String, String)> {
-    let mut name_len = 0u32;
-    let mut domain_len = 0u32;
-    let mut use_type = Default::default();
-    let _ = unsafe {
-        LookupAccountSidW(
-            PCWSTR::null(),
-            sid,
-            None,
-            &mut name_len,
-            None,
-            &mut domain_len,
-            &mut use_type,
-        )
-    };
-    if name_len == 0 {
-        return None;
-    }
-    let mut name = vec![0u16; name_len as usize];
-    let mut domain = vec![0u16; domain_len.max(1) as usize];
-    // SAFETY: Buffers match the lengths returned by the first call.
-    unsafe {
-        LookupAccountSidW(
-            PCWSTR::null(),
-            sid,
-            Some(PWSTR(name.as_mut_ptr())),
-            &mut name_len,
-            Some(PWSTR(domain.as_mut_ptr())),
-            &mut domain_len,
-            &mut use_type,
-        )
-    }
-    .ok()?;
-    let name_len = (name_len as usize).min(name.len());
-    let domain_len = (domain_len as usize).min(domain.len());
-    let name = String::from_utf16_lossy(&name[..name_len])
-        .trim_end_matches('\0')
-        .to_string();
-    let domain = String::from_utf16_lossy(&domain[..domain_len])
-        .trim_end_matches('\0')
-        .to_string();
-    (!name.is_empty()).then_some((name, domain))
-}
-
 fn data_dir() -> Option<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA")?;
     Some(PathBuf::from(local).join("Oxet").join("Task Manager"))
-}
-
-fn marker_path() -> Option<PathBuf> {
-    data_dir().map(|dir| dir.join("network-access-granted"))
 }
 
 /// Path used by elevated helper processes to return a user-facing result.
@@ -511,17 +313,6 @@ pub fn read_integration_result() -> Option<ActionResult> {
         message,
         relaunching: false,
     })
-}
-
-/// Record that an elevated helper granted access. This runs in the original
-/// user's process so the marker lands in that user's profile.
-pub fn mark_network_access_granted() {
-    if let Some(path) = marker_path() {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(path, b"1");
-    }
 }
 
 fn wide_string(value: &str) -> Vec<u16> {

@@ -47,8 +47,6 @@ pub enum AppCommand {
     SetTaskManagerReplacement {
         enabled: bool,
     },
-    GrantNetworkAccess,
-    SignOut,
     RelaunchElevated,
 }
 

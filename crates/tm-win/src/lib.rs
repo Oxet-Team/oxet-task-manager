@@ -28,8 +28,7 @@ pub use actions::{execute, wait_for_process_exit};
 pub use collector::{CollectError, Collection, WindowsCollector};
 #[cfg(windows)]
 pub use integration::{
-    clear_integration_result, current_user_account_name, grant_network_access,
-    grant_network_access_for, integration_status, mark_network_access_granted,
-    read_integration_result, remove_task_manager_replacement_for_current_exe,
-    set_task_manager_replacement, write_integration_result,
+    clear_integration_result, integration_status, read_integration_result,
+    remove_task_manager_replacement_for_current_exe, set_task_manager_replacement,
+    write_integration_result,
 };

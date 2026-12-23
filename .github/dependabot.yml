@@ -1,8 +1,8 @@
 version: 2
 updates:
-  # Rust dependency updates are reviewed manually for now. WGPUI is pinned,
-  # the windows crate must stay on WGPUI's 0.62.x line, and a grouped update
-  # over the ~700-crate transitive graph is too broad to review automatically.
+  # Rust dependency updates are reviewed manually for now. GPUI and its
+  # platform crate are pinned to exact versions, and a grouped update over the
+  # large transitive graph is too broad to review automatically.
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
