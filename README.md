@@ -2,7 +2,7 @@
 
 A fast Windows process monitor built in Rust with a GPUI interface and native Win32 collectors.
 
-> Status: **public preview** — GPUI process table with live CPU, memory, disk, network, and GPU columns, grouped categories, search, custom dark context menu and dialogs, keyboard navigation, and process actions.
+> Status: **public preview** — GPUI process table with live CPU, RAM, disk, network, and GPU columns, grouped categories, search, custom dark context menu and dialogs, keyboard navigation, and process actions.
 
 ## Non-negotiables
 
@@ -16,18 +16,18 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
 
 - GPUI 0.3 window (`tm-ui`) with live collector snapshots and a separate native action worker thread.
 - **Sidebar navigation:** Processes, Performance, Details, and Services views (collapses to an icon rail on narrow windows; Ctrl+1 / Ctrl+2 / Ctrl+3 / Ctrl+4 switch views). Settings opens from the bottom-left gear or Ctrl+, and is not a tab.
-- **Performance tab:** flat Task Manager-style layout with continuous 60-sample line/area graphs (60 seconds at the default `1s` refresh) and a dynamic resource list covering every physical disk, active network adapter, and hardware GPU plus CPU and Memory.
-  - Each resource has its own tab: **CPU** (speed, base speed, sockets/cores/logical processors, virtualization, uptime, per-core graphs), **Memory** (usage graph, composition bar, cached/modified/standby/commit stats), **Disk N** (active-time + read/write graphs, model, type such as `SSD (NVMe)` / `HDD (SATA)`, letters, capacity, free space), **Network** (auto-scaled throughput graph, send/receive subgraphs, link speed, adapter description, status), **GPU N** (utilization + dedicated/shared memory graphs, adapter name, driver version).
+- **Performance tab:** flat Task Manager-style layout with continuous 60-sample line/area graphs (60 seconds at the default `1s` refresh) and a dynamic resource list covering every physical disk, active network adapter, and hardware GPU plus CPU and RAM.
+  - Each resource has its own tab: **CPU** (speed, base speed, sockets/cores/logical processors, virtualization, uptime, per-core graphs), **RAM** (usage graph, composition bar, cached/modified/standby/commit stats), **Disk N** (active-time + read/write graphs, model, type such as `SSD (NVMe)` / `HDD (SATA)`, letters, capacity, free space), **Network** (auto-scaled throughput graph, send/receive subgraphs, link speed, adapter description, status), **GPU N** (utilization + dedicated/shared RAM graphs, adapter name, driver version).
   - Default network list mirrors Task Manager (active Ethernet/Wi-Fi adapters such as Realtek and VMware VMnet); **Show all adapters** in the header reveals disconnected/tunnel/virtual adapters (Wi-Fi, Bluetooth, Tailscale, Hyper-V, Wi-Fi Direct).
   - **Tab view / View all** toggle with adaptive flat grid; vertical list with mini sparklines on wide windows, horizontal tab strip when compact.
   - Selected resource, View all mode, and Show all adapters persist. Keyboard: `[`/`]`, Up/Down, number keys, `V`, `A`, Pause/Resume.
-- **Details tab:** flat sortable/searchable process table with Name, PID, Status, User name, CPU, Memory, Commit size, Paged pool, NP pool, Priority, CPU time, Threads, Handles, Platform, Architecture, Start time, Path, and Command line. Right-click actions reuse End task, End process tree, Efficiency mode, Details, Open file location, and Copy details. Protected processes show `-` for unavailable fields.
+- **Details tab:** flat sortable/searchable process table with Name, PID, Status, User name, CPU, RAM, Commit size, Paged pool, NP pool, Priority, CPU time, Threads, Handles, Platform, Architecture, Start time, Path, and Command line. Right-click actions reuse End task, End process tree, Efficiency mode, Details, Open file location, and Copy details. Protected processes show `-` for unavailable fields.
 - **Services tab:** SCM service table with Name, PID, Description, Status, and Group, live state polling, search, **Start**, **Stop**, **Restart**, and **Open Services**. Stop/Restart confirm first; access-denied errors are reported without auto-elevation or force-stopping dependencies.
 - **Settings:** flat rows opened from the bottom-left gear. Includes **Theme** (Dark / Light / System, following Windows appearance), restart-as-administrator for per-process network access, Windows Task Manager replacement, refresh interval (`1s` / `2s` / `5s`), confirm-before-ending tasks, restore last page/window, reset layout, reset all settings, and About.
 - Dense, virtualized process table modeled on modern Task Manager:
   - **Name**, **Status** (`Efficiency mode` when Windows EcoQoS is active), **Publisher**
   - **CPU %** with total CPU percentage in the column header
-  - **Memory** (private working set) with total memory percentage in the header
+  - **RAM** (private working set) with total RAM percentage in the header
   - **Disk** throughput with system disk-active percentage in the header
   - **Network** Mbps with busiest-adapter link percentage in the header
   - **GPU %** with overall GPU percentage in the header
@@ -143,7 +143,7 @@ tm-win collector → tm-core RateTracker → bounded snapshot channel → tm-ui 
 These are our own clearly stated definitions, not exact Windows Task Manager parity:
 
 - **CPU:** per-process CPU time delta divided by total system CPU capacity delta across all logical processors; header is system busy percentage.
-- **Memory:** private working set from PDH (`\Process(*)\Working Set - Private` mapped by `ID Process`), matching Windows Task Manager's Memory column. The header is `(physical total - available) / physical total`. Full working set and private commit remain available in `Copy details`. If PDH cannot supply a process's private working set, it falls back to `GetProcessMemoryInfo` working set.
+- **RAM:** private working set from PDH (`\Process(*)\Working Set - Private` mapped by `ID Process`), matching Windows Task Manager's Memory column. The header is `(physical total - available) / physical total`. Full working set and private commit remain available in `Copy details`. If PDH cannot supply a process's private working set, it falls back to `GetProcessMemoryInfo` working set.
 - **Disk:** per-process bytes read plus written per second (`GetProcessIoCounters` deltas). Header is `\PhysicalDisk(_Total)\% Disk Time` via PDH, capped at 100%.
 - **Network:** per-process TCP/UDP payload bytes from elevated ETW system TCP/IP events, excluding loopback, converted to Mbps. Header is the busiest adapter's link utilization from PDH (`Bytes Total/sec` vs `Current Bandwidth`).
 - **GPU:** per-process sum of `\GPU Engine(*)\Utilization Percentage` across engines for its PID, capped at 100%. Header is the busiest engine's summed utilization, capped at 100%. Missing counters show `—`.
