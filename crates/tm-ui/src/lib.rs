@@ -1,6 +1,7 @@
 //! GPUI presentation layer for Oxet Task Manager.
 
 mod layout_store;
+mod process_parts;
 mod process_table;
 mod theme;
 
@@ -23,6 +24,9 @@ use gpui::{
 };
 use gpui_platform::application;
 use layout_store::{LayoutStore, LegacyTable, SwitcherPosition};
+use process_parts::{
+    render_menu, render_toolbar, shortcut_hints, shortcut_view, tab_view, view_after_layout_change,
+};
 use process_table::{
     CellContext, ResizeDrag, column_widths, heat_hex, lead_column, metric_cell, process_sort,
     render_cell, render_header,
@@ -30,7 +34,7 @@ use process_table::{
 use serde::{Deserialize, Serialize};
 use theme::{rgb, rgba, set_light_theme};
 use tm_core::{
-    ActionResult, AppCommand, DataNeeds, DiskDeviceSnapshot, EndPrompt, GpuDeviceSnapshot,
+    ActionResult, AppCommand, Area, DataNeeds, DiskDeviceSnapshot, EndPrompt, GpuDeviceSnapshot,
     LayoutSet, NetworkAccess, NetworkDeviceSnapshot, ProcessCategory, ProcessKey, ProcessSnapshot,
     ProcessTarget, ServiceAction, ServiceSnapshot, ServiceState, Snapshot, SystemSnapshot,
     TaskManagerIntegration, build_process_groups, end_task_prompt, filter_processes, format_bytes,
@@ -911,8 +915,16 @@ impl UiPrefs {
     }
 }
 
+/// Which table a process menu was opened from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuSource {
+    Processes,
+    Details,
+}
+
 #[derive(Clone)]
 struct MenuState {
+    source: MenuSource,
     x: Pixels,
     y: Pixels,
     group_root: ProcessKey,
@@ -1074,11 +1086,6 @@ impl SpikeApp {
         })
         .detach();
 
-        let view = if preferences.restore_last_page {
-            View::from_pref(preferences.view).unwrap_or(View::Processes)
-        } else {
-            View::Processes
-        };
         let selected_resource = ResourceKey::from_pref(&preferences.perf_resource);
         let perf_view_all = preferences.perf_view_all;
         let show_all_adapters = preferences.show_all_adapters;
@@ -1097,6 +1104,12 @@ impl SpikeApp {
             &preferences.legacy_table(),
         );
         let switcher = SwitcherPosition::from_pref(&preferences.switcher);
+        let last_view = if preferences.restore_last_page {
+            View::from_pref(preferences.view).unwrap_or(View::Processes)
+        } else {
+            View::Processes
+        };
+        let view = view_after_layout_change(last_view, &loaded.set.active().content);
         let this_later = cx.weak_entity();
         cx.on_app_quit(|this, _| {
             // Changes made just before closing are still waiting for the timer.
@@ -1308,9 +1321,18 @@ impl SpikeApp {
     /// Change layouts, then redraw and save.
     fn update_layouts(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut LayoutSet)) {
         change(&mut self.layouts);
-        self.rebuild_rows();
+        self.after_layout_change();
         self.persist_preferences(cx);
         cx.notify();
+    }
+
+    fn after_layout_change(&mut self) {
+        let view = view_after_layout_change(self.view, &self.layouts.active().content);
+        if self.view != view {
+            self.view = view;
+            self.menu = None;
+        }
+        self.rebuild_rows();
     }
 
     /// Write settings and layouts without waiting for the timer.
@@ -1546,6 +1568,7 @@ impl SpikeApp {
 
     fn reset_layout(&mut self, cx: &mut Context<Self>) {
         self.layouts.reset_active();
+        self.after_layout_change();
         self.details_sort_column = DetailsColumn::Name;
         self.details_sort_descending = false;
         self.rebuild_rows();
@@ -1574,7 +1597,7 @@ impl SpikeApp {
         self.perf_view_all = false;
         self.show_all_adapters = false;
         self.view = View::Processes;
-        self.rebuild_rows();
+        self.after_layout_change();
         self.persist_preferences(cx);
         self.show_notice(true, "Settings reset to defaults.", cx);
         cx.notify();
@@ -1613,6 +1636,7 @@ impl SpikeApp {
         let details = process_details(&data.process);
         let tree_targets = self.tree_targets_for(data);
         self.menu = Some(MenuState {
+            source: MenuSource::Processes,
             x,
             y,
             group_root: data.group_root,
@@ -2029,6 +2053,7 @@ impl SpikeApp {
         }];
         let tree_targets = self.tree_targets_for_process(&process);
         self.menu = Some(MenuState {
+            source: MenuSource::Details,
             x,
             y,
             group_root: process.key,
@@ -2179,20 +2204,10 @@ impl SpikeApp {
             return;
         }
 
-        if control && key == "1" {
-            self.set_view(View::Processes, window, cx);
-            return;
-        }
-        if control && key == "2" {
-            self.set_view(View::Performance, window, cx);
-            return;
-        }
-        if control && key == "3" {
-            self.set_view(View::Details, window, cx);
-            return;
-        }
-        if control && key == "4" {
-            self.set_view(View::Services, window, cx);
+        if control && let Ok(number) = key.parse::<usize>() {
+            if let Some(view) = shortcut_view(number, &self.layouts.active().content) {
+                self.set_view(view, window, cx);
+            }
             return;
         }
         if control && key == "," {
@@ -2404,7 +2419,6 @@ impl Render for SpikeApp {
             .as_ref()
             .map_or(DataNeeds::NONE, |snapshot| snapshot.collected);
 
-        let has_selection = self.selected_row().is_some();
         let entity = cx.entity();
         let row_count = self.rows.len();
         let total_memory = self
@@ -2413,184 +2427,11 @@ impl Render for SpikeApp {
             .map(|s| s.system.physical_total_bytes)
             .unwrap_or(0);
         let focus = self.focus.clone();
-        let search_focused = self.query_focused;
         let modal_state = self.modal.clone();
         let query_empty = self.query.is_empty();
         let list_scroll = self.list_scroll.clone();
 
-        let title = div()
-            .text_2xl()
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .child("Processes");
-        let search_text = if query_empty {
-            "Type a name, publisher, or PID to search".to_string()
-        } else {
-            format!("{}{}", self.query, if search_focused { "|" } else { "" })
-        };
-        let mut search = div()
-            .id("tm-search")
-            .flex()
-            .flex_row()
-            .items_center()
-            .h(px(32.0))
-            .pl(px(12.0))
-            .pr(px(6.0))
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(if search_focused { 0x4c7fb8 } else { 0x383838 }))
-            .bg(rgb(0x282828))
-            .text_color(rgb(if query_empty { DIM } else { TEXT }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.query_focused = true;
-                    window.focus(&this.focus, cx);
-                    cx.notify();
-                }),
-            )
-            .child(div().flex_1().min_w(px(0.0)).truncate().child(search_text));
-        if !query_empty {
-            search = search.child(
-                div()
-                    .id("tm-search-clear")
-                    .ml(px(4.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(22.0))
-                    .h(px(22.0))
-                    .rounded_sm()
-                    .text_color(rgb(MUTED))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x3a3a3a)).text_color(rgb(TEXT)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.query.clear();
-                            this.query_focused = true;
-                            this.rebuild_rows();
-                            window.focus(&this.focus, cx);
-                            cx.notify();
-                        }),
-                    )
-                    .child("×"),
-            );
-        }
-
-        let mut buttons = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .child(toolbar_button(
-                "tm-run",
-                "\u{E710}",
-                "Run new task",
-                true,
-                cx.listener(|this, _, window, cx| this.open_run_dialog(window, cx)),
-            ))
-            .child(toolbar_button(
-                "tm-end",
-                "\u{E733}",
-                "End task",
-                has_selection,
-                cx.listener(|this, _, window, cx| this.request_end_selected(window, cx)),
-            ))
-            .child(toolbar_button(
-                "tm-eff",
-                "\u{F1E8}",
-                "Efficiency mode",
-                has_selection,
-                cx.listener(|this, _, _, cx| this.toggle_selected_efficiency(cx)),
-            ))
-            .child(toolbar_button(
-                "tm-pause",
-                if self.paused { "\u{E768}" } else { "\u{E769}" },
-                if self.paused { "Resume" } else { "Pause" },
-                true,
-                cx.listener(|this, _, _, cx| {
-                    this.paused = !this.paused;
-                    cx.notify();
-                }),
-            ));
-        let (network_access, network_error) = self
-            .snapshot
-            .as_ref()
-            .map(|snapshot| {
-                (
-                    snapshot.system.integration.network_access,
-                    snapshot.system.integration.network_error_code,
-                )
-            })
-            .unwrap_or((NetworkAccess::Unavailable, None));
-        let network_inactive = match network_access {
-            NetworkAccess::Active => false,
-            NetworkAccess::Ready => network_error.is_some(),
-            _ => true,
-        };
-        if network_inactive {
-            let label = match network_access {
-                NetworkAccess::NeedsSetup => "Network: activate",
-                NetworkAccess::Ready => "Network: error",
-                NetworkAccess::Unavailable => "Network unavailable",
-                _ => "Network data",
-            };
-            let open_activation_modal = matches!(network_access, NetworkAccess::NeedsSetup);
-            buttons = buttons.child(flat_action_button(
-                "tm-network-setup",
-                label,
-                true,
-                cx.listener(move |this, _, window, cx| {
-                    if open_activation_modal {
-                        this.modal = ModalState::NetworkActivation;
-                        window.focus(&this.focus, cx);
-                        cx.notify();
-                    } else {
-                        this.set_view(View::Settings, window, cx);
-                    }
-                }),
-            ));
-        }
-
-        let toolbar = if compact {
-            div()
-                .flex()
-                .flex_col()
-                .flex_shrink_0()
-                .gap_3()
-                .px_4()
-                .py_3()
-                .bg(rgb(0x202020))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .child(title)
-                        .child(buttons),
-                )
-                .child(search.w_full())
-        } else {
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_4()
-                .h(px(64.0))
-                .px_5()
-                .flex_shrink_0()
-                .bg(rgb(0x202020))
-                .child(title)
-                .child(
-                    div()
-                        .flex()
-                        .flex_1()
-                        .justify_center()
-                        .child(search.w(px(310.0))),
-                )
-                .child(buttons)
-        };
+        let toolbar = render_toolbar(self, compact, cx);
 
         let mut table_inner = div()
             .flex()
@@ -2735,7 +2576,7 @@ impl Render for SpikeApp {
                     .child(table_inner),
             );
 
-        let sidebar = render_sidebar(self.view, compact, cx);
+        let sidebar = render_sidebar(self, compact, cx);
         let system_snapshot = self
             .snapshot
             .as_ref()
@@ -2852,10 +2693,6 @@ impl Render for SpikeApp {
         }
 
         if let Some(menu) = self.menu.clone() {
-            let max_x = (viewport.width.as_f32() - 240.0).max(8.0);
-            let max_y = (viewport.height.as_f32() - 330.0).max(8.0);
-            let menu_x = menu.x.as_f32().min(max_x).max(8.0);
-            let menu_y = menu.y.as_f32().min(max_y).max(8.0);
             let backdrop = div()
                 .id("spike-menu-backdrop")
                 .absolute()
@@ -2870,123 +2707,7 @@ impl Render for SpikeApp {
                         cx.notify();
                     }),
                 );
-            let mut menu_el = div()
-                .id("spike-menu")
-                .absolute()
-                .left(px(menu_x))
-                .top(px(menu_y))
-                .w(px(230.0))
-                .occlude()
-                .flex()
-                .flex_col()
-                .py_1()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(0x3a3a3a))
-                .bg(rgb(0x2b2b2b))
-                .text_color(rgb(TEXT));
-            if menu.has_children {
-                let root_key = menu.group_root;
-                menu_el = menu_el.child(menu_item(
-                    "spike-menu-toggle",
-                    if menu.expanded { "Collapse" } else { "Expand" },
-                    cx.listener(move |this, _, _, cx| {
-                        this.menu = None;
-                        this.toggle_group(root_key, cx);
-                    }),
-                ));
-                menu_el = menu_el.child(div().h(px(1.0)).w_full().bg(rgb(0x3a3a3a)).my_1());
-            }
-            let targets = menu.targets.clone();
-            let end_process = menu.process.clone();
-            menu_el = menu_el.child(menu_item(
-                "tm-menu-end",
-                "End task",
-                cx.listener(move |this, _, window, cx| {
-                    this.open_end_dialog(&end_process, targets.clone(), false, window, cx);
-                }),
-            ));
-            let tree_targets = menu.tree_targets.clone();
-            let tree_process = menu.process.clone();
-            menu_el = menu_el.child(menu_item(
-                "tm-menu-end-tree",
-                "End process tree",
-                cx.listener(move |this, _, window, cx| {
-                    this.open_end_dialog(&tree_process, tree_targets.clone(), true, window, cx);
-                }),
-            ));
-            let eff_targets = menu.targets.clone();
-            menu_el = menu_el.child(menu_item(
-                "spike-menu-eff",
-                if menu.efficiency_enabled {
-                    "Efficiency mode"
-                } else {
-                    "Turn off efficiency mode"
-                },
-                cx.listener(move |this, _, _, cx| {
-                    let enabled = !eff_targets.iter().all(|t| t.efficiency_mode);
-                    this.send_command(
-                        AppCommand::SetEfficiencyMode {
-                            targets: eff_targets.clone(),
-                            enabled,
-                        },
-                        cx,
-                    );
-                }),
-            ));
-            menu_el = menu_el.child(div().h(px(1.0)).w_full().bg(rgb(0x3a3a3a)).my_1());
-            let menu_process = menu.process.clone();
-            menu_el = menu_el.child(menu_item(
-                "tm-menu-details",
-                "Details",
-                cx.listener(move |this, _, window, cx| {
-                    this.menu = None;
-                    this.modal = ModalState::Details {
-                        process: Box::new(menu_process.clone()),
-                    };
-                    window.focus(&this.focus, cx);
-                    cx.notify();
-                }),
-            ));
-            let open_details_key = menu.process.key;
-            menu_el = menu_el.child(menu_item(
-                "tm-menu-open-details",
-                "Open in Details",
-                cx.listener(move |this, _, window, cx| {
-                    this.details_selected = Some(open_details_key);
-                    this.details_query.clear();
-                    this.set_view(View::Details, window, cx);
-                }),
-            ));
-            if let Some(path) = menu.path.clone() {
-                let name = menu.display_name.clone();
-                menu_el = menu_el.child(menu_item(
-                    "spike-menu-open",
-                    "Open file location",
-                    cx.listener(move |this, _, _, cx| {
-                        this.send_command(
-                            AppCommand::OpenFileLocation {
-                                display_name: name.clone(),
-                                path: path.clone(),
-                            },
-                            cx,
-                        );
-                    }),
-                ));
-            } else {
-                menu_el =
-                    menu_el.child(menu_item_disabled("spike-menu-open", "Open file location"));
-            }
-            let details = menu.details.clone();
-            menu_el = menu_el.child(menu_item(
-                "spike-menu-copy",
-                "Copy details",
-                cx.listener(move |this, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(details.clone()));
-                    this.menu = None;
-                    this.show_notice(true, "Process details copied to the clipboard.", cx);
-                }),
-            ));
+            let menu_el = render_menu(self, &menu, viewport, cx);
             root = root.child(backdrop).child(menu_el);
         }
 
@@ -3618,7 +3339,9 @@ impl Render for SpikeApp {
     }
 }
 
-fn render_sidebar(view: View, compact: bool, cx: &mut Context<SpikeApp>) -> AnyElement {
+fn render_sidebar(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> AnyElement {
+    let view = app.view;
+    let content = &app.layouts.active().content;
     let width = if compact {
         SIDEBAR_COMPACT_WIDTH
     } else {
@@ -3730,35 +3453,19 @@ fn render_sidebar(view: View, compact: bool, cx: &mut Context<SpikeApp>) -> AnyE
         item.into_any_element()
     };
 
-    sidebar = sidebar
-        .child(nav_item(
-            "tm-nav-processes",
-            "\u{E8FD}",
-            "Processes",
-            View::Processes,
-            view == View::Processes,
-        ))
-        .child(nav_item(
-            "tm-nav-performance",
-            "\u{E9D2}",
-            "Performance",
-            View::Performance,
-            view == View::Performance,
-        ))
-        .child(nav_item(
-            "tm-nav-details",
-            "\u{E8A5}",
-            "Details",
-            View::Details,
-            view == View::Details,
-        ))
-        .child(nav_item(
-            "tm-nav-services",
-            "\u{E90F}",
-            "Services",
-            View::Services,
-            view == View::Services,
-        ));
+    for tab in content.visible(Area::Tabs) {
+        let Some(target) = tab_view(tab.id) else {
+            continue;
+        };
+        let (id, glyph) = match target {
+            View::Processes => ("tm-nav-processes", "\u{E8FD}"),
+            View::Performance => ("tm-nav-performance", "\u{E9D2}"),
+            View::Details => ("tm-nav-details", "\u{E8A5}"),
+            View::Services => ("tm-nav-services", "\u{E90F}"),
+            View::Settings => continue,
+        };
+        sidebar = sidebar.child(nav_item(id, glyph, tab.label, target, view == target));
+    }
     sidebar = sidebar.child(div().flex_1());
     if !compact {
         sidebar = sidebar.child(
@@ -3767,7 +3474,7 @@ fn render_sidebar(view: View, compact: bool, cx: &mut Context<SpikeApp>) -> AnyE
                 .pb(px(6.0))
                 .text_xs()
                 .text_color(rgb(DIM))
-                .child("Ctrl+1  Processes\nCtrl+2  Performance\nCtrl+3  Details\nCtrl+4  Services"),
+                .child(shortcut_hints(content)),
         );
     }
     sidebar = sidebar
