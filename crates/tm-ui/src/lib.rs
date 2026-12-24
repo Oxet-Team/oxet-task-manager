@@ -1,6 +1,7 @@
 //! GPUI presentation layer for Oxet Task Manager.
 
 mod layout_store;
+mod layout_switcher;
 mod process_parts;
 mod process_table;
 mod theme;
@@ -24,6 +25,10 @@ use gpui::{
 };
 use gpui_platform::application;
 use layout_store::{LayoutStore, LegacyTable, SwitcherPosition};
+use layout_switcher::{
+    SwitcherMenu, layouts_settings, page_title, render_switcher_menu, reset_dialog,
+    sidebar_switcher, switcher_tabs, title_switcher,
+};
 use process_parts::{
     render_menu, render_toolbar, shortcut_hints, shortcut_view, tab_view, view_after_layout_change,
 };
@@ -961,6 +966,9 @@ enum ModalState {
     ToggleTaskManager {
         enable: bool,
     },
+    ConfirmReset {
+        all: bool,
+    },
 }
 
 struct SpikeApp {
@@ -1015,6 +1023,7 @@ struct SpikeApp {
     switcher: SwitcherPosition,
     /// The last save failed and the user has been told.
     save_failed: bool,
+    switcher_menu: Option<SwitcherMenu>,
 }
 
 impl SpikeApp {
@@ -1179,6 +1188,7 @@ impl SpikeApp {
             layout_store,
             switcher,
             save_failed: false,
+            switcher_menu: None,
         }
     }
 
@@ -1568,12 +1578,11 @@ impl SpikeApp {
 
     fn reset_layout(&mut self, cx: &mut Context<Self>) {
         self.layouts.reset_active();
-        self.after_layout_change();
         self.details_sort_column = DetailsColumn::Name;
         self.details_sort_descending = false;
-        self.rebuild_rows();
+        self.after_layout_change();
         self.persist_preferences(cx);
-        self.show_notice(true, "Table layout reset.", cx);
+        self.show_notice(true, "Layout reset.", cx);
         cx.notify();
     }
 
@@ -2193,9 +2202,25 @@ impl SpikeApp {
                 cx.notify();
                 return;
             }
+            ModalState::ConfirmReset { all } => {
+                if key == "escape" {
+                    self.modal = ModalState::None;
+                } else if key == "enter" {
+                    self.confirm_reset(all, cx);
+                }
+                cx.notify();
+                return;
+            }
             ModalState::None => {}
         }
 
+        if self.switcher_menu.is_some() {
+            if key == "escape" {
+                self.switcher_menu = None;
+                cx.notify();
+            }
+            return;
+        }
         if self.menu.is_some() {
             if key == "escape" {
                 self.menu = None;
@@ -2431,7 +2456,13 @@ impl Render for SpikeApp {
         let query_empty = self.query.is_empty();
         let list_scroll = self.list_scroll.clone();
 
-        let toolbar = render_toolbar(self, compact, cx);
+        // One row needs room for the title, search, and every button.
+        let one_row = if self.switcher == SwitcherPosition::Title {
+            1420.0
+        } else {
+            1240.0
+        };
+        let toolbar = render_toolbar(self, viewport.width.as_f32() < one_row, cx);
 
         let mut table_inner = div()
             .flex()
@@ -2601,6 +2632,7 @@ impl Render for SpikeApp {
                 )
                 .into_any_element(),
             View::Performance => performance_view(
+                title_switcher(self, cx),
                 system_snapshot,
                 &history,
                 self.paused,
@@ -2613,6 +2645,7 @@ impl Render for SpikeApp {
             View::Details => {
                 let rows = self.filtered_details();
                 details_view(
+                    title_switcher(self, cx),
                     rows,
                     self.details_selected,
                     self.details_sort_column,
@@ -2629,6 +2662,7 @@ impl Render for SpikeApp {
             View::Services => {
                 let services = self.filtered_services();
                 services_view(
+                    title_switcher(self, cx),
                     services,
                     self.services_selected.as_deref(),
                     &self.services_query,
@@ -2662,7 +2696,16 @@ impl Render for SpikeApp {
                 this.finish_resize(cx);
             }))
             .child(sidebar)
-            .child(main_panel);
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .children(switcher_tabs(self, cx))
+                    .child(main_panel),
+            );
 
         if let Some((ok, notice)) = self.notice.clone() {
             root = root.child(
@@ -2711,7 +2754,39 @@ impl Render for SpikeApp {
             root = root.child(backdrop).child(menu_el);
         }
 
+        root = root.children(render_switcher_menu(self, viewport, cx));
+
         match modal_state {
+            ModalState::ConfirmReset { all } => {
+                let backdrop = div()
+                    .id("tm-reset-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .occlude()
+                    .bg(rgb(0x000000))
+                    .opacity(0.55)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.modal = ModalState::None;
+                            cx.notify();
+                        }),
+                    );
+                let card = reset_dialog(all, &self.layouts.active().name, cx);
+                root = root.child(backdrop).child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(card),
+                );
+            }
             ModalState::EndTask { prompt, targets } => {
                 let backdrop = div()
                     .id("spike-modal-backdrop")
@@ -3413,6 +3488,7 @@ fn render_sidebar(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> 
         );
     }
 
+    let switcher = sidebar_switcher(app, compact, cx);
     let nav_item = |id: &'static str,
                     glyph: &'static str,
                     label: &'static str,
@@ -3479,6 +3555,7 @@ fn render_sidebar(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> 
     }
     sidebar = sidebar
         .child(div().h(px(1.0)).w_full().bg(rgb(0x2a2a2a)).mb_1())
+        .children(switcher)
         .child(nav_item(
             "tm-nav-settings",
             "\u{E713}",
@@ -4551,6 +4628,7 @@ fn performance_tile(
 
 #[allow(clippy::too_many_arguments)]
 fn performance_view(
+    switcher: Option<AnyElement>,
     system: Option<SystemSnapshot>,
     histories: &ResourceHistories,
     paused: bool,
@@ -4629,13 +4707,7 @@ fn performance_view(
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(
-                    div()
-                        .text_2xl()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT))
-                        .child("Performance"),
-                )
+                .child(page_title("Performance", switcher))
                 .child(div().text_xs().text_color(rgb(DIM)).child(if paused {
                     "Paused — history frozen"
                 } else {
@@ -4837,6 +4909,7 @@ fn detail_cell(text: String, width: f32, align_right: bool, color: u32) -> AnyEl
 
 #[allow(clippy::too_many_arguments)]
 fn details_view(
+    switcher: Option<AnyElement>,
     rows: Vec<ProcessSnapshot>,
     selected: Option<ProcessKey>,
     sort_column: DetailsColumn,
@@ -4921,12 +4994,7 @@ fn details_view(
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(
-                        div()
-                            .text_2xl()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Details"),
-                    )
+                    .child(page_title("Details", switcher))
                     .child(
                         div()
                             .text_xs()
@@ -4945,12 +5013,7 @@ fn details_view(
             .px_5()
             .flex_shrink_0()
             .bg(rgb(0x202020))
-            .child(
-                div()
-                    .text_2xl()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Details"),
-            )
+            .child(page_title("Details", switcher))
             .child(
                 div()
                     .flex()
@@ -5259,6 +5322,7 @@ fn details_view(
 
 #[allow(clippy::too_many_arguments)]
 fn services_view(
+    switcher: Option<AnyElement>,
     services: Vec<ServiceSnapshot>,
     selected: Option<&str>,
     query: &str,
@@ -5409,12 +5473,7 @@ fn services_view(
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .child(
-                        div()
-                            .text_2xl()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Services"),
-                    )
+                    .child(page_title("Services", switcher))
                     .child(buttons),
             )
             .child(search.w_full())
@@ -5428,12 +5487,7 @@ fn services_view(
             .px_5()
             .flex_shrink_0()
             .bg(rgb(0x202020))
-            .child(
-                div()
-                    .text_2xl()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Services"),
-            )
+            .child(page_title("Services", switcher))
             .child(
                 div()
                     .flex()
@@ -5874,28 +5928,7 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
         ),
     ];
 
-    let layout = vec![
-        settings_row(
-            "Reset table layout",
-            "Restore default process column widths, sorting, and Details sorting.",
-            flat_action_button(
-                "settings-reset-layout",
-                "Reset layout",
-                true,
-                cx.listener(|this, _, _, cx| this.reset_layout(cx)),
-            ),
-        ),
-        settings_row(
-            "Reset all settings",
-            "Restore appearance, behavior, integration view state, and layouts to defaults. Window position is kept.",
-            flat_action_button(
-                "settings-reset-all",
-                "Reset all settings",
-                true,
-                cx.listener(|this, _, _, cx| this.reset_all_settings(cx)),
-            ),
-        ),
-    ];
+    let layouts = layouts_settings(app, cx);
 
     let content = div()
         .id("settings-scroll")
@@ -5915,6 +5948,7 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
                 theme_buttons.into_any_element(),
             )],
         ))
+        .child(settings_section("Layouts", layouts))
         .child(settings_section(
             "Integration",
             vec![
@@ -5931,7 +5965,6 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
             ],
         ))
         .child(settings_section("Behavior", behavior))
-        .child(settings_section("Layout", layout))
         .child(settings_section(
             "About",
             vec![
@@ -5967,12 +6000,7 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
         .bg(rgb(0x202020))
         .border_b_1()
         .border_color(rgb(0x2a2a2a))
-        .child(
-            div()
-                .text_2xl()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child("Settings"),
-        )
+        .child(page_title("Settings", title_switcher(app, cx)))
         .child(div().text_xs().text_color(rgb(DIM)).child("Ctrl+,"));
 
     div()
