@@ -7,6 +7,7 @@ use gpui::{
 };
 use tm_core::{AppCommand, Area, LayoutContent, NetworkAccess};
 
+use crate::layout_switcher::{page_title, title_switcher};
 use crate::theme::rgb;
 use crate::{
     DIM, MUTED, MenuSource, MenuState, ModalState, SpikeApp, TEXT, View, flat_action_button,
@@ -171,18 +172,24 @@ impl SpikeApp {
 
 pub(crate) fn render_toolbar(
     app: &SpikeApp,
-    compact: bool,
+    two_rows: bool,
     cx: &mut Context<SpikeApp>,
 ) -> AnyElement {
-    let title = div()
-        .text_2xl()
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .child("Processes");
+    let title = page_title("Processes", title_switcher(app, cx));
     let ids = toolbar_ids(&app.layouts.active().content, &app.toolbar_state());
     let has_search = ids.contains(&"search");
 
-    if compact {
-        let mut buttons = div().flex().flex_row().items_center().gap_2();
+    if two_rows {
+        // Buttons wrap rather than run off the edge of a small window.
+        let mut buttons = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .flex_1()
+            .min_w(px(0.0))
+            .justify_end()
+            .items_center()
+            .gap_2();
         for id in ids.into_iter().filter(|id| *id != "search") {
             buttons = buttons.child(toolbar_part(app, id, cx));
         }
@@ -199,8 +206,8 @@ pub(crate) fn render_toolbar(
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
-                    .child(title)
+                    .gap_3()
+                    .child(title.flex_shrink_0())
                     .child(buttons),
             )
             .children(has_search.then(|| search_box(app, cx).w_full()))
