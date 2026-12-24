@@ -2268,6 +2268,12 @@ impl SpikeApp {
             return;
         }
 
+        if control && !alt && key.eq_ignore_ascii_case("e") {
+            if self.view != View::Settings {
+                self.start_customizing(window, cx);
+            }
+            return;
+        }
         if control && let Ok(number) = key.parse::<usize>() {
             if let Some(view) = shortcut_view(number, &self.layouts.active().content) {
                 self.set_view(view, window, cx);

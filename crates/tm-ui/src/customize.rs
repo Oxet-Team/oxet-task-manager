@@ -7,7 +7,7 @@ use flume::Sender;
 use gpui::{
     AnyElement, AppContext, Context, DragMoveEvent, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, StatefulInteractiveElement,
-    Styled, Window, div, px,
+    Styled, Window, div, point, px,
 };
 use tm_core::{
     AppCommand, Area, EditHistory, LayoutContent, LayoutError, LayoutSet, PartSpec, catalog, part,
@@ -128,6 +128,105 @@ fn addable_parts(content: &LayoutContent) -> Vec<(&'static str, Vec<&'static Par
     .collect()
 }
 
+/// What the keyboard is on: a control in the Customize bar, or a part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    Name,
+    Add,
+    Undo,
+    Reset,
+    Delete,
+    Done,
+    Part(Area, &'static str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CustomizeKey {
+    Next,
+    Previous,
+    MoveBack,
+    MoveForward,
+    Remove,
+    Undo,
+    Finish,
+    CloseLayer,
+    NameInput,
+    Activate,
+    Ignore,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct KeyContext {
+    editing_name: bool,
+    add_open: bool,
+    /// Any popup is open.
+    layer_open: bool,
+}
+
+/// Meaning of a key while customizing. Anything unknown is ignored, so typing
+/// never searches and no shortcut reaches a process.
+fn customize_key(key: &str, control: bool, shift: bool, context: KeyContext) -> CustomizeKey {
+    match key {
+        "escape" if context.editing_name || context.layer_open => CustomizeKey::CloseLayer,
+        "escape" => CustomizeKey::Finish,
+        "tab" if shift => CustomizeKey::Previous,
+        "tab" => CustomizeKey::Next,
+        _ if context.editing_name => CustomizeKey::NameInput,
+        "z" if control => CustomizeKey::Undo,
+        _ if control => CustomizeKey::Ignore,
+        "enter" | "space" => CustomizeKey::Activate,
+        "up" if context.add_open => CustomizeKey::Previous,
+        "down" if context.add_open => CustomizeKey::Next,
+        _ if context.add_open => CustomizeKey::Ignore,
+        "left" | "up" => CustomizeKey::MoveBack,
+        "right" | "down" => CustomizeKey::MoveForward,
+        "delete" => CustomizeKey::Remove,
+        _ => CustomizeKey::Ignore,
+    }
+}
+
+/// Visible parts in the order Tab visits them.
+fn part_order(content: &LayoutContent) -> Vec<(Area, &'static str)> {
+    [Area::Tabs, Area::Toolbar, Area::Columns, Area::Menu]
+        .into_iter()
+        .flat_map(|area| {
+            content
+                .visible(area)
+                .into_iter()
+                .map(move |part| (area, part.id))
+        })
+        .collect()
+}
+
+/// Everything Tab visits: usable controls, then parts.
+fn focus_order(set: &LayoutSet, can_undo: bool) -> Vec<Focus> {
+    let controls = [
+        Some(Focus::Name),
+        Some(Focus::Add),
+        can_undo.then_some(Focus::Undo),
+        Some(Focus::Reset),
+        (set.layouts().len() > 1).then_some(Focus::Delete),
+        Some(Focus::Done),
+    ];
+    let parts = part_order(&set.active().content)
+        .into_iter()
+        .map(|(area, id)| Focus::Part(area, id));
+    controls.into_iter().flatten().chain(parts).collect()
+}
+
+/// Next or previous stop, wrapping around. Starts over when the current one is
+/// gone.
+fn step_focus(order: &[Focus], current: Option<Focus>, forward: bool) -> Focus {
+    let position = current.and_then(|current| order.iter().position(|focus| *focus == current));
+    let index = match (position, forward) {
+        (Some(index), true) => (index + 1) % order.len(),
+        (Some(index), false) => (index + order.len() - 1) % order.len(),
+        (None, true) => 0,
+        (None, false) => order.len() - 1,
+    };
+    order[index]
+}
+
 #[derive(Clone, PartialEq)]
 struct DropTarget {
     area: Area,
@@ -138,7 +237,9 @@ struct DropTarget {
 #[derive(Default)]
 pub(crate) struct CustomizeState {
     history: EditHistory,
-    selected: Option<(Area, &'static str)>,
+    focus: Option<Focus>,
+    /// Highlighted row in the + Add panel, when it is used from the keyboard.
+    add_row: Option<usize>,
     name: Option<NameEdit>,
     /// Where the + Add panel is open.
     add_at: Option<Point<Pixels>>,
@@ -374,6 +475,7 @@ impl SpikeApp {
         let was_open = state.add_at.take().is_some()
             | state.menu_at.take().is_some()
             | state.name.take().is_some();
+        state.add_row = None;
         cx.notify();
         was_open
     }
@@ -381,14 +483,47 @@ impl SpikeApp {
     /// Every key press while customizing. Nothing here reaches the normal
     /// shortcuts.
     pub(crate) fn handle_customize_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let key = event.keystroke.key.as_str();
-        let modifiers = event.keystroke.modifiers;
-        if key == "escape" {
-            if !self.close_layer(cx) {
-                self.finish_customizing(cx);
-            }
+        let Some(state) = &self.customize else {
             return;
+        };
+        let modifiers = event.keystroke.modifiers;
+        let context = KeyContext {
+            editing_name: state.name.is_some(),
+            add_open: state.add_at.is_some(),
+            layer_open: state.add_at.is_some() || state.menu_at.is_some(),
+        };
+        let action = customize_key(
+            event.keystroke.key.as_str(),
+            modifiers.control,
+            modifiers.shift,
+            context,
+        );
+        match action {
+            CustomizeKey::Next | CustomizeKey::Previous => {
+                let forward = action == CustomizeKey::Next;
+                if context.add_open {
+                    self.step_add_row(forward);
+                } else {
+                    self.commit_name(cx);
+                    self.step_customize_focus(forward);
+                }
+            }
+            CustomizeKey::MoveBack => self.move_focused(-1, cx),
+            CustomizeKey::MoveForward => self.move_focused(1, cx),
+            CustomizeKey::Remove => self.remove_focused(cx),
+            CustomizeKey::Undo => self.undo_edit(cx),
+            CustomizeKey::Finish => self.finish_customizing(cx),
+            CustomizeKey::CloseLayer => {
+                self.close_layer(cx);
+            }
+            CustomizeKey::NameInput => self.type_name(event, cx),
+            CustomizeKey::Activate => self.activate_focused(cx),
+            CustomizeKey::Ignore => {}
         }
+        cx.notify();
+    }
+
+    fn type_name(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let Some(edit) = self
             .customize
             .as_mut()
@@ -396,7 +531,8 @@ impl SpikeApp {
         else {
             return;
         };
-        match key {
+        let modifiers = event.keystroke.modifiers;
+        match event.keystroke.key.as_str() {
             "enter" => self.commit_name(cx),
             "backspace" => edit.backspace(),
             _ => {
@@ -405,15 +541,148 @@ impl SpikeApp {
                     .key_char
                     .as_deref()
                     .filter(|typed| !typed.chars().any(char::is_control));
+                // AltGr reports Control and Alt together and types a character.
                 if let Some(typed) = typed
-                    && !modifiers.control
-                    && !modifiers.alt
+                    && modifiers.control == modifiers.alt
                 {
                     edit.push(typed);
                 }
             }
         }
-        cx.notify();
+    }
+
+    fn step_customize_focus(&mut self, forward: bool) {
+        let Some(state) = &mut self.customize else {
+            return;
+        };
+        let order = focus_order(&self.layouts, state.history.can_undo());
+        let next = step_focus(&order, state.focus, forward);
+        state.focus = Some(next);
+        // Menu items are only on screen while the process menu is open.
+        state.menu_at = matches!(next, Focus::Part(Area::Menu, _))
+            .then(|| state.menu_at.unwrap_or(point(px(420.0), px(220.0))));
+        if matches!(next, Focus::Part(area, _) if area != Area::Tabs)
+            && self.layouts.active().content.shows(Area::Tabs, "processes")
+        {
+            self.view = View::Processes;
+        }
+    }
+
+    fn step_add_row(&mut self, forward: bool) {
+        let count: usize = addable_parts(&self.layouts.active().content)
+            .iter()
+            .map(|(_, parts)| parts.len())
+            .sum();
+        let Some(state) = &mut self.customize else {
+            return;
+        };
+        state.add_row = match (count, state.add_row) {
+            (0, _) => None,
+            (_, None) => Some(if forward { 0 } else { count - 1 }),
+            (_, Some(row)) if forward => Some((row + 1) % count),
+            (_, Some(row)) => Some((row.min(count - 1) + count - 1) % count),
+        };
+    }
+
+    fn focused_part(&self) -> Option<(Area, &'static str)> {
+        match self.customize.as_ref()?.focus? {
+            Focus::Part(area, id) => Some((area, id)),
+            _ => None,
+        }
+    }
+
+    fn move_focused(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some((area, id)) = self.focused_part() else {
+            return;
+        };
+        let visible = self.layouts.active().content.visible(area);
+        let Some(index) = visible.iter().position(|part| part.id == id) else {
+            return;
+        };
+        let Some(to) = index
+            .checked_add_signed(delta)
+            .filter(|to| *to < visible.len())
+        else {
+            return;
+        };
+        self.edit_layout(cx, |layouts| {
+            layouts.move_part(area, id, to);
+            Ok(())
+        });
+    }
+
+    /// Remove the focused part and move on to the one that takes its place.
+    fn remove_focused(&mut self, cx: &mut Context<Self>) {
+        let Some((area, id)) = self.focused_part() else {
+            return;
+        };
+        let index = self
+            .layouts
+            .active()
+            .content
+            .visible(area)
+            .iter()
+            .position(|part| part.id == id);
+        self.remove_part(area, id, cx);
+        let visible = self.layouts.active().content.visible(area);
+        if visible.iter().any(|part| part.id == id) {
+            return; // The removal was refused.
+        }
+        let next = index.and_then(|index| visible.get(index).or(visible.last()));
+        if let Some(state) = &mut self.customize {
+            state.focus = next.map(|part| Focus::Part(area, part.id));
+        }
+    }
+
+    fn activate_focused(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = &mut self.customize else {
+            return;
+        };
+        if state.add_at.is_some() {
+            let row = state.add_row;
+            let chosen = row.and_then(|row| {
+                addable_parts(&self.layouts.active().content)
+                    .into_iter()
+                    .flat_map(|(_, parts)| parts)
+                    .nth(row)
+            });
+            if let Some(spec) = chosen {
+                self.add_part(spec.area, spec.id, cx);
+            }
+            return;
+        }
+        match state.focus {
+            Some(Focus::Name) => {
+                state.name = Some(NameEdit::selected(&self.layouts.active().name));
+            }
+            Some(Focus::Add) => {
+                state.menu_at = None;
+                state.add_at = Some(point(px(320.0), px(40.0)));
+                state.add_row = Some(0);
+            }
+            Some(Focus::Undo) => self.undo_edit(cx),
+            Some(Focus::Reset) => self.reset_customized(cx),
+            Some(Focus::Delete) => self.edit_layout(cx, LayoutSet::delete_active),
+            Some(Focus::Done) => self.finish_customizing(cx),
+            Some(Focus::Part(..)) | None => {}
+        }
+    }
+
+    fn reset_customized(&mut self, cx: &mut Context<Self>) {
+        self.edit_layout(cx, |layouts| {
+            layouts.reset_active();
+            Ok(())
+        });
+    }
+
+    fn add_part(&mut self, area: Area, id: &'static str, cx: &mut Context<Self>) {
+        self.edit_layout(cx, |layouts| {
+            layouts.show(area, id);
+            Ok(())
+        });
+        if let Some(state) = &mut self.customize {
+            state.focus = Some(Focus::Part(area, id));
+        }
     }
 }
 
@@ -428,6 +697,34 @@ pub(crate) enum Flow {
     IconColumn,
 }
 
+/// Spoken name such as "CPU column, 5 of 9".
+fn part_label(content: &LayoutContent, spec: &PartSpec) -> String {
+    let kind = match spec.area {
+        Area::Tabs => "tab",
+        Area::Columns => "column",
+        Area::Toolbar => "toolbar item",
+        Area::Menu => "menu item",
+    };
+    let visible = content.visible(spec.area);
+    let index = visible.iter().position(|part| part.id == spec.id);
+    format!(
+        "{} {kind}, {} of {}",
+        spec.label,
+        index.map_or(0, |index| index + 1),
+        visible.len()
+    )
+}
+
+/// Outline around a Customize bar control the keyboard is on.
+fn focus_ring(state: &CustomizeState, focus: Focus, control: AnyElement) -> gpui::Div {
+    let focused = state.focus == Some(focus);
+    div()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(if focused { 0xdbeafe } else { 0x223247 }))
+        .child(control)
+}
+
 /// A part in Customize mode: select, drag, or remove it.
 pub(crate) fn editable(
     app: &SpikeApp,
@@ -438,7 +735,7 @@ pub(crate) fn editable(
 ) -> gpui::Stateful<gpui::Div> {
     let (area, id) = (spec.area, spec.id);
     let state = app.customize.as_ref();
-    let selected = state.is_some_and(|state| state.selected == Some((area, id)));
+    let selected = state.is_some_and(|state| state.focus == Some(Focus::Part(area, id)));
     let drop = state
         .and_then(|state| state.drop.as_ref())
         .filter(|target| target.area == area && target.id == id);
@@ -499,13 +796,13 @@ pub(crate) fn editable(
         .bg(rgb(if selected { 0x2c4f72 } else { 0x223247 }))
         .text_color(rgb(0xdbeafe))
         .cursor_grab()
-        .aria_label(format!("{} (drag to move)", spec.label))
+        .aria_label(part_label(&app.layouts.active().content, spec))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, _, cx| {
                 this.commit_name(cx);
                 if let Some(state) = &mut this.customize {
-                    state.selected = Some((area, id));
+                    state.focus = Some(Focus::Part(area, id));
                 }
                 cx.notify();
             }),
@@ -593,11 +890,13 @@ pub(crate) fn customize_bar(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> Optio
                 .px_2()
                 .rounded_md()
                 .border_1()
-                .border_color(rgb(if state.name.is_some() {
-                    0x4c9be8
-                } else {
-                    0x4c7fb8
-                }))
+                .border_color(rgb(
+                    if state.name.is_some() || state.focus == Some(Focus::Name) {
+                        0xdbeafe
+                    } else {
+                        0x4c7fb8
+                    },
+                ))
                 .bg(rgb(0x282828))
                 .text_color(rgb(TEXT))
                 .cursor_text()
@@ -617,49 +916,67 @@ pub(crate) fn customize_bar(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> Optio
                 )
                 .child(name),
         )
-        .child(flat_action_button(
-            "customize-add",
-            "+ Add",
-            true,
-            cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                this.commit_name(cx);
-                if let Some(state) = &mut this.customize {
-                    state.menu_at = None;
-                    state.add_at = Some(event.position);
-                }
-                cx.notify();
-            }),
+        .child(focus_ring(
+            state,
+            Focus::Add,
+            flat_action_button(
+                "customize-add",
+                "+ Add",
+                true,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    this.commit_name(cx);
+                    if let Some(state) = &mut this.customize {
+                        state.menu_at = None;
+                        state.add_at = Some(event.position);
+                    }
+                    cx.notify();
+                }),
+            ),
         ))
         .child(div().flex_1())
-        .child(flat_action_button(
-            "customize-undo",
-            "Undo",
-            state.history.can_undo(),
-            cx.listener(|this, _, _, cx| this.undo_edit(cx)),
+        .child(focus_ring(
+            state,
+            Focus::Undo,
+            flat_action_button(
+                "customize-undo",
+                "Undo",
+                state.history.can_undo(),
+                cx.listener(|this, _, _, cx| this.undo_edit(cx)),
+            ),
         ))
-        .child(flat_action_button(
-            "customize-reset",
-            "Reset",
-            true,
-            cx.listener(|this, _, _, cx| {
-                this.edit_layout(cx, |layouts| {
-                    layouts.reset_active();
-                    Ok(())
-                });
-            }),
+        .child(focus_ring(
+            state,
+            Focus::Reset,
+            flat_action_button(
+                "customize-reset",
+                "Reset",
+                true,
+                cx.listener(|this, _, _, cx| {
+                    this.reset_customized(cx);
+                }),
+            ),
         ))
-        .child(flat_action_button(
-            "customize-delete",
-            "Delete layout",
-            !only_layout,
-            cx.listener(|this, _, _, cx| {
-                this.edit_layout(cx, LayoutSet::delete_active);
-            }),
+        .child(focus_ring(
+            state,
+            Focus::Delete,
+            flat_action_button(
+                "customize-delete",
+                "Delete layout",
+                !only_layout,
+                cx.listener(|this, _, _, cx| {
+                    this.edit_layout(cx, LayoutSet::delete_active);
+                }),
+            ),
         ))
-        .child(accent_button(
-            "customize-done",
-            "Done",
-            cx.listener(|this, _, _, cx| this.finish_customizing(cx)),
+        .child(focus_ring(
+            state,
+            Focus::Done,
+            accent_button(
+                "customize-done",
+                "Done",
+                cx.listener(|this, _, _, cx| this.finish_customizing(cx)),
+            )
+            .into_any_element(),
         ));
     let note = (app.view != View::Processes).then(|| {
         div()
@@ -791,6 +1108,7 @@ pub(crate) fn customize_row(cx: &mut Context<SpikeApp>) -> AnyElement {
             cx.listener(|this, _, window, cx| this.start_customizing(window, cx)),
         )
         .child("Customize…")
+        .child(div().text_xs().text_color(rgb(DIM)).child("Ctrl+E"))
         .into_any_element()
 }
 
@@ -800,6 +1118,8 @@ fn add_panel(
     viewport: gpui::Size<Pixels>,
     cx: &mut Context<SpikeApp>,
 ) -> AnyElement {
+    let highlighted = app.customize.as_ref().and_then(|state| state.add_row);
+    let mut row = 0;
     let new_parts = app.layouts.new_parts();
     let groups = addable_parts(&app.layouts.active().content);
     let rows: usize = groups.iter().map(|(_, parts)| parts.len() + 1).sum();
@@ -833,18 +1153,19 @@ fn add_panel(
             let new = new_parts
                 .iter()
                 .any(|part| part.area == area && part.id == id);
+            let background = if highlighted == Some(row) {
+                0x2c4f72
+            } else {
+                0x2b2b2b
+            };
+            row += 1;
             content = content.child(
                 popup_row(gpui::SharedString::from(format!("add-{title}-{id}")))
+                    .bg(rgb(background))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
-                            this.edit_layout(cx, |layouts| {
-                                layouts.show(area, id);
-                                Ok(())
-                            });
-                            if let Some(state) = &mut this.customize {
-                                state.selected = Some((area, id));
-                            }
+                            this.add_part(area, id, cx);
                         }),
                     )
                     .child(spec.label)
@@ -1003,5 +1324,87 @@ mod tests {
         assert_eq!(titles, ["Columns", "Toolbar", "Tabs"]);
         assert!(groups[0].1.iter().all(|part| part.id != "cpu"));
         assert_eq!(groups[2].1.len(), 2);
+    }
+
+    fn press(key: &str, control: bool, shift: bool, context: KeyContext) -> CustomizeKey {
+        customize_key(key, control, shift, context)
+    }
+
+    #[test]
+    fn keys_edit_the_layout_instead_of_acting() {
+        let idle = KeyContext::default();
+        assert_eq!(press("delete", false, false, idle), CustomizeKey::Remove);
+        assert_eq!(press("z", true, false, idle), CustomizeKey::Undo);
+        assert_eq!(press("a", false, false, idle), CustomizeKey::Ignore);
+        assert_eq!(press("1", true, false, idle), CustomizeKey::Ignore);
+        assert_eq!(press("escape", false, false, idle), CustomizeKey::Finish);
+        assert_eq!(press("tab", false, false, idle), CustomizeKey::Next);
+        assert_eq!(press("tab", false, true, idle), CustomizeKey::Previous);
+        assert_eq!(press("left", false, false, idle), CustomizeKey::MoveBack);
+        assert_eq!(press("down", false, false, idle), CustomizeKey::MoveForward);
+        assert_eq!(press("enter", false, false, idle), CustomizeKey::Activate);
+        assert_eq!(press("space", false, false, idle), CustomizeKey::Activate);
+    }
+
+    #[test]
+    fn typing_a_name_never_removes_or_moves_parts() {
+        let naming = KeyContext {
+            editing_name: true,
+            ..Default::default()
+        };
+        for key in ["delete", "left", "a", "space", "backspace", "enter"] {
+            assert_eq!(press(key, false, false, naming), CustomizeKey::NameInput);
+        }
+        assert_eq!(
+            press("escape", false, false, naming),
+            CustomizeKey::CloseLayer
+        );
+        assert_eq!(press("tab", false, false, naming), CustomizeKey::Next);
+    }
+
+    #[test]
+    fn the_add_panel_is_used_with_arrows_and_enter() {
+        let adding = KeyContext {
+            add_open: true,
+            layer_open: true,
+            ..Default::default()
+        };
+        assert_eq!(press("down", false, false, adding), CustomizeKey::Next);
+        assert_eq!(press("up", false, false, adding), CustomizeKey::Previous);
+        assert_eq!(press("enter", false, false, adding), CustomizeKey::Activate);
+        assert_eq!(press("delete", false, false, adding), CustomizeKey::Ignore);
+        assert_eq!(
+            press("escape", false, false, adding),
+            CustomizeKey::CloseLayer
+        );
+    }
+
+    #[test]
+    fn every_visible_part_can_be_reached() {
+        let set = LayoutSet::built_ins();
+        let content = &set.active().content;
+        let parts = part_order(content);
+        let visible: usize = Area::ALL
+            .map(|area| content.visible(area).len())
+            .iter()
+            .sum();
+        assert_eq!(parts.len(), visible);
+        let order = focus_order(&set, false);
+        for (area, id) in parts {
+            assert!(order.contains(&Focus::Part(area, id)));
+        }
+        assert_eq!(order[0], Focus::Name);
+        assert!(!order.contains(&Focus::Undo));
+        assert!(focus_order(&set, true).contains(&Focus::Undo));
+    }
+
+    #[test]
+    fn focus_wraps_and_survives_a_removed_part() {
+        let order = [Focus::Name, Focus::Add, Focus::Done];
+        assert_eq!(step_focus(&order, None, true), Focus::Name);
+        assert_eq!(step_focus(&order, None, false), Focus::Done);
+        assert_eq!(step_focus(&order, Some(Focus::Done), true), Focus::Name);
+        assert_eq!(step_focus(&order, Some(Focus::Name), false), Focus::Done);
+        assert_eq!(step_focus(&order, Some(Focus::Reset), true), Focus::Name);
     }
 }
