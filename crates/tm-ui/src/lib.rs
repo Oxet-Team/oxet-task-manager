@@ -1,5 +1,6 @@
 //! GPUI presentation layer for Oxet Task Manager.
 
+mod layout_store;
 mod theme;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -20,15 +21,16 @@ use gpui::{
     WindowBounds, WindowOptions, canvas, div, img, point, px, size, uniform_list,
 };
 use gpui_platform::application;
+use layout_store::{LayoutStore, LegacyTable, SwitcherPosition};
 use serde::{Deserialize, Serialize};
 use theme::{rgb, rgba, set_light_theme};
 use tm_core::{
-    ActionResult, AppCommand, DiskDeviceSnapshot, EndPrompt, GpuDeviceSnapshot, NetworkAccess,
-    NetworkDeviceSnapshot, ProcessCategory, ProcessKey, ProcessSnapshot, ProcessSort,
-    ProcessSortColumn, ProcessTarget, ServiceAction, ServiceSnapshot, ServiceState, Snapshot,
-    SortDirection, SystemSnapshot, TaskManagerIntegration, build_process_groups, end_task_prompt,
-    filter_processes, format_bytes, format_disk_rate, format_gpu_percent, format_network_rate,
-    format_percent, format_percent_header,
+    ActionResult, AppCommand, DiskDeviceSnapshot, EndPrompt, GpuDeviceSnapshot, LayoutSet,
+    NetworkAccess, NetworkDeviceSnapshot, ProcessCategory, ProcessKey, ProcessSnapshot,
+    ProcessSort, ProcessSortColumn, ProcessTarget, ServiceAction, ServiceSnapshot, ServiceState,
+    Snapshot, SortDirection, SystemSnapshot, TaskManagerIntegration, build_process_groups,
+    end_task_prompt, filter_processes, format_bytes, format_disk_rate, format_gpu_percent,
+    format_network_rate, format_percent, format_percent_header,
 };
 
 trait RestrictUniformListScroll {
@@ -854,6 +856,21 @@ struct UiPrefs {
     details_sort_column: usize,
     #[serde(default)]
     details_sort_descending: bool,
+    #[serde(default = "default_active_layout")]
+    active_layout: String,
+    /// Layout IDs in switcher order.
+    #[serde(default)]
+    layout_order: Vec<String>,
+    #[serde(default = "default_switcher")]
+    switcher: String,
+}
+
+fn default_active_layout() -> String {
+    "full".to_string()
+}
+
+fn default_switcher() -> String {
+    SwitcherPosition::default().pref_value().to_string()
 }
 
 fn default_theme() -> String {
@@ -898,6 +915,9 @@ impl Default for UiPrefs {
             refresh_ms: default_refresh_ms(),
             details_sort_column: 0,
             details_sort_descending: false,
+            active_layout: default_active_layout(),
+            layout_order: Vec::new(),
+            switcher: default_switcher(),
         }
     }
 }
@@ -966,6 +986,15 @@ impl UiPrefs {
         }
         if let Ok(json) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(path, json);
+        }
+    }
+
+    fn legacy_table(&self) -> LegacyTable {
+        LegacyTable {
+            widths: self.widths,
+            name_auto_grow: self.name_auto_grow,
+            sort_column: self.sort_column,
+            sort_descending: self.sort_descending,
         }
     }
 
@@ -1079,6 +1108,11 @@ struct SpikeApp {
     services_query: String,
     services_query_focused: bool,
     services_selected: Option<String>,
+    layouts: LayoutSet,
+    layout_store: LayoutStore,
+    switcher: SwitcherPosition,
+    /// The last save failed and the user has been told.
+    save_failed: bool,
 }
 
 impl SpikeApp {
@@ -1122,6 +1156,7 @@ impl SpikeApp {
                 if this
                     .update(cx, |this, cx| {
                         if result.relaunching {
+                            let _ = this.save_now();
                             if let Some(handle) = this.window_handle {
                                 let _ = cx.update_window(handle, |_, window, _| {
                                     window.remove_window();
@@ -1168,6 +1203,31 @@ impl SpikeApp {
             .unwrap_or(DetailsColumn::Name);
         let details_sort_descending = preferences.details_sort_descending;
         refresh_interval.store(refresh_ms, Ordering::Relaxed);
+        let mut layout_store = LayoutStore::new(LayoutStore::default_dir());
+        let loaded = layout_store.load(
+            &preferences.layout_order,
+            &preferences.active_layout,
+            &preferences.legacy_table(),
+        );
+        let switcher = SwitcherPosition::from_pref(&preferences.switcher);
+        let this_later = cx.weak_entity();
+        cx.on_app_quit(|this, _| {
+            // Changes made just before closing are still waiting for the timer.
+            let _ = this.save_now();
+            async {}
+        })
+        .detach();
+        if !loaded.damaged.is_empty() {
+            let message = format!(
+                "Could not read these layouts, so they were skipped: {}",
+                loaded.damaged.join(", ")
+            );
+            cx.defer(move |cx| {
+                let _ = this_later.update(cx, |this: &mut Self, cx| {
+                    this.show_notice(false, &message, cx)
+                });
+            });
+        }
         Self {
             snapshot: None,
             processes: Vec::new(),
@@ -1218,6 +1278,10 @@ impl SpikeApp {
             services_query: String::new(),
             services_query_focused: false,
             services_selected: None,
+            layouts: loaded.set,
+            layout_store,
+            switcher,
+            save_failed: false,
         }
     }
 
@@ -1254,6 +1318,14 @@ impl SpikeApp {
         preferences.refresh_ms = self.refresh_ms;
         preferences.details_sort_column = self.details_sort_column.index();
         preferences.details_sort_descending = self.details_sort_descending;
+        preferences.active_layout = self.layouts.active().id.clone();
+        preferences.layout_order = self
+            .layouts
+            .layouts()
+            .iter()
+            .map(|layout| layout.id.clone())
+            .collect();
+        preferences.switcher = self.switcher.pref_value().to_string();
         preferences
     }
 
@@ -1332,18 +1404,32 @@ impl SpikeApp {
         self.preferences = self.current_preferences();
         self.prefs_seq = self.prefs_seq.wrapping_add(1);
         let seq = self.prefs_seq;
-        let preferences = self.preferences.clone();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(350))
                 .await;
-            let _ = this.update(cx, |this, _| {
+            let _ = this.update(cx, |this, cx| {
                 if this.prefs_seq == seq {
-                    preferences.save();
+                    let saved = this.save_now();
+                    if saved.is_err() && !this.save_failed {
+                        this.show_notice(
+                            false,
+                            "Could not save your layout. Changes will be lost when Oxet closes.",
+                            cx,
+                        );
+                    }
+                    this.save_failed = saved.is_err();
                 }
             });
         })
         .detach();
+    }
+
+    /// Write settings and layouts without waiting for the timer.
+    fn save_now(&mut self) -> std::io::Result<()> {
+        self.preferences = self.current_preferences();
+        self.preferences.save();
+        self.layout_store.save(&self.layouts, true)
     }
 
     fn capture_window_bounds(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -7221,4 +7307,24 @@ pub fn run(
             }
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_settings_files_still_load() {
+        let text = r#"{
+            "window": null, "sort_column": 4, "sort_descending": false,
+            "widths": [420.0, 124.0, 170.0, 76.0, 140.0, 88.0, 88.0, 66.0],
+            "name_auto_grow": true, "view": 1, "theme": "light", "refresh_ms": 2000
+        }"#;
+        let preferences: UiPrefs = serde_json::from_str(text).unwrap();
+        assert_eq!(preferences.theme, "light");
+        assert_eq!(preferences.active_layout, "full");
+        assert!(preferences.layout_order.is_empty());
+        assert_eq!(preferences.switcher, "sidebar");
+        assert_eq!(preferences.widths[4], 140.0);
+    }
 }
