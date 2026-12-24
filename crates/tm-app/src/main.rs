@@ -380,7 +380,7 @@ fn dump_snapshot() -> Result<(), String> {
     for process in processes.iter().take(20) {
         println!(
             "{:<30} {:<22} {:<16} {:>7} {:>11} {:>11} {:>11} {:>8}",
-            truncate_for_terminal(process.display_name(), 30),
+            truncate_for_terminal(&process.display_name(), 30),
             truncate_for_terminal(process.publisher.as_deref().unwrap_or("—"), 22),
             if process.efficiency_mode {
                 "Efficiency mode"

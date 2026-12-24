@@ -23,7 +23,7 @@ pub use model::{
     CpuDeviceSnapshot, CpuTimes, DevicesSnapshot, DiskDeviceSnapshot, GpuDeviceSnapshot,
     IntegrationStatus, NetworkAccess, NetworkDeviceSnapshot, ProcessDetails, ProcessKey,
     ProcessReading, ProcessSnapshot, ServiceSnapshot, ServiceState, Snapshot, SystemReading,
-    SystemSnapshot, TaskManagerIntegration, clean_description,
+    SystemSnapshot, TaskManagerIntegration, clean_description, one_line,
 };
 pub use parts::{Area, BuiltIn, CATALOG_REVISION, DataNeeds, PartSpec, catalog, part};
 pub use query::{ProcessSort, ProcessSortColumn, SortDirection, filter_processes, sort_processes};

@@ -4,6 +4,7 @@
 //! process name and PID.
 
 use crate::command::ProcessTarget;
+use crate::model::one_line;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndPrompt {
@@ -18,8 +19,9 @@ pub fn end_task_prompt(
     targets: &[ProcessTarget],
     tree: bool,
 ) -> EndPrompt {
-    let describe = |target: &ProcessTarget| format!("{} (PID {})", target.name, target.key.pid);
-    let mut heading = if display_name == main.name {
+    let describe =
+        |target: &ProcessTarget| format!("{} (PID {})", one_line(&target.name), target.key.pid);
+    let mut heading = if display_name == one_line(&main.name) {
         describe(main)
     } else {
         format!("{display_name}: {}", describe(main))
@@ -111,5 +113,12 @@ mod tests {
             "Web Browser: browser.exe (PID 4412) and 2 more processes, including everything it started"
         );
         assert_eq!(tree.items.len(), 3);
+    }
+
+    #[test]
+    fn a_process_name_cannot_reorder_the_prompt() {
+        let main = target(12, "gpj.\u{202E}exe");
+        let prompt = end_task_prompt("Photo", &main, std::slice::from_ref(&main), false);
+        assert_eq!(prompt.heading, "Photo: gpj.exe (PID 12)");
     }
 }

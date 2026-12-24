@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use customize::{
-    CommandGate, CustomizeState, Flow, GateError, PartMenu, customize_bar, customize_popups,
-    editable, page_shield, with_part_menu,
+    CommandGate, CustomizeState, Flow, GateError, PartMenu, QuickUndo, customize_bar,
+    customize_popups, editable, page_shield, with_part_menu,
 };
 use flume::{Receiver, Sender};
 use gpui::{
@@ -29,13 +29,14 @@ use gpui::{
     WindowOptions, canvas, div, point, px, size, uniform_list,
 };
 use gpui_platform::application;
-use layout_store::{LayoutStore, LegacyTable, SwitcherPosition};
+use layout_store::{LayoutStore, LegacyTable, SwitcherPosition, write_safely};
 use layout_switcher::{
     SwitcherMenu, layouts_settings, page_title, render_switcher_menu, reset_dialog,
     sidebar_switcher, switcher_tabs, title_switcher,
 };
 use process_parts::{
-    render_menu, render_toolbar, shortcut_hints, shortcut_view, tab_view, view_after_layout_change,
+    render_menu, render_toolbar, search_keeps_focus, shortcut_hints, shortcut_view, tab_view,
+    view_after_layout_change,
 };
 use process_table::{
     CellContext, ResizeDrag, column_widths, heat_hex, lead_column, metric_cell, process_sort,
@@ -49,7 +50,7 @@ use tm_core::{
     ProcessTarget, ServiceAction, ServiceSnapshot, ServiceState, Snapshot, SystemSnapshot,
     TaskManagerIntegration, build_process_groups, end_task_prompt, filter_processes, format_bytes,
     format_disk_rate, format_gpu_percent, format_network_rate, format_percent,
-    format_percent_header,
+    format_percent_header, one_line,
 };
 
 trait RestrictUniformListScroll {
@@ -911,14 +912,15 @@ impl UiPrefs {
         self
     }
 
-    fn save(&self) {
-        let path = Self::path();
+    fn save(&self) -> std::io::Result<()> {
+        self.save_to(&Self::path())
+    }
+
+    fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)?;
         }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, json);
-        }
+        write_safely(path, &serde_json::to_string_pretty(self)?)
     }
 
     fn legacy_table(&self) -> LegacyTable {
@@ -1041,7 +1043,7 @@ struct SpikeApp {
     customize: Option<CustomizeState>,
     part_menu: Option<PartMenu>,
     /// Layouts from before a quick hide, while its notice is showing.
-    notice_undo: Option<LayoutSet>,
+    notice_undo: Option<QuickUndo>,
 }
 
 impl SpikeApp {
@@ -1144,6 +1146,13 @@ impl SpikeApp {
             this.customize = None;
             let _ = this.save_now();
             async {}
+        })
+        .detach();
+        // Closing the window releases this view before the app quits, so the
+        // handler above only covers signing out of Windows.
+        cx.on_release(|this, _| {
+            this.customize = None;
+            let _ = this.save_now();
         })
         .detach();
         if !loaded.damaged.is_empty() {
@@ -1376,6 +1385,7 @@ impl SpikeApp {
     fn after_layout_change(&mut self) {
         let needs = self.layouts.active().content.needs();
         self.data_needs.store(needs.bits(), Ordering::Relaxed);
+        self.query_focused &= search_keeps_focus(&self.layouts.active().content, &self.query);
         let view = view_after_layout_change(self.view, &self.layouts.active().content);
         if self.view != view {
             self.view = view;
@@ -1387,10 +1397,12 @@ impl SpikeApp {
     /// Write settings and layouts without waiting for the timer.
     fn save_now(&mut self) -> std::io::Result<()> {
         self.preferences = self.current_preferences();
-        self.preferences.save();
+        let settings = self.preferences.save();
         // Deleted layouts can still be undone while customizing.
-        self.layout_store
-            .save(&self.layouts, self.customize.is_none())
+        let layouts = self
+            .layout_store
+            .save(&self.layouts, self.customize.is_none());
+        settings.and(layouts)
     }
 
     fn capture_window_bounds(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -1742,7 +1754,7 @@ impl SpikeApp {
             name: process.name.clone(),
             efficiency_mode: process.efficiency_mode,
         };
-        let prompt = end_task_prompt(process.display_name(), &main, &targets, tree);
+        let prompt = end_task_prompt(&process.display_name(), &main, &targets, tree);
         self.modal = ModalState::EndTask { prompt, targets };
         window.focus(&self.focus, cx);
         cx.notify();
@@ -2458,6 +2470,8 @@ impl SpikeApp {
             }
             "backspace" => {
                 if self.query.pop().is_some() {
+                    self.query_focused =
+                        search_keeps_focus(&self.layouts.active().content, &self.query);
                     self.rebuild_rows();
                     cx.notify();
                 }
@@ -2794,6 +2808,10 @@ impl Render for SpikeApp {
             );
 
         if let Some((ok, notice)) = self.notice.clone() {
+            let can_undo = self
+                .notice_undo
+                .as_ref()
+                .is_some_and(|undo| undo.applies_to(&self.layouts));
             root = root.child(
                 div()
                     .id("spike-notice")
@@ -2822,7 +2840,7 @@ impl Render for SpikeApp {
                     .items_center()
                     .gap_3()
                     .child(notice)
-                    .children(self.notice_undo.is_some().then(|| {
+                    .children(can_undo.then(|| {
                         flat_action_button(
                             "notice-undo",
                             "Undo",
@@ -5264,7 +5282,7 @@ fn details_view(
                     let detail = |value: String| known(DataNeeds::DETAILS, value);
                     row = row
                         .child(detail_cell(
-                            process.name.clone(),
+                            one_line(&process.name).into_owned(),
                             DetailsColumn::Name.width(),
                             false,
                             text_color,
@@ -5381,10 +5399,10 @@ fn details_view(
                         .child(detail_cell(
                             known(
                                 DataNeeds::COMMAND_LINE,
-                                details
-                                    .command_line
-                                    .clone()
-                                    .unwrap_or_else(|| "-".to_string()),
+                                details.command_line.as_deref().map_or_else(
+                                    || "-".to_string(),
+                                    |line| one_line(line).into_owned(),
+                                ),
                             ),
                             DetailsColumn::CommandLine.width(),
                             false,
@@ -6896,5 +6914,21 @@ mod tests {
         );
         let collected = process_details(&process, DataNeeds::ALL);
         assert!(!collected.contains("Not collected"), "{collected}");
+    }
+
+    #[test]
+    fn a_failed_settings_save_keeps_the_last_version() {
+        let dir = std::env::temp_dir().join(format!("oxet-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("ui-state.json");
+        let mut preferences = UiPrefs::default();
+        preferences.save_to(&path).unwrap();
+        let first = std::fs::read_to_string(&path).unwrap();
+        // The new version cannot be written where it goes first.
+        std::fs::create_dir(dir.join("ui-state.json.tmp")).unwrap();
+        preferences.theme = "light".to_string();
+        assert!(preferences.save_to(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

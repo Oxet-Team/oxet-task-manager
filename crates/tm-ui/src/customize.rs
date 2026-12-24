@@ -227,6 +227,31 @@ fn step_focus(order: &[Focus], current: Option<Focus>, forward: bool) -> Focus {
     order[index]
 }
 
+/// Way back from hiding one part outside Customize mode. Only offered while
+/// nothing else about the layouts has changed.
+#[derive(Clone)]
+pub(crate) struct QuickUndo {
+    before: LayoutSet,
+    after: LayoutSet,
+}
+
+impl QuickUndo {
+    fn new(before: LayoutSet, after: &LayoutSet) -> Self {
+        Self {
+            before,
+            after: after.clone(),
+        }
+    }
+
+    pub(crate) fn applies_to(&self, current: &LayoutSet) -> bool {
+        self.after == *current
+    }
+
+    fn restore(self, current: &LayoutSet) -> Option<LayoutSet> {
+        self.applies_to(current).then_some(self.before)
+    }
+}
+
 #[derive(Clone, PartialEq)]
 struct DropTarget {
     area: Area,
@@ -288,6 +313,7 @@ impl SpikeApp {
             return;
         }
         self.modal = ModalState::None;
+        self.notice_undo = None;
         self.query.clear();
         self.query_focused = false;
         self.commands.set_locked(true);
@@ -426,7 +452,7 @@ impl SpikeApp {
                 self.persist_preferences(cx);
                 let label = part(area, id).map_or("Part", |part| part.label);
                 self.show_notice(true, &format!("{label} hidden."), cx);
-                self.notice_undo = Some(before);
+                self.notice_undo = Some(QuickUndo::new(before, &self.layouts));
             }
             Err(error) => self.show_notice(false, &error.to_string(), cx),
         }
@@ -435,7 +461,11 @@ impl SpikeApp {
 
     pub(crate) fn undo_quick_hide(&mut self, cx: &mut Context<Self>) {
         self.notice = None;
-        if let Some(before) = self.notice_undo.take() {
+        if let Some(before) = self
+            .notice_undo
+            .take()
+            .and_then(|undo| undo.restore(&self.layouts))
+        {
             self.layouts = before;
             self.after_layout_change();
             self.persist_preferences(cx);
@@ -1406,5 +1436,18 @@ mod tests {
         assert_eq!(step_focus(&order, Some(Focus::Done), true), Focus::Name);
         assert_eq!(step_focus(&order, Some(Focus::Name), false), Focus::Done);
         assert_eq!(step_focus(&order, Some(Focus::Reset), true), Focus::Name);
+    }
+
+    #[test]
+    fn quick_undo_never_discards_later_changes() {
+        let before = LayoutSet::built_ins();
+        let mut set = before.clone();
+        set.hide(Area::Columns, "gpu").unwrap();
+        let undo = QuickUndo::new(before.clone(), &set);
+        assert!(undo.applies_to(&set));
+        assert_eq!(undo.clone().restore(&set), Some(before));
+        set.create_from_active();
+        assert!(!undo.applies_to(&set));
+        assert_eq!(undo.restore(&set), None);
     }
 }
