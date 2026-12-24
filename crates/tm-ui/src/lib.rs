@@ -1,5 +1,6 @@
 //! GPUI presentation layer for Oxet Task Manager.
 
+mod customize;
 mod layout_store;
 mod layout_switcher;
 mod process_parts;
@@ -14,6 +15,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use customize::{
+    CommandGate, CustomizeState, Flow, GateError, PartMenu, customize_bar, customize_popups,
+    editable, page_shield, with_part_menu,
+};
 use flume::{Receiver, Sender};
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, FocusHandle,
@@ -977,7 +982,7 @@ struct SpikeApp {
     rows: Vec<FlatRow>,
     expanded: HashSet<ProcessKey>,
     selected: Option<ProcessKey>,
-    commands: Sender<AppCommand>,
+    commands: CommandGate,
     menu: Option<MenuState>,
     modal: ModalState,
     view: View,
@@ -1024,6 +1029,11 @@ struct SpikeApp {
     /// The last save failed and the user has been told.
     save_failed: bool,
     switcher_menu: Option<SwitcherMenu>,
+    /// Set while Customize mode is on.
+    customize: Option<CustomizeState>,
+    part_menu: Option<PartMenu>,
+    /// Layouts from before a quick hide, while its notice is showing.
+    notice_undo: Option<LayoutSet>,
 }
 
 impl SpikeApp {
@@ -1122,6 +1132,7 @@ impl SpikeApp {
         let this_later = cx.weak_entity();
         cx.on_app_quit(|this, _| {
             // Changes made just before closing are still waiting for the timer.
+            this.customize = None;
             let _ = this.save_now();
             async {}
         })
@@ -1143,7 +1154,7 @@ impl SpikeApp {
             rows: Vec::new(),
             expanded: HashSet::new(),
             selected: None,
-            commands,
+            commands: CommandGate::new(commands),
             menu: None,
             modal: ModalState::None,
             view,
@@ -1189,6 +1200,9 @@ impl SpikeApp {
             switcher,
             save_failed: false,
             switcher_menu: None,
+            customize: None,
+            part_menu: None,
+            notice_undo: None,
         }
     }
 
@@ -1196,12 +1210,14 @@ impl SpikeApp {
         self.notice_seq = self.notice_seq.wrapping_add(1);
         let seq = self.notice_seq;
         self.notice = Some((ok, message.to_string()));
+        self.notice_undo = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(NOTICE_DURATION).await;
             let _ = this.update(cx, |this, cx| {
                 if this.notice_seq == seq {
                     this.notice = None;
+                    this.notice_undo = None;
                     cx.notify();
                 }
             });
@@ -1290,6 +1306,9 @@ impl SpikeApp {
     }
 
     fn set_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        if view == View::Settings {
+            self.finish_customizing(cx);
+        }
         if self.view != view {
             self.view = view;
             self.menu = None;
@@ -1330,6 +1349,7 @@ impl SpikeApp {
 
     /// Change layouts, then redraw and save.
     fn update_layouts(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut LayoutSet)) {
+        self.notice_undo = None;
         change(&mut self.layouts);
         self.after_layout_change();
         self.persist_preferences(cx);
@@ -1349,7 +1369,9 @@ impl SpikeApp {
     fn save_now(&mut self) -> std::io::Result<()> {
         self.preferences = self.current_preferences();
         self.preferences.save();
-        self.layout_store.save(&self.layouts, true)
+        // Deleted layouts can still be undone while customizing.
+        self.layout_store
+            .save(&self.layouts, self.customize.is_none())
     }
 
     fn capture_window_bounds(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -1621,8 +1643,14 @@ impl SpikeApp {
     }
 
     fn send_command(&mut self, command: AppCommand, cx: &mut Context<Self>) {
-        if self.commands.send(command).is_err() {
-            self.show_notice(false, "Action worker unavailable", cx);
+        match self.commands.send(command) {
+            Ok(()) => {}
+            Err(GateError::Customizing) => {
+                self.show_notice(false, "Finish customizing first.", cx);
+            }
+            Err(GateError::WorkerGone) => {
+                self.show_notice(false, "Action worker unavailable", cx);
+            }
         }
         self.menu = None;
         self.modal = ModalState::None;
@@ -2214,6 +2242,17 @@ impl SpikeApp {
             ModalState::None => {}
         }
 
+        if self.customizing() && self.switcher_menu.is_none() {
+            self.handle_customize_key(event, cx);
+            return;
+        }
+        if self.part_menu.is_some() {
+            if key == "escape" {
+                self.part_menu = None;
+                cx.notify();
+            }
+            return;
+        }
         if self.switcher_menu.is_some() {
             if key == "escape" {
                 self.switcher_menu = None;
@@ -2531,6 +2570,9 @@ impl Render for SpikeApp {
                                             .bg(rgb(if selected { SELECTED_BG } else { TABLE_BG }))
                                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                                                 left_entity.update(cx, |this, cx| {
+                                                    if this.customizing() {
+                                                        return;
+                                                    }
                                                     this.selected = Some(key);
                                                     this.query_focused = false;
                                                     if is_group {
@@ -2546,6 +2588,13 @@ impl Render for SpikeApp {
                                                 let right_entity = right_entity.clone();
                                                 move |event, _window, cx| {
                                                     right_entity.update(cx, |this, cx| {
+                                                        if this.customizing() {
+                                                            this.open_editable_menu(
+                                                                event.position,
+                                                                cx,
+                                                            );
+                                                            return;
+                                                        }
                                                         this.open_menu(
                                                             key,
                                                             event.position.x,
@@ -2704,7 +2753,18 @@ impl Render for SpikeApp {
                     .min_w(px(0.0))
                     .min_h(px(0.0))
                     .children(switcher_tabs(self, cx))
-                    .child(main_panel),
+                    .children(customize_bar(self, cx))
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .min_h(px(0.0))
+                            .child(main_panel)
+                            .children(page_shield(self)),
+                    ),
             );
 
         if let Some((ok, notice)) = self.notice.clone() {
@@ -2731,7 +2791,22 @@ impl Render for SpikeApp {
                             cx.notify();
                         }),
                     )
-                    .child(notice),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(notice)
+                    .children(self.notice_undo.is_some().then(|| {
+                        flat_action_button(
+                            "notice-undo",
+                            "Undo",
+                            true,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.undo_quick_hide(cx);
+                            }),
+                        )
+                    })),
             );
         }
 
@@ -2754,7 +2829,9 @@ impl Render for SpikeApp {
             root = root.child(backdrop).child(menu_el);
         }
 
-        root = root.children(render_switcher_menu(self, viewport, cx));
+        root = root
+            .children(render_switcher_menu(self, viewport, cx))
+            .children(customize_popups(self, viewport, cx));
 
         match modal_state {
             ModalState::ConfirmReset { all } => {
@@ -3529,6 +3606,7 @@ fn render_sidebar(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> 
         item.into_any_element()
     };
 
+    let mut tabs = Vec::new();
     for tab in content.visible(Area::Tabs) {
         let Some(target) = tab_view(tab.id) else {
             continue;
@@ -3540,7 +3618,26 @@ fn render_sidebar(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> 
             View::Services => ("tm-nav-services", "\u{E90F}"),
             View::Settings => continue,
         };
-        sidebar = sidebar.child(nav_item(id, glyph, tab.label, target, view == target));
+        tabs.push((tab, nav_item(id, glyph, tab.label, target, view == target)));
+    }
+    let settings_item = nav_item(
+        "tm-nav-settings",
+        "\u{E713}",
+        "Settings",
+        View::Settings,
+        view == View::Settings,
+    );
+    for (tab, item) in tabs {
+        sidebar = sidebar.child(if app.customizing() {
+            let flow = if compact {
+                Flow::IconColumn
+            } else {
+                Flow::Column
+            };
+            editable(app, tab, flow, item, cx).into_any_element()
+        } else {
+            with_part_menu(Area::Tabs, tab.id, div().child(item), cx).into_any_element()
+        });
     }
     sidebar = sidebar.child(div().flex_1());
     if !compact {
@@ -3556,13 +3653,7 @@ fn render_sidebar(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> 
     sidebar = sidebar
         .child(div().h(px(1.0)).w_full().bg(rgb(0x2a2a2a)).mb_1())
         .children(switcher)
-        .child(nav_item(
-            "tm-nav-settings",
-            "\u{E713}",
-            "Settings",
-            View::Settings,
-            view == View::Settings,
-        ));
+        .child(settings_item);
     sidebar.into_any_element()
 }
 

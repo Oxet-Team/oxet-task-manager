@@ -6,11 +6,12 @@ use gpui::{
     StatefulInteractiveElement, Styled, StyledImage, Window, div, img, px,
 };
 use tm_core::{
-    Area, DataNeeds, LayoutContent, ProcessSnapshot, ProcessSort, ProcessSortColumn, SavedSort,
-    SortDirection, SystemSnapshot, format_bytes, format_disk_rate, format_gpu_percent,
+    Area, DataNeeds, LayoutContent, PartSpec, ProcessSnapshot, ProcessSort, ProcessSortColumn,
+    SavedSort, SortDirection, SystemSnapshot, format_bytes, format_disk_rate, format_gpu_percent,
     format_network_rate, format_percent, format_percent_header, part,
 };
 
+use crate::customize::{Flow, editable};
 use crate::theme::{self, rgb};
 use crate::{
     DIM, FlatProcess, GREEN, HEADER_BG, HEAT_BASE, HEAT_TOP, MUTED, SpikeApp, TEXT, blend_hex,
@@ -268,10 +269,12 @@ impl SpikeApp {
         event: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
+        self.record_resize();
         if column == "name" {
             self.layouts.set_name_auto_grow(false);
             self.layouts.set_width(column, width);
         }
+        self.notice_undo = None;
         self.resizing = Some(ResizeDrag {
             column,
             start_x: event.position.x,
@@ -297,7 +300,6 @@ pub(crate) fn render_header(
     cx: &mut Context<SpikeApp>,
 ) -> AnyElement {
     let sort = process_sort(&app.layouts.active().content);
-    let system = app.snapshot.as_ref().map(|snapshot| &snapshot.system);
     let mut header = div()
         .id("table-header")
         .flex()
@@ -324,43 +326,15 @@ pub(crate) fn render_header(
             SortDirection::Descending => " ↓",
         };
         let label = format!("{}{arrow}", column.label);
-        let mut cell = div()
-            .id(("header-cell", column_key(id)))
-            .relative()
-            .flex()
-            .items_center()
-            .h_full()
-            .w(px(width))
-            .flex_shrink_0()
-            .px_2()
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x2d2d2d)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                    this.toggle_sort(sort_column, cx);
-                }),
-            );
-        if column_style(id).metric {
-            cell = cell
-                .flex_col()
-                .items_end()
-                .justify_center()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT))
-                        .child(header_percent(id, system)),
-                )
-                .child(div().text_xs().text_color(rgb(MUTED)).child(label));
-        } else {
-            cell = cell
-                .justify_start()
+        let mut cell = if app.customizing() {
+            editable(app, column, Flow::Row, column.label.into_any_element(), cx)
+                .h_full()
+                .w(px(width))
+                .flex_shrink_0()
                 .text_xs()
-                .text_color(rgb(MUTED))
-                .child(label);
-        }
+        } else {
+            sortable_header(app, column, sort_column, label, width, cx)
+        };
         cell = cell
             .child(
                 div()
@@ -392,6 +366,64 @@ pub(crate) fn render_header(
         header = header.child(cell);
     }
     header.into_any_element()
+}
+
+fn sortable_header(
+    app: &SpikeApp,
+    column: &'static PartSpec,
+    sort_column: ProcessSortColumn,
+    label: String,
+    width: f32,
+    cx: &mut Context<SpikeApp>,
+) -> gpui::Stateful<gpui::Div> {
+    let id = column.id;
+    let mut cell = div()
+        .id(("header-cell", column_key(id)))
+        .relative()
+        .flex()
+        .items_center()
+        .h_full()
+        .w(px(width))
+        .flex_shrink_0()
+        .px_2()
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(0x2d2d2d)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                this.toggle_sort(sort_column, cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                this.open_part_menu(Area::Columns, id, event, cx);
+            }),
+        );
+    if column_style(id).metric {
+        cell = cell
+            .flex_col()
+            .items_end()
+            .justify_center()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(TEXT))
+                    .child(header_percent(
+                        id,
+                        app.snapshot.as_ref().map(|snapshot| &snapshot.system),
+                    )),
+            )
+            .child(div().text_xs().text_color(rgb(MUTED)).child(label));
+    } else {
+        cell = cell
+            .justify_start()
+            .text_xs()
+            .text_color(rgb(MUTED))
+            .child(label);
+    }
+    cell
 }
 
 /// Stable number for element IDs, independent of the column's position.

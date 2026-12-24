@@ -7,6 +7,7 @@ use gpui::{
 };
 use tm_core::LayoutSet;
 
+use crate::customize::customize_row;
 use crate::layout_store::SwitcherPosition;
 use crate::process_table::text_tooltip;
 use crate::theme::rgb;
@@ -51,15 +52,9 @@ fn layout_drop_index(order: &[&str], dragged: &str, target: &str) -> Option<usiz
 impl SpikeApp {
     pub(crate) fn switch_layout(&mut self, id: &str, cx: &mut Context<Self>) {
         self.switcher_menu = None;
+        self.commit_name(cx);
         self.update_layouts(cx, |layouts| {
             layouts.switch(id);
-        });
-    }
-
-    pub(crate) fn new_layout(&mut self, cx: &mut Context<Self>) {
-        self.switcher_menu = None;
-        self.update_layouts(cx, |layouts| {
-            layouts.create_from_active();
         });
     }
 
@@ -257,10 +252,28 @@ pub(crate) fn switcher_tabs(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> Optio
                     .hover(|s| s.bg(rgb(0x222222)))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, _, _, cx| this.new_layout(cx)),
+                        cx.listener(|this, _, window, cx| this.new_layout(window, cx)),
                     )
                     .child("+"),
             )
+            .children((!app.customizing()).then(|| {
+                div()
+                    .id("tm-tabs-customize")
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .h(px(32.0))
+                    .px_4()
+                    .text_sm()
+                    .cursor_pointer()
+                    .text_color(rgb(MUTED))
+                    .hover(|s| s.bg(rgb(0x222222)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| this.start_customizing(window, cx)),
+                    )
+                    .child("Customize")
+            }))
             .into_any_element(),
     )
 }
@@ -274,7 +287,7 @@ pub(crate) fn render_switcher_menu(
     let menu = app.switcher_menu?;
     let layouts = app.layouts.layouts();
     let list_height = layouts.len().min(VISIBLE_LAYOUTS) as f32 * ROW_HEIGHT;
-    let height = list_height + ROW_HEIGHT + 19.0;
+    let height = list_height + 2.0 * ROW_HEIGHT + 19.0;
     let top = if menu.upward {
         menu.y.as_f32() - height
     } else {
@@ -337,10 +350,11 @@ pub(crate) fn render_switcher_menu(
             row("tm-switch-new".into())
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, _, cx| this.new_layout(cx)),
+                    cx.listener(|this, _, window, cx| this.new_layout(window, cx)),
                 )
                 .child("New layout from this one"),
-        );
+        )
+        .child(customize_row(cx));
     Some(
         div()
             .id("tm-switcher-backdrop")
@@ -411,6 +425,16 @@ pub(crate) fn layouts_settings(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> Ve
 
     vec![
         layout_list(&app.layouts, cx),
+        settings_row(
+            "Customize current layout",
+            "Hide, move and add back tabs, columns, toolbar buttons and menu items.",
+            flat_action_button(
+                "settings-customize",
+                "Customize",
+                true,
+                cx.listener(|this, _, window, cx| this.start_customizing(window, cx)),
+            ),
+        ),
         settings_row(
             "Switcher position",
             "Where the layout switcher is shown, in every layout.",
