@@ -5,6 +5,7 @@ mod command;
 mod format;
 mod group;
 mod model;
+mod parts;
 mod query;
 mod tracker;
 
@@ -20,5 +21,6 @@ pub use model::{
     ProcessReading, ProcessSnapshot, ServiceSnapshot, ServiceState, Snapshot, SystemReading,
     SystemSnapshot, TaskManagerIntegration,
 };
+pub use parts::{Area, BuiltIn, CATALOG_REVISION, DataNeeds, PartSpec, catalog, part};
 pub use query::{ProcessSort, ProcessSortColumn, SortDirection, filter_processes, sort_processes};
 pub use tracker::RateTracker;
