@@ -818,11 +818,12 @@ fn _type_checks(_: PCSTR, _: HWND, _: HANDLE, _: STORAGE_BUS_TYPE) {}
 mod tests {
     use super::*;
     use crate::pdh::PdhSampler;
+    use tm_core::DataNeeds;
 
     #[test]
     fn enumerates_devices() {
         let mut catalog = DeviceCatalog::new();
-        let Some(mut sampler) = PdhSampler::new() else {
+        let Some(mut sampler) = PdhSampler::new(DataNeeds::ALL) else {
             return;
         };
         let _ = sampler.sample();
