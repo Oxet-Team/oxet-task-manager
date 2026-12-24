@@ -16,6 +16,12 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
 
 - GPUI 0.3 window (`tm-ui`) with live collector snapshots and a separate native action worker thread.
 - **Sidebar navigation:** Processes, Performance, Details, and Services views (collapses to an icon rail on narrow windows; Ctrl+1 / Ctrl+2 / Ctrl+3 / Ctrl+4 switch views). Settings opens from the bottom-left gear or Ctrl+, and is not a tab.
+- **Layouts:** several named layouts, starting with **Full**, **Simple** and **Gaming**. Each one has its own tabs, Processes columns (order, width and sorting), toolbar and process menu. The switcher sits in the sidebar, next to the page title, or as tabs along the top (**Settings > Layouts**).
+- **Customize mode (Ctrl+E):** change the app in place. Drag parts to move them, press **×** to remove them, and use **+ Add** to bring them back. Undo covers every change until you press **Done**. No task can be ended and no service changed while customizing. Right-click a column, tab or toolbar button to hide it quickly.
+  - By keyboard: Tab moves between parts, arrow keys move the selected part, Delete removes it, Ctrl+Z undoes, Esc finishes.
+  - Settings, one tab, and one of Name, Process name or PID always stay.
+  - The contents of Performance, Details and Services cannot be customized yet.
+- **Less shown, less collected:** Oxet only collects per-process network and GPU use, private RAM, services and Details fields when the current layout shows them.
 - **Performance tab:** flat Task Manager-style layout with continuous 60-sample line/area graphs (60 seconds at the default `1s` refresh) and a dynamic resource list covering every physical disk, active network adapter, and hardware GPU plus CPU and RAM.
   - Each resource has its own tab: **CPU** (speed, base speed, sockets/cores/logical processors, virtualization, uptime, per-core graphs), **RAM** (usage graph, composition bar, cached/modified/standby/commit stats), **Disk N** (active-time + read/write graphs, model, type such as `SSD (NVMe)` / `HDD (SATA)`, letters, capacity, free space), **Network** (auto-scaled throughput graph, send/receive subgraphs, link speed, adapter description, status), **GPU N** (utilization + dedicated/shared RAM graphs, adapter name, driver version).
   - Default network list mirrors Task Manager (active Ethernet/Wi-Fi adapters such as Realtek and VMware VMnet); **Show all adapters** in the header reveals disconnected/tunnel/virtual adapters (Wi-Fi, Bluetooth, Tailscale, Hyper-V, Wi-Fi Direct).
@@ -25,9 +31,10 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
 - **Services tab:** SCM service table with Name, PID, Description, Status, and Group, live state polling, search, **Start**, **Stop**, **Restart**, and **Open Services**. Stop/Restart confirm first; access-denied errors are reported without auto-elevation or force-stopping dependencies.
 - **Settings:** flat rows opened from the bottom-left gear. Includes **Theme** (Dark / Light / System, following Windows appearance), restart-as-administrator for per-process network access, Windows Task Manager replacement, refresh interval (`1s` / `2s` / `5s`), confirm-before-ending tasks, restore last page/window, reset layout, reset all settings, and About.
 - Dense, virtualized process table modeled on modern Task Manager:
-  - **Name**, **Status** (`Efficiency mode` when Windows EcoQoS is active), **Publisher**
+  - **Name** (the software's own description), **Process name**, **PID** and **Command line**. End-task confirmations always show the real process name and PID.
+  - **Status** (`Efficiency mode` when Windows EcoQoS is active), **Publisher**
   - **CPU %** with total CPU percentage in the column header
-  - **RAM** (private working set) with total RAM percentage in the header
+  - **RAM** (private working set) with total RAM percentage in the header, and **RAM (full)** for the full working set
   - **Disk** throughput with system disk-active percentage in the header
   - **Network** Mbps with busiest-adapter link percentage in the header
   - **GPU %** with overall GPU percentage in the header
@@ -35,7 +42,7 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
 - No title banner, summary cards, or footer chrome — the toolbar and table fill the window.
 - **Processes toolbar:** title, search box (`name`, `publisher`, or PID, with clear button), **Run new task**, **End task**, **Efficiency mode**, and **Pause/Resume** actions.
 - **Keyboard:** Arrow keys select rows (Home/End/PageUp/PageDown jump), Enter expands a group, Delete opens End task, Ctrl+F focuses search, Ctrl+C copies selected details, Escape clears or closes.
-- **Persistence:** window size/position/maximized state, sort column/direction, column widths, view, theme, settings, Performance resource/layout, and Details sorting restore from `%LOCALAPPDATA%\Oxet\Task Manager\ui-state.json`. Second instances focus the running window; saved windows restore on their previous monitor.
+- **Persistence:** window size/position/maximized state, sort column/direction, column widths, view, theme, settings, Performance resource/layout, and Details sorting restore from `%LOCALAPPDATA%\Oxet\Task Manager\ui-state.json`. Each layout is saved in its own file in the `layouts` folder beside it. Second instances focus the running window; saved windows restore on their previous monitor.
 - **Grouped categories:** `Apps (N)`, `Background processes (N)`, and `Windows processes (N)` sections. Packaged apps group processes that share an AppUserModelID under the app row; classic apps group same-executable-name descendants only. Different-name helpers stay separate `Background processes` or `Windows processes` rows; child rows indent underneath and the group row shows an aggregate. Children of Explorer are deliberately not absorbed into Explorer.
 - **Selection and expansion:** click a row to select it; click the `▾`/`▸` area (or double-click / press Space/Enter on a group row) to expand or collapse it. Category headers are not selectable.
 - **Context menu:** custom dark menu with Expand/Collapse, End task, End process tree, Efficiency mode / Turn off efficiency mode, Details, Open file location, and Copy details. Actions resolve the target by PID + creation time, never by row index.
