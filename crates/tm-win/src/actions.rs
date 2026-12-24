@@ -400,7 +400,7 @@ fn end_task(targets: &[ProcessTarget]) -> ActionResult {
 
 /// The first target is the main process.
 fn ended_message(targets: &[ProcessTarget]) -> String {
-    let main = &targets[0].name;
+    let main = tm_core::one_line(&targets[0].name);
     match targets.len() - 1 {
         0 => format!("Ended {main}."),
         1 => format!("Ended {main} and 1 more process."),

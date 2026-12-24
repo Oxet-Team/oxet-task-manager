@@ -280,7 +280,7 @@ impl LayoutStore {
             if self.written.get(&layout.id) == Some(&text) && self.path(&layout.id).is_file() {
                 continue;
             }
-            self.write(&layout.id, &text)?;
+            write_safely(&self.path(&layout.id), &text)?;
             self.known.insert(layout.id.clone());
             self.written.insert(layout.id.clone(), text);
         }
@@ -304,18 +304,20 @@ impl LayoutStore {
         Ok(())
     }
 
-    fn write(&self, id: &str, text: &str) -> io::Result<()> {
-        let temporary = self.dir.join(format!("{id}.json.tmp"));
-        let mut file = fs::File::create(&temporary)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, self.path(id))
-    }
-
     fn path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.json"))
     }
+}
+
+/// Replace a file so that an interruption leaves the previous version whole.
+pub(crate) fn write_safely(path: &Path, text: &str) -> io::Result<()> {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let mut file = fs::File::create(&temporary)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temporary, path)
 }
 
 /// Sorted names of the `.json` files in the folder, without the extension.

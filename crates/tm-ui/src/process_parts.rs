@@ -76,6 +76,11 @@ pub(crate) fn view_after_layout_change(current: View, content: &LayoutContent) -
     tabs.first().copied().unwrap_or(View::Processes)
 }
 
+/// A search box the layout hides goes away again once it is empty.
+pub(crate) fn search_keeps_focus(content: &LayoutContent, query: &str) -> bool {
+    !query.is_empty() || content.shows(Area::Toolbar, "search")
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ToolbarState {
     pub paused: bool,
@@ -394,7 +399,7 @@ fn search_box(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> gpui::Stateful<gpui
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| {
                         this.query.clear();
-                        this.query_focused = true;
+                        this.query_focused = search_keeps_focus(&this.layouts.active().content, "");
                         this.rebuild_rows();
                         window.focus(&this.focus, cx);
                         cx.notify();
@@ -722,5 +727,14 @@ mod tests {
         assert!(view_after_layout_change(View::Services, &reordered) == View::Performance);
         // Shortcuts belong to the tab, not its position.
         assert!(shortcut_view(1, &reordered) == Some(View::Processes));
+    }
+
+    #[test]
+    fn a_cleared_search_box_goes_away_again_when_hidden() {
+        let mut content = simple();
+        assert!(search_keeps_focus(&content, ""));
+        content.toolbar.retain(|id| id != "search");
+        assert!(!search_keeps_focus(&content, ""));
+        assert!(search_keeps_focus(&content, "fire"));
     }
 }

@@ -130,7 +130,7 @@ impl ProcessSort {
 pub fn sort_processes(processes: &mut [ProcessSnapshot], sort: ProcessSort) {
     processes.sort_by(|a, b| {
         let primary = match sort.column {
-            ProcessSortColumn::Name => compare_names(a.display_name(), b.display_name()),
+            ProcessSortColumn::Name => compare_names(&a.display_name(), &b.display_name()),
             ProcessSortColumn::ProcessName => compare_names(&a.name, &b.name),
             ProcessSortColumn::Pid => a.key.pid.cmp(&b.key.pid),
             ProcessSortColumn::CommandLine => compare_optional_names(

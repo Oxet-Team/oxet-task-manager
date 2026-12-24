@@ -8,7 +8,7 @@ use gpui::{
 use tm_core::{
     Area, DataNeeds, LayoutContent, PartSpec, ProcessSnapshot, ProcessSort, ProcessSortColumn,
     SavedSort, SortDirection, SystemSnapshot, format_bytes, format_disk_rate, format_gpu_percent,
-    format_network_rate, format_percent, format_percent_header, part,
+    format_network_rate, format_percent, format_percent_header, one_line, part,
 };
 
 use crate::customize::{Flow, editable};
@@ -123,8 +123,15 @@ pub(crate) fn cell_value(id: &str, process: &ProcessSnapshot, collected: DataNee
         ),
         "publisher" => CellValue::from_option(process.publisher.clone(), "—"),
         "pid" => CellValue::Text(process.key.pid.to_string()),
-        "process_name" => CellValue::Text(process.name.clone()),
-        "command_line" => CellValue::from_option(process.details.command_line.clone(), "-"),
+        "process_name" => CellValue::Text(one_line(&process.name).into_owned()),
+        "command_line" => CellValue::from_option(
+            process
+                .details
+                .command_line
+                .as_deref()
+                .map(|line| one_line(line).into_owned()),
+            "-",
+        ),
         "cpu" => CellValue::Text(format!("{}%", format_percent(process.cpu_percent))),
         "ram" => CellValue::from_option(process.private_working_set_bytes.map(format_bytes), "—"),
         "ram_full" => CellValue::from_option(process.working_set_bytes.map(format_bytes), "-"),
@@ -470,8 +477,12 @@ pub(crate) fn render_cell(
         _ => MUTED,
     };
     let tooltip = match id {
-        "name" => Some(format!("{} (PID {})", process.name, process.key.pid)),
-        "command_line" if known => Some(text.clone()),
+        "name" => Some(format!(
+            "{} (PID {})",
+            one_line(&process.name),
+            process.key.pid
+        )),
+        "command_line" if known => process.details.command_line.clone(),
         _ => None,
     };
     let cell = if id == context.lead {
@@ -706,6 +717,16 @@ mod tests {
         assert_eq!(
             cell_value("pid", &groups[0].aggregate, DataNeeds::ALL),
             CellValue::Text("40".to_string())
+        );
+    }
+
+    #[test]
+    fn a_multi_line_command_line_stays_in_its_row() {
+        let mut process = process(7, 0);
+        process.details.command_line = Some("python -c \"a\nb\"".to_string());
+        assert_eq!(
+            cell_value("command_line", &process, DataNeeds::ALL),
+            CellValue::Text("python -c \"a b\"".to_string())
         );
     }
 }

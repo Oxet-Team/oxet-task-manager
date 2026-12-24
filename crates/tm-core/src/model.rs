@@ -1,5 +1,7 @@
 //! Framework-free domain types shared by the collector and the UI.
 
+use std::borrow::Cow;
+
 use crate::parts::DataNeeds;
 
 /// Stable identity for a process across samples.
@@ -354,27 +356,55 @@ pub struct ProcessSnapshot {
 
 impl ProcessSnapshot {
     /// Software name when there is one, otherwise the process name.
-    pub fn display_name(&self) -> &str {
-        self.description.as_deref().unwrap_or(&self.name)
+    pub fn display_name(&self) -> Cow<'_, str> {
+        match &self.description {
+            Some(description) => Cow::Borrowed(description),
+            None => one_line(&self.name),
+        }
     }
 }
 
 const MAX_DESCRIPTION_CHARS: usize = 120;
 
-/// Turn a version-resource description into one short line that cannot
-/// reorder or break the text around it.
+/// Characters that change the direction of the text around them.
+fn is_direction_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Text that stays on one line and cannot reorder or break the text around
+/// it. Runs of breaks and control characters become one space.
+pub fn one_line(raw: &str) -> Cow<'_, str> {
+    if !raw.chars().any(|c| c.is_control() || is_direction_mark(c)) {
+        return Cow::Borrowed(raw);
+    }
+    let mut line = String::with_capacity(raw.len());
+    for c in raw.chars().filter(|c| !is_direction_mark(*c)) {
+        if !c.is_control() {
+            line.push(c);
+        } else if !line.ends_with(' ') {
+            line.push(' ');
+        }
+    }
+    Cow::Owned(line)
+}
+
+/// Turn a version-resource description into one short line. `None` when
+/// nothing in it can be seen.
 pub fn clean_description(raw: &str) -> Option<String> {
-    let visible: String = raw
-        .chars()
-        .filter(|c| {
-            !matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-        })
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let line = visible.split_whitespace().collect::<Vec<_>>().join(" ");
+    let is_invisible = |c: char| {
+        c.is_whitespace()
+            || matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}')
+    };
+    let line = one_line(raw)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     let short: String = line.chars().take(MAX_DESCRIPTION_CHARS).collect();
     let short = short.trim_end();
-    (!short.is_empty()).then(|| short.to_string())
+    (!short.chars().all(is_invisible)).then(|| short.to_string())
 }
 
 /// A complete sample produced by [`crate::RateTracker`].
@@ -414,5 +444,24 @@ mod tests {
             120
         );
         assert_eq!(clean_description(" \u{200F}\n"), None);
+    }
+
+    #[test]
+    fn invisible_descriptions_are_ignored() {
+        assert_eq!(clean_description("\u{200B}\u{2060}"), None);
+        assert_eq!(clean_description("a\u{061C}b").as_deref(), Some("ab"));
+    }
+
+    #[test]
+    fn one_line_keeps_the_text_but_not_its_breaks() {
+        assert_eq!(
+            one_line("python -c \"import os\r\nprint(1)\""),
+            "python -c \"import os print(1)\""
+        );
+        // Plain text is not copied.
+        assert!(matches!(
+            one_line("notepad.exe  a"),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 }

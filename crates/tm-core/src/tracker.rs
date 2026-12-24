@@ -38,11 +38,20 @@ impl RateTracker {
     /// `collected` says which optional data the readings contain.
     pub fn ingest(
         &mut self,
-        system: SystemReading,
+        mut system: SystemReading,
         readings: Vec<ProcessReading>,
         elapsed_seconds: f64,
         collected: DataNeeds,
     ) -> Snapshot {
+        if !collected.contains(DataNeeds::GPU) {
+            // Counters that are still starting can report a false zero.
+            system.gpu_percent = None;
+            for gpu in &mut system.devices.gpus {
+                gpu.utilization_percent = None;
+                gpu.dedicated_memory_used_bytes = None;
+                gpu.shared_memory_used_bytes = None;
+            }
+        }
         self.sequence = self.sequence.wrapping_add(1);
         let elapsed_seconds = if elapsed_seconds.is_finite() && elapsed_seconds > 0.0 {
             elapsed_seconds
@@ -487,5 +496,24 @@ mod tests {
         assert_eq!(starting.collected, without_network);
         let running = tracker.ingest(reading(), Vec::new(), 1.0, DataNeeds::ALL);
         assert_eq!(running.collected, DataNeeds::ALL);
+    }
+
+    #[test]
+    fn gpu_use_is_unknown_until_it_is_collected() {
+        let mut tracker = RateTracker::new();
+        let reading = || {
+            let mut reading = system(0, 0, 0, GIB, GIB);
+            reading.gpu_percent = Some(0.0);
+            reading.devices.gpus = vec![crate::model::GpuDeviceSnapshot {
+                utilization_percent: Some(0.0),
+                ..Default::default()
+            }];
+            reading
+        };
+        let waiting = tracker.ingest(reading(), Vec::new(), 0.0, DataNeeds::NONE);
+        assert_eq!(waiting.system.gpu_percent, None);
+        assert_eq!(waiting.system.devices.gpus[0].utilization_percent, None);
+        let ready = tracker.ingest(reading(), Vec::new(), 1.0, DataNeeds::GPU);
+        assert_eq!(ready.system.gpu_percent, Some(0.0));
     }
 }
