@@ -335,7 +335,7 @@ fn dump_snapshot() -> Result<(), String> {
 
     println!("Oxet Task Manager — collector check");
     println!(
-        "{} CPU | {} Memory | {} Disk | {} Network | {} GPU",
+        "{} CPU | {} RAM | {} Disk | {} Network | {} GPU",
         format_percent_header(Some(system.cpu_percent)),
         format_percent_header(Some(system.memory_used_percent())),
         format_percent_header(system.disk_busy_percent),
@@ -343,7 +343,7 @@ fn dump_snapshot() -> Result<(), String> {
         format_percent_header(system.gpu_percent),
     );
     println!(
-        "CPU: {}% across {} logical processors | Memory: {} used of {} ({}%) | Commit: {} of {}",
+        "CPU: {}% across {} logical processors | RAM: {} used of {} ({}%) | Commit: {} of {}",
         format_percent(system.cpu_percent),
         system.logical_processor_count,
         format_bytes(system.physical_used_bytes),
@@ -360,7 +360,7 @@ fn dump_snapshot() -> Result<(), String> {
 
     println!(
         "{:<30} {:<22} {:<16} {:>7} {:>11} {:>11} {:>11} {:>8}",
-        "Name", "Publisher", "Status", "CPU %", "Memory", "Disk", "Network", "GPU"
+        "Name", "Publisher", "Status", "CPU %", "RAM", "Disk", "Network", "GPU"
     );
     for process in processes.iter().take(20) {
         println!(

@@ -1,6 +1,7 @@
 //! GPUI presentation layer for Oxet Task Manager.
 
 mod layout_store;
+mod process_table;
 mod theme;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -15,22 +16,26 @@ use flume::{Receiver, Sender};
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, FocusHandle,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ObjectFit, ParentElement, PathBuilder, Pixels, QuitMode, Render, RenderImage, ScrollHandle,
-    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription,
-    TaskExt, TitlebarOptions, UniformList, UniformListScrollHandle, Window, WindowAppearance,
-    WindowBounds, WindowOptions, canvas, div, img, point, px, size, uniform_list,
+    ParentElement, PathBuilder, Pixels, QuitMode, Render, RenderImage, ScrollHandle,
+    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, Subscription, TaskExt,
+    TitlebarOptions, UniformList, UniformListScrollHandle, Window, WindowAppearance, WindowBounds,
+    WindowOptions, canvas, div, point, px, size, uniform_list,
 };
 use gpui_platform::application;
 use layout_store::{LayoutStore, LegacyTable, SwitcherPosition};
+use process_table::{
+    CellContext, ResizeDrag, column_widths, heat_hex, lead_column, metric_cell, process_sort,
+    render_cell, render_header,
+};
 use serde::{Deserialize, Serialize};
 use theme::{rgb, rgba, set_light_theme};
 use tm_core::{
-    ActionResult, AppCommand, DiskDeviceSnapshot, EndPrompt, GpuDeviceSnapshot, LayoutSet,
-    NetworkAccess, NetworkDeviceSnapshot, ProcessCategory, ProcessKey, ProcessSnapshot,
-    ProcessSort, ProcessSortColumn, ProcessTarget, ServiceAction, ServiceSnapshot, ServiceState,
-    Snapshot, SortDirection, SystemSnapshot, TaskManagerIntegration, build_process_groups,
-    end_task_prompt, filter_processes, format_bytes, format_disk_rate, format_gpu_percent,
-    format_network_rate, format_percent, format_percent_header,
+    ActionResult, AppCommand, DataNeeds, DiskDeviceSnapshot, EndPrompt, GpuDeviceSnapshot,
+    LayoutSet, NetworkAccess, NetworkDeviceSnapshot, ProcessCategory, ProcessKey, ProcessSnapshot,
+    ProcessTarget, ServiceAction, ServiceSnapshot, ServiceState, Snapshot, SystemSnapshot,
+    TaskManagerIntegration, build_process_groups, end_task_prompt, filter_processes, format_bytes,
+    format_disk_rate, format_gpu_percent, format_network_rate, format_percent,
+    format_percent_header,
 };
 
 trait RestrictUniformListScroll {
@@ -44,9 +49,6 @@ impl RestrictUniformListScroll for UniformList {
     }
 }
 
-const COLUMN_COUNT: usize = 8;
-const COLUMN_MIN: [f32; COLUMN_COUNT] = [100.0, 96.0, 120.0, 68.0, 76.0, 76.0, 76.0, 60.0];
-const COLUMN_DEFAULT: [f32; COLUMN_COUNT] = [420.0, 124.0, 170.0, 76.0, 88.0, 88.0, 88.0, 66.0];
 const RUN_DIALOG_W: f32 = 470.0;
 const RUN_DIALOG_H: f32 = 238.0;
 const DETAILS_DIALOG_W: f32 = 620.0;
@@ -172,7 +174,7 @@ impl DetailsColumn {
             DetailsColumn::Status => "Status",
             DetailsColumn::User => "User name",
             DetailsColumn::Cpu => "CPU",
-            DetailsColumn::Memory => "Memory",
+            DetailsColumn::Memory => "RAM",
             DetailsColumn::Commit => "Commit size",
             DetailsColumn::PagedPool => "Paged pool",
             DetailsColumn::NonpagedPool => "NP pool",
@@ -578,7 +580,7 @@ fn build_resource_items(system: &SystemSnapshot, show_all_adapters: bool) -> Vec
     items.push(ResourceItem {
         key: ResourceKey::Memory,
         kind: ResourceKind::Memory,
-        title: "Memory".to_string(),
+        title: "RAM".to_string(),
         detail: String::new(),
         current: format!(
             "{:.1}/{:.1} GB ({}%)",
@@ -694,86 +696,6 @@ const SELECTED_BG: u32 = 0x33383c;
 const HEAT_BASE: u32 = 0x1f2e40;
 const HEAT_TOP: u32 = 0x2d6db5;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Column {
-    Name = 0,
-    Status = 1,
-    Publisher = 2,
-    Cpu = 3,
-    Memory = 4,
-    Disk = 5,
-    Network = 6,
-    Gpu = 7,
-}
-
-impl Column {
-    const ALL: [Column; COLUMN_COUNT] = [
-        Column::Name,
-        Column::Status,
-        Column::Publisher,
-        Column::Cpu,
-        Column::Memory,
-        Column::Disk,
-        Column::Network,
-        Column::Gpu,
-    ];
-
-    fn index(self) -> usize {
-        self as usize
-    }
-
-    fn from_index(index: usize) -> Option<Self> {
-        Self::ALL.get(index).copied()
-    }
-
-    fn from_sort_column(column: ProcessSortColumn) -> Self {
-        match column {
-            ProcessSortColumn::Name => Column::Name,
-            ProcessSortColumn::Status => Column::Status,
-            ProcessSortColumn::Publisher => Column::Publisher,
-            ProcessSortColumn::CpuPercent => Column::Cpu,
-            ProcessSortColumn::Ram => Column::Memory,
-            ProcessSortColumn::Disk => Column::Disk,
-            ProcessSortColumn::Network => Column::Network,
-            ProcessSortColumn::Gpu => Column::Gpu,
-            _ => Column::Name,
-        }
-    }
-
-    fn sort_column(self) -> ProcessSortColumn {
-        match self {
-            Column::Name => ProcessSortColumn::Name,
-            Column::Status => ProcessSortColumn::Status,
-            Column::Publisher => ProcessSortColumn::Publisher,
-            Column::Cpu => ProcessSortColumn::CpuPercent,
-            Column::Memory => ProcessSortColumn::Ram,
-            Column::Disk => ProcessSortColumn::Disk,
-            Column::Network => ProcessSortColumn::Network,
-            Column::Gpu => ProcessSortColumn::Gpu,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Column::Name => "Name",
-            Column::Status => "Status",
-            Column::Publisher => "Publisher",
-            Column::Cpu => "CPU",
-            Column::Memory => "Memory",
-            Column::Disk => "Disk",
-            Column::Network => "Network",
-            Column::Gpu => "GPU",
-        }
-    }
-
-    fn is_metric(self) -> bool {
-        matches!(
-            self,
-            Column::Cpu | Column::Memory | Column::Disk | Column::Network | Column::Gpu
-        )
-    }
-}
-
 #[derive(Clone)]
 struct FlatProcess {
     process: ProcessSnapshot,
@@ -833,7 +755,7 @@ struct UiPrefs {
     #[serde(default = "default_true")]
     sort_descending: bool,
     #[serde(default = "default_widths")]
-    widths: [f32; COLUMN_COUNT],
+    widths: [f32; 8],
     #[serde(default = "default_true")]
     name_auto_grow: bool,
     #[serde(default)]
@@ -886,11 +808,11 @@ fn default_perf_resource() -> String {
 }
 
 fn default_sort_column() -> usize {
-    Column::Cpu.index()
+    LegacyTable::default().sort_column
 }
 
-fn default_widths() -> [f32; COLUMN_COUNT] {
-    COLUMN_DEFAULT
+fn default_widths() -> [f32; 8] {
+    LegacyTable::default().widths
 }
 
 fn default_true() -> bool {
@@ -903,7 +825,7 @@ impl Default for UiPrefs {
             window: None,
             sort_column: default_sort_column(),
             sort_descending: true,
-            widths: COLUMN_DEFAULT,
+            widths: default_widths(),
             name_auto_grow: true,
             view: 0,
             perf_resource: default_perf_resource(),
@@ -939,16 +861,6 @@ impl UiPrefs {
     }
 
     fn sanitized(mut self) -> Self {
-        for (index, width) in self.widths.iter_mut().enumerate() {
-            if !width.is_finite() {
-                self.widths = COLUMN_DEFAULT;
-                break;
-            }
-            *width = width.clamp(COLUMN_MIN[index], 1400.0);
-        }
-        if self.sort_column >= COLUMN_COUNT {
-            self.sort_column = default_sort_column();
-        }
         if View::from_pref(self.view).is_none() {
             self.view = 0;
         }
@@ -997,18 +909,6 @@ impl UiPrefs {
             sort_descending: self.sort_descending,
         }
     }
-
-    fn sort(&self) -> ProcessSort {
-        let column = Column::from_index(self.sort_column)
-            .map(Column::sort_column)
-            .unwrap_or(ProcessSortColumn::CpuPercent);
-        let direction = if self.sort_descending {
-            SortDirection::Descending
-        } else {
-            SortDirection::Ascending
-        };
-        ProcessSort { column, direction }
-    }
 }
 
 #[derive(Clone)]
@@ -1051,17 +951,9 @@ enum ModalState {
     },
 }
 
-#[derive(Clone, Copy)]
-struct ResizeDrag {
-    column: usize,
-    start_x: Pixels,
-    start_width: f32,
-}
-
 struct SpikeApp {
     snapshot: Option<Snapshot>,
     processes: Vec<ProcessSnapshot>,
-    sort: ProcessSort,
     rows: Vec<FlatRow>,
     expanded: HashSet<ProcessKey>,
     selected: Option<ProcessKey>,
@@ -1087,8 +979,6 @@ struct SpikeApp {
     process_h_scroll: ScrollHandle,
     details_h_scroll: ScrollHandle,
     services_h_scroll: ScrollHandle,
-    widths: [f32; COLUMN_COUNT],
-    name_auto_grow: bool,
     resizing: Option<ResizeDrag>,
     icons: HashMap<Option<String>, Option<Arc<RenderImage>>>,
     preferences: UiPrefs,
@@ -1184,9 +1074,6 @@ impl SpikeApp {
         })
         .detach();
 
-        let sort = preferences.sort();
-        let widths = preferences.widths;
-        let name_auto_grow = preferences.name_auto_grow;
         let view = if preferences.restore_last_page {
             View::from_pref(preferences.view).unwrap_or(View::Processes)
         } else {
@@ -1231,7 +1118,6 @@ impl SpikeApp {
         Self {
             snapshot: None,
             processes: Vec::new(),
-            sort,
             rows: Vec::new(),
             expanded: HashSet::new(),
             selected: None,
@@ -1257,8 +1143,6 @@ impl SpikeApp {
             process_h_scroll: ScrollHandle::new(),
             details_h_scroll: ScrollHandle::new(),
             services_h_scroll: ScrollHandle::new(),
-            widths,
-            name_auto_grow,
             resizing: None,
             icons: HashMap::new(),
             preferences,
@@ -1304,10 +1188,6 @@ impl SpikeApp {
 
     fn current_preferences(&self) -> UiPrefs {
         let mut preferences = self.preferences.clone();
-        preferences.sort_column = Column::from_sort_column(self.sort.column).index();
-        preferences.sort_descending = self.sort.direction == SortDirection::Descending;
-        preferences.widths = self.widths;
-        preferences.name_auto_grow = self.name_auto_grow;
         preferences.view = self.view.pref_value();
         preferences.perf_resource = self.selected_resource.pref_value();
         preferences.perf_view_all = self.perf_view_all;
@@ -1425,6 +1305,14 @@ impl SpikeApp {
         .detach();
     }
 
+    /// Change layouts, then redraw and save.
+    fn update_layouts(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut LayoutSet)) {
+        change(&mut self.layouts);
+        self.rebuild_rows();
+        self.persist_preferences(cx);
+        cx.notify();
+    }
+
     /// Write settings and layouts without waiting for the timer.
     fn save_now(&mut self) -> std::io::Result<()> {
         self.preferences = self.current_preferences();
@@ -1486,7 +1374,10 @@ impl SpikeApp {
             .iter()
             .map(|process| process.key)
             .collect();
-        let groups = build_process_groups(&self.processes, self.sort);
+        let groups = build_process_groups(
+            &self.processes,
+            process_sort(&self.layouts.active().content),
+        );
         let mut rows = Vec::new();
         for category in ProcessCategory::ALL {
             let mut category_rows = Vec::new();
@@ -1608,31 +1499,6 @@ impl SpikeApp {
             .collect()
     }
 
-    fn apply_resize_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some(drag) = self.resizing else { return };
-        if event.pressed_button != Some(MouseButton::Left) {
-            self.resizing = None;
-            self.persist_preferences(cx);
-            cx.notify();
-            return;
-        }
-        let delta = (event.position.x - drag.start_x).as_f32();
-        let width = (drag.start_width + delta)
-            .max(COLUMN_MIN[drag.column])
-            .min(1400.0);
-        if (self.widths[drag.column] - width).abs() > 0.01 {
-            self.widths[drag.column] = width;
-            cx.notify();
-        }
-    }
-
-    fn toggle_sort(&mut self, column: ProcessSortColumn, cx: &mut Context<Self>) {
-        self.sort = self.sort.toggled(column);
-        self.rebuild_rows();
-        self.persist_preferences(cx);
-        cx.notify();
-    }
-
     fn toggle_details_sort(&mut self, column: DetailsColumn, cx: &mut Context<Self>) {
         if self.details_sort_column == column {
             self.details_sort_descending = !self.details_sort_descending;
@@ -1679,9 +1545,7 @@ impl SpikeApp {
     }
 
     fn reset_layout(&mut self, cx: &mut Context<Self>) {
-        self.widths = COLUMN_DEFAULT;
-        self.name_auto_grow = true;
-        self.sort = ProcessSort::default();
+        self.layouts.reset_active();
         self.details_sort_column = DetailsColumn::Name;
         self.details_sort_descending = false;
         self.rebuild_rows();
@@ -1702,9 +1566,8 @@ impl SpikeApp {
         self.restore_last_page = true;
         self.refresh_ms = 1000;
         self.refresh_interval.store(1000, Ordering::Relaxed);
-        self.widths = COLUMN_DEFAULT;
-        self.name_auto_grow = true;
-        self.sort = ProcessSort::default();
+        self.layouts.reset_built_ins();
+        self.switcher = SwitcherPosition::default();
         self.details_sort_column = DetailsColumn::Name;
         self.details_sort_descending = false;
         self.selected_resource = ResourceKey::Cpu;
@@ -2529,33 +2392,17 @@ impl Render for SpikeApp {
             SIDEBAR_WIDTH
         };
         let available = (viewport.width.as_f32() - sidebar_width - 32.0).max(320.0);
-        let fixed_sum: f32 = self.widths[1..].iter().sum();
-        let mut render_widths = self.widths;
-        if self.name_auto_grow {
-            render_widths[0] = (available - fixed_sum).max(COLUMN_MIN[0]);
-        }
-        let table_width = render_widths.iter().sum::<f32>().max(available);
-
-        let (cpu, memory, disk, network, gpu) = match &self.snapshot {
-            Some(snapshot) => {
-                let system = &snapshot.system;
-                (
-                    Some(system.cpu_percent),
-                    Some(system.memory_used_percent()),
-                    system.disk_busy_percent,
-                    system.network_percent,
-                    system.gpu_percent,
-                )
-            }
-            None => (None, None, None, None, None),
-        };
-        let percents = [
-            format_percent_header(cpu),
-            format_percent_header(memory),
-            format_percent_header(disk),
-            format_percent_header(network),
-            format_percent_header(gpu),
-        ];
+        let widths = column_widths(&self.layouts.active().content, available);
+        let table_width = widths
+            .iter()
+            .map(|(_, width)| width)
+            .sum::<f32>()
+            .max(available);
+        let lead = lead_column(&self.layouts.active().content);
+        let collected = self
+            .snapshot
+            .as_ref()
+            .map_or(DataNeeds::NONE, |snapshot| snapshot.collected);
 
         let has_selection = self.selected_row().is_some();
         let entity = cx.entity();
@@ -2752,7 +2599,7 @@ impl Render for SpikeApp {
             .flex_shrink_0()
             .flex_1()
             .min_h(px(0.0))
-            .child(render_header(self.sort, percents, render_widths, cx));
+            .child(render_header(self, &widths, cx));
 
         if row_count == 0 {
             table_inner = table_inner.child(
@@ -2839,51 +2686,16 @@ impl Render for SpikeApp {
                                         if !selected {
                                             row = row.hover(|style| style.bg(rgb(0x26282b)));
                                         }
-                                        row = row.child(name_cell(&data, render_widths[0]));
-                                        row = row.child(text_cell(
-                                            if data.process.efficiency_mode {
-                                                "Efficiency mode"
-                                            } else {
-                                                ""
-                                            },
-                                            render_widths[1],
-                                            if selected { TEXT } else { GREEN },
-                                        ));
-                                        row = row.child(text_cell(
-                                            data.process.publisher.as_deref().unwrap_or("—"),
-                                            render_widths[2],
-                                            if selected { TEXT } else { MUTED },
-                                        ));
-                                        row = row.child(metric_cell(
-                                            format!(
-                                                "{}%",
-                                                format_percent(data.process.cpu_percent)
-                                            ),
-                                            render_widths[3],
-                                            heat_hex(3, &data.process, total_memory),
-                                        ));
-                                        row = row.child(metric_cell(
-                                            format_ram(data.process.private_working_set_bytes),
-                                            render_widths[4],
-                                            heat_hex(4, &data.process, total_memory),
-                                        ));
-                                        row = row.child(metric_cell(
-                                            format_disk_rate(data.process.disk_bytes_per_sec),
-                                            render_widths[5],
-                                            heat_hex(5, &data.process, total_memory),
-                                        ));
-                                        row = row.child(metric_cell(
-                                            format_network_rate(
-                                                data.process.network_megabits_per_sec,
-                                            ),
-                                            render_widths[6],
-                                            heat_hex(6, &data.process, total_memory),
-                                        ));
-                                        row = row.child(metric_cell(
-                                            format_gpu_percent(data.process.gpu_percent),
-                                            render_widths[7],
-                                            heat_hex(7, &data.process, total_memory),
-                                        ));
+                                        let context = CellContext {
+                                            collected,
+                                            total_ram: total_memory,
+                                            lead,
+                                            selected,
+                                        };
+                                        for &(id, width) in &widths {
+                                            row =
+                                                row.child(render_cell(id, &data, width, &context));
+                                        }
                                         items.push(row.into_any_element());
                                     }
                                 }
@@ -3006,10 +2818,7 @@ impl Render for SpikeApp {
                 this.apply_resize_drag(event, cx);
             }))
             .capture_any_mouse_up(cx.listener(|this, _, _, cx| {
-                if this.resizing.take().is_some() {
-                    this.persist_preferences(cx);
-                    cx.notify();
-                }
+                this.finish_resize(cx);
             }))
             .child(sidebar)
             .child(main_panel);
@@ -4591,7 +4400,7 @@ fn resource_stats(
                 format_percent_header(gpu.utilization_percent),
             ));
             stats.push((
-                "Dedicated memory".into(),
+                "Dedicated RAM".into(),
                 match gpu.dedicated_memory_used_bytes {
                     Some(used) => format!(
                         "{} / {}",
@@ -4604,7 +4413,7 @@ fn resource_stats(
                 },
             ));
             stats.push((
-                "Shared memory".into(),
+                "Shared RAM".into(),
                 match gpu.shared_memory_used_bytes {
                     Some(used) => format!(
                         "{} / {}",
@@ -4874,7 +4683,7 @@ fn performance_detail(
                         .gap_3()
                         .w_full()
                         .child(small_graph_panel(
-                            "Dedicated GPU memory",
+                            "Dedicated GPU RAM",
                             &gpu.dedicated_memory_used_bytes
                                 .map(format_bytes)
                                 .unwrap_or_else(|| "—".into()),
@@ -4885,7 +4694,7 @@ fn performance_detail(
                             74.0,
                         ))
                         .child(small_graph_panel(
-                            "Shared GPU memory",
+                            "Shared GPU RAM",
                             &gpu.shared_memory_used_bytes
                                 .map(format_bytes)
                                 .unwrap_or_else(|| "—".into()),
@@ -5588,12 +5397,12 @@ fn details_view(
                         .child(metric_cell(
                             format!("{}%", format_percent(process.cpu_percent)),
                             DetailsColumn::Cpu.width(),
-                            heat_hex(3, process, 0),
+                            heat_hex("cpu", process, 0),
                         ))
                         .child(metric_cell(
                             format_ram(process.private_working_set_bytes),
                             DetailsColumn::Memory.width(),
-                            heat_hex(4, process, total_memory),
+                            heat_hex("ram", process, total_memory),
                         ))
                         .child(detail_cell(
                             format_bytes(details.commit_bytes),
@@ -6470,141 +6279,6 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
         .into_any_element()
 }
 
-fn render_header(
-    sort: ProcessSort,
-    percents: [String; 5],
-    widths: [f32; COLUMN_COUNT],
-    cx: &mut Context<SpikeApp>,
-) -> impl IntoElement {
-    let arrow = |column: Column| -> &'static str {
-        if sort.column != column.sort_column() {
-            return "";
-        }
-        match sort.direction {
-            SortDirection::Ascending => " ↑",
-            SortDirection::Descending => " ↓",
-        }
-    };
-    let mut header = div()
-        .id("table-header")
-        .flex()
-        .flex_row()
-        .items_stretch()
-        .h(px(48.0))
-        .flex_shrink_0()
-        .bg(rgb(HEADER_BG))
-        .border_b_1()
-        .border_color(rgb(0x343434))
-        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
-            this.apply_resize_drag(event, cx);
-        }))
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                if this.resizing.take().is_some() {
-                    cx.notify();
-                }
-            }),
-        );
-    for column in Column::ALL {
-        let idx = column.index();
-        let width = widths[idx];
-        let label = format!("{}{}", column.label(), arrow(column));
-        let mut cell = div()
-            .id(("header-cell", idx))
-            .relative()
-            .flex()
-            .items_center()
-            .h_full()
-            .w(px(width))
-            .flex_shrink_0()
-            .px_2()
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x2d2d2d)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    let _ = event;
-                    this.toggle_sort(column.sort_column(), cx);
-                }),
-            );
-        if column.is_metric() {
-            let percent = percents[idx - 3].clone();
-            cell = cell
-                .flex_col()
-                .items_end()
-                .justify_center()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT))
-                        .child(percent),
-                )
-                .child(div().text_xs().text_color(rgb(MUTED)).child(label));
-        } else {
-            cell = cell
-                .justify_start()
-                .text_xs()
-                .text_color(rgb(MUTED))
-                .child(label);
-        }
-        cell = cell.child(
-            div()
-                .id(("col-sep", idx))
-                .absolute()
-                .right_0()
-                .top_1()
-                .bottom_1()
-                .w(px(1.0))
-                .bg(rgb(0x343434)),
-        );
-        cell = cell.child(
-            div()
-                .id(("col-resize", idx))
-                .absolute()
-                .right(px(-5.0))
-                .top_0()
-                .h(px(48.0))
-                .w(px(10.0))
-                .cursor_col_resize()
-                .hover(|s| s.bg(rgb(0x4a4a4a)))
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        if this.resizing.take().is_some() {
-                            this.persist_preferences(cx);
-                            cx.notify();
-                        }
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
-                        cx.stop_propagation();
-                        let start_width = if idx == 0 {
-                            widths[0]
-                        } else {
-                            this.widths[idx]
-                        };
-                        if idx == 0 {
-                            this.widths[0] = start_width;
-                            this.name_auto_grow = false;
-                        }
-                        this.resizing = Some(ResizeDrag {
-                            column: idx,
-                            start_x: event.position.x,
-                            start_width,
-                        });
-                        cx.notify();
-                    }),
-                ),
-        );
-        header = header.child(cell);
-    }
-    header
-}
-
 fn toolbar_button(
     id: &'static str,
     icon: &'static str,
@@ -6705,118 +6379,6 @@ fn accent_button(
         .hover(|s| s.bg(rgb(0x3b7dc0)))
         .on_mouse_down(MouseButton::Left, handler)
         .child(label)
-}
-
-fn name_cell(data: &FlatProcess, width: f32) -> impl IntoElement {
-    let indent = if data.is_root { 0.0 } else { 16.0 };
-    let mut cell = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .w(px(width))
-        .flex_shrink_0()
-        .h_full()
-        .pl(px(12.0 + indent))
-        .pr(px(6.0));
-    if data.is_root && data.has_children {
-        cell = cell.child(
-            div()
-                .w(px(16.0))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(rgb(MUTED))
-                .child(if data.expanded { "▾" } else { "▸" }),
-        );
-    } else {
-        cell = cell.child(div().w(px(16.0)).flex_shrink_0());
-    }
-    let icon: AnyElement = match data.icon.clone() {
-        Some(icon) => img(icon)
-            .w(px(16.0))
-            .h(px(16.0))
-            .flex_shrink_0()
-            .object_fit(ObjectFit::Contain)
-            .into_any_element(),
-        None => div()
-            .w(px(16.0))
-            .h(px(16.0))
-            .flex_shrink_0()
-            .rounded_sm()
-            .bg(rgb(0x343a40))
-            .into_any_element(),
-    };
-    cell.child(icon).child(
-        div()
-            .ml(px(8.0))
-            .flex_1()
-            .min_w(px(0.0))
-            .truncate()
-            .text_color(rgb(if data.is_root { TEXT } else { MUTED }))
-            .child(data.process.display_name().to_string()),
-    )
-}
-
-fn text_cell(text: &str, width: f32, color: u32) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .w(px(width))
-        .flex_shrink_0()
-        .h_full()
-        .px_2()
-        .truncate()
-        .text_color(rgb(color))
-        .child(text.to_string())
-}
-
-fn metric_cell(text: String, width: f32, bg: u32) -> impl IntoElement {
-    let color = if text == "—" { DIM } else { TEXT };
-    div()
-        .flex()
-        .justify_end()
-        .items_center()
-        .w(px(width))
-        .flex_shrink_0()
-        .h(px(26.0))
-        .px_1()
-        .bg(rgb(bg))
-        .text_color(rgb(color))
-        .child(text)
-}
-
-fn heat_hex(index: usize, process: &ProcessSnapshot, total_memory: u64) -> u32 {
-    let raw = match index {
-        3 => (process.cpu_percent / 100.0).clamp(0.0, 1.0),
-        4 => {
-            if total_memory == 0 {
-                0.0
-            } else {
-                ((process.private_working_set_bytes.unwrap_or(0) as f64 / total_memory as f64)
-                    * 4.0)
-                    .clamp(0.0, 1.0) as f32
-            }
-        }
-        5 => ((process.disk_bytes_per_sec / 1_000_000.0) / 50.0)
-            .sqrt()
-            .clamp(0.0, 1.0) as f32,
-        6 => (process.network_megabits_per_sec.unwrap_or(0.0) / 100.0)
-            .sqrt()
-            .clamp(0.0, 1.0) as f32,
-        7 => (process.gpu_percent.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
-        _ => 0.0,
-    };
-    let t = if raw <= 0.0005 {
-        0.0
-    } else {
-        0.18 + 0.82 * raw.sqrt()
-    };
-    if theme::is_light() {
-        blend_hex(0xe8f1fb, 0xb6d7fa, t)
-    } else {
-        blend_hex(HEAT_BASE, HEAT_TOP, t)
-    }
 }
 
 fn blend_hex(a: u32, b: u32, t: f32) -> u32 {
@@ -6939,7 +6501,7 @@ fn details_rows(process: &ProcessSnapshot) -> Vec<(&'static str, String)> {
         ),
         ("CPU", format!("{}%", format_percent(process.cpu_percent))),
         (
-            "Memory (private WS)",
+            "RAM (private)",
             format_ram(process.private_working_set_bytes),
         ),
         ("Working set (total)", format_ram(process.working_set_bytes)),
