@@ -3,10 +3,11 @@
 use std::collections::HashMap;
 use std::mem::size_of;
 
+use tm_core::DataNeeds;
 use windows::Win32::System::Performance::{
     PDH_FMT_COUNTERVALUE, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
     PDH_MORE_DATA, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
-    PdhGetFormattedCounterArrayW, PdhGetFormattedCounterValue, PdhOpenQueryW,
+    PdhGetFormattedCounterArrayW, PdhGetFormattedCounterValue, PdhOpenQueryW, PdhRemoveCounter,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -99,10 +100,14 @@ pub struct PdhSampler {
     mem_standby_core: Option<PDH_HCOUNTER>,
     process_private_ws: Option<PDH_HCOUNTER>,
     process_id: Option<PDH_HCOUNTER>,
+    needs: DataNeeds,
+    /// Query collections since each group of counters was added.
+    gpu_collections: u32,
+    private_ram_collections: u32,
 }
 
 impl PdhSampler {
-    pub fn new() -> Option<Self> {
+    pub fn new(needs: DataNeeds) -> Option<Self> {
         let mut query = PDH_HQUERY::default();
         // SAFETY: `query` is valid writable memory; a null data source means a
         // live query, and the query is closed in `Drop`.
@@ -111,7 +116,7 @@ impl PdhSampler {
             return None;
         }
 
-        let sampler = Self {
+        let mut sampler = Self {
             query,
             disk_active: add_counter(query, DISK_ACTIVE_PATH),
             disk_read: add_counter(query, DISK_READ_PATH),
@@ -120,9 +125,9 @@ impl PdhSampler {
             net_total: add_counter(query, NET_BYTES_PATH),
             net_send: add_counter(query, NET_SEND_PATH),
             net_receive: add_counter(query, NET_RECEIVE_PATH),
-            gpu: add_counter(query, GPU_ENGINE_PATH),
-            gpu_dedicated: add_counter(query, GPU_DEDICATED_PATH),
-            gpu_shared: add_counter(query, GPU_SHARED_PATH),
+            gpu: None,
+            gpu_dedicated: None,
+            gpu_shared: None,
             cpu_core: add_counter(query, CPU_CORE_PATH),
             cpu_frequency: add_counter(query, CPU_FREQUENCY_PATH),
             cpu_performance: add_counter(query, CPU_PERFORMANCE_PATH),
@@ -131,14 +136,67 @@ impl PdhSampler {
             mem_standby_normal: add_counter(query, MEM_STANDBY_NORMAL_PATH),
             mem_standby_reserve: add_counter(query, MEM_STANDBY_RESERVE_PATH),
             mem_standby_core: add_counter(query, MEM_STANDBY_CORE_PATH),
-            process_private_ws: add_counter(query, PROCESS_PRIVATE_WS_PATH),
-            process_id: add_counter(query, PROCESS_ID_PATH),
+            process_private_ws: None,
+            process_id: None,
+            needs: DataNeeds::NONE,
+            gpu_collections: 0,
+            private_ram_collections: 0,
         };
+        sampler.set_needs(needs);
 
         // SAFETY: `query` is a live PDH query handle.
         let _ = unsafe { PdhCollectQueryData(query) };
+        sampler.count_collection();
 
         Some(sampler)
+    }
+
+    /// Add or remove the optional counters. Windows only does the work for
+    /// counters that are part of the query.
+    pub fn set_needs(&mut self, needs: DataNeeds) {
+        let changed = |need: DataNeeds| needs.contains(need) != self.needs.contains(need);
+        let (gpu_changed, private_ram_changed) =
+            (changed(DataNeeds::GPU), changed(DataNeeds::PRIVATE_RAM));
+        if gpu_changed {
+            let wanted = needs.contains(DataNeeds::GPU);
+            for (counter, path) in [
+                (&mut self.gpu, GPU_ENGINE_PATH),
+                (&mut self.gpu_dedicated, GPU_DEDICATED_PATH),
+                (&mut self.gpu_shared, GPU_SHARED_PATH),
+            ] {
+                switch_counter(self.query, counter, path, wanted);
+            }
+            self.gpu_collections = 0;
+        }
+        if private_ram_changed {
+            let wanted = needs.contains(DataNeeds::PRIVATE_RAM);
+            for (counter, path) in [
+                (&mut self.process_private_ws, PROCESS_PRIVATE_WS_PATH),
+                (&mut self.process_id, PROCESS_ID_PATH),
+            ] {
+                switch_counter(self.query, counter, path, wanted);
+            }
+            self.private_ram_collections = 0;
+        }
+        self.needs = needs;
+    }
+
+    fn count_collection(&mut self) {
+        self.gpu_collections = self.gpu_collections.saturating_add(1);
+        self.private_ram_collections = self.private_ram_collections.saturating_add(1);
+    }
+
+    /// Optional data the last sample has real values for. GPU use is a rate
+    /// and needs two collections.
+    pub fn ready(&self) -> DataNeeds {
+        let mut ready = DataNeeds::NONE;
+        if self.needs.contains(DataNeeds::GPU) && self.gpu_collections >= 2 {
+            ready = ready.union(DataNeeds::GPU);
+        }
+        if self.needs.contains(DataNeeds::PRIVATE_RAM) && self.private_ram_collections >= 1 {
+            ready = ready.union(DataNeeds::PRIVATE_RAM);
+        }
+        ready
     }
 
     pub fn sample(&mut self) -> PdhSample {
@@ -146,6 +204,7 @@ impl PdhSampler {
         if unsafe { PdhCollectQueryData(self.query) } != STATUS_OK {
             return PdhSample::default();
         }
+        self.count_collection();
 
         let disk_instances = disk_instances(self.disk_active, self.disk_read, self.disk_write);
         let disk_busy_percent = disk_instances
@@ -250,6 +309,15 @@ fn add_counter(query: PDH_HQUERY, path: &str) -> Option<PDH_HCOUNTER> {
     // SAFETY: `query` is live and `wide` is a nul-terminated UTF-16 path.
     let status = unsafe { PdhAddEnglishCounterW(query, PCWSTR(wide.as_ptr()), 0, &mut counter) };
     (status == STATUS_OK && !counter.is_invalid()).then_some(counter)
+}
+
+fn switch_counter(query: PDH_HQUERY, counter: &mut Option<PDH_HCOUNTER>, path: &str, wanted: bool) {
+    if wanted {
+        *counter = add_counter(query, path);
+    } else if let Some(old) = counter.take() {
+        // SAFETY: `old` was added to this live query and is not used again.
+        let _ = unsafe { PdhRemoveCounter(old) };
+    }
 }
 
 fn read_scalar(counter: PDH_HCOUNTER) -> Option<f64> {
@@ -647,7 +715,7 @@ mod tests {
 
     #[test]
     fn pdh_sampler_can_be_constructed_and_sampled() {
-        let Some(mut sampler) = PdhSampler::new() else {
+        let Some(mut sampler) = PdhSampler::new(DataNeeds::ALL) else {
             return;
         };
         let _ = sampler.sample();

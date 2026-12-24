@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -200,13 +200,16 @@ fn run_gui() -> ExitCode {
     let (command_sender, command_receiver) = flume::unbounded::<AppCommand>();
     let (result_sender, result_receiver) = flume::unbounded::<ActionResult>();
     let refresh_interval = Arc::new(AtomicU64::new(DEFAULT_SAMPLE_INTERVAL_MS));
+    // The sampler only collects what the active layout shows.
+    let data_needs = Arc::new(AtomicU32::new(tm_ui::initial_needs().bits()));
     let shutdown = Arc::new(AtomicBool::new(false));
     let sampler_interval = refresh_interval.clone();
+    let sampler_needs = data_needs.clone();
     let sampler_shutdown = shutdown.clone();
 
     let sampler = match thread::Builder::new()
         .name("tm-sampler".into())
-        .spawn(move || sampler_loop(sender, sampler_interval, sampler_shutdown))
+        .spawn(move || sampler_loop(sender, sampler_interval, sampler_needs, sampler_shutdown))
     {
         Ok(handle) => handle,
         Err(error) => {
@@ -227,7 +230,13 @@ fn run_gui() -> ExitCode {
         }
     };
 
-    tm_ui::run(receiver, command_sender, result_receiver, refresh_interval);
+    tm_ui::run(
+        receiver,
+        command_sender,
+        result_receiver,
+        refresh_interval,
+        data_needs,
+    );
     shutdown.store(true, Ordering::Release);
 
     let _ = sampler.join();
@@ -263,10 +272,12 @@ fn action_loop(
 fn sampler_loop(
     sender: flume::Sender<Snapshot>,
     refresh_interval: Arc<AtomicU64>,
+    data_needs: Arc<AtomicU32>,
     shutdown: Arc<AtomicBool>,
 ) {
     let mut tracker = RateTracker::new();
-    let mut collector = tm_win::WindowsCollector::new();
+    let requested = || DataNeeds::from_bits(data_needs.load(Ordering::Relaxed));
+    let mut collector = tm_win::WindowsCollector::new(requested());
     let mut last_sample_at: Option<std::time::Instant> = None;
 
     while !shutdown.load(Ordering::Acquire) {
@@ -275,14 +286,14 @@ fn sampler_loop(
             .map(|previous| sample_at.duration_since(previous).as_secs_f64())
             .unwrap_or(0.0);
 
-        match collector.collect() {
+        match collector.collect(requested()) {
             Ok(collection) => {
                 last_sample_at = Some(sample_at);
                 let snapshot = tracker.ingest(
                     collection.system,
                     collection.processes,
                     elapsed_seconds,
-                    DataNeeds::ALL,
+                    collection.collected,
                 );
                 if sender.send(snapshot).is_err() {
                     break;
@@ -313,20 +324,24 @@ fn dump_snapshot() -> Result<(), String> {
     };
 
     let mut tracker = RateTracker::new();
-    let mut collector = tm_win::WindowsCollector::new();
+    let mut collector = tm_win::WindowsCollector::new(DataNeeds::ALL);
 
-    let first = collector.collect().map_err(|error| error.to_string())?;
-    let _baseline = tracker.ingest(first.system, first.processes, 0.0, DataNeeds::ALL);
+    let first = collector
+        .collect(DataNeeds::ALL)
+        .map_err(|error| error.to_string())?;
+    let _baseline = tracker.ingest(first.system, first.processes, 0.0, first.collected);
 
     let interval = Duration::from_millis(750);
     thread::sleep(interval);
 
-    let second = collector.collect().map_err(|error| error.to_string())?;
+    let second = collector
+        .collect(DataNeeds::ALL)
+        .map_err(|error| error.to_string())?;
     let snapshot = tracker.ingest(
         second.system,
         second.processes,
         interval.as_secs_f64(),
-        DataNeeds::ALL,
+        second.collected,
     );
 
     let mut processes = snapshot.processes;

@@ -12,7 +12,7 @@ use std::mem::size_of;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use customize::{
@@ -396,7 +396,7 @@ impl ResourceHistories {
         series.push_back(value);
     }
 
-    fn record(&mut self, system: &SystemSnapshot) {
+    fn record(&mut self, system: &SystemSnapshot, collected: DataNeeds) {
         Self::push(&mut self.cpu, system.cpu_percent as f64);
         Self::push(&mut self.memory, system.memory_used_percent() as f64);
         let devices = &system.devices;
@@ -426,6 +426,12 @@ impl ResourceHistories {
                 &mut history.receive,
                 network.receive_bytes_per_sec.unwrap_or(0.0),
             );
+        }
+        if !collected.contains(DataNeeds::GPU) {
+            // Start over once it is collected again, instead of showing zeros
+            // that were never measured.
+            self.gpus.clear();
+            return;
         }
         for gpu in &devices.gpus {
             let history = self.gpus.entry(gpu.key.clone()).or_default();
@@ -1015,6 +1021,8 @@ struct SpikeApp {
     restore_last_page: bool,
     refresh_ms: u64,
     refresh_interval: Arc<AtomicU64>,
+    /// Tells the sampler which optional data the layout shows.
+    data_needs: Arc<AtomicU32>,
     details_query: String,
     details_query_focused: bool,
     details_selected: Option<ProcessKey>,
@@ -1043,6 +1051,7 @@ impl SpikeApp {
         results: Receiver<ActionResult>,
         preferences: UiPrefs,
         refresh_interval: Arc<AtomicU64>,
+        data_needs: Arc<AtomicU32>,
         cx: &mut Context<Self>,
     ) -> Self {
         cx.spawn(async move |this, cx| {
@@ -1187,6 +1196,7 @@ impl SpikeApp {
             restore_last_page,
             refresh_ms,
             refresh_interval,
+            data_needs,
             details_query: String::new(),
             details_query_focused: false,
             details_selected: None,
@@ -1356,7 +1366,16 @@ impl SpikeApp {
         cx.notify();
     }
 
+    /// Optional data in the snapshot on screen.
+    fn collected(&self) -> DataNeeds {
+        self.snapshot
+            .as_ref()
+            .map_or(DataNeeds::NONE, |snapshot| snapshot.collected)
+    }
+
     fn after_layout_change(&mut self) {
+        let needs = self.layouts.active().content.needs();
+        self.data_needs.store(needs.bits(), Ordering::Relaxed);
         let view = view_after_layout_change(self.view, &self.layouts.active().content);
         if self.view != view {
             self.view = view;
@@ -1415,7 +1434,7 @@ impl SpikeApp {
     }
 
     fn apply_snapshot(&mut self, snapshot: Snapshot) {
-        self.history.record(&snapshot.system);
+        self.history.record(&snapshot.system, snapshot.collected);
         self.processes.clear();
         self.processes.extend(snapshot.processes.iter().cloned());
         self.snapshot = Some(snapshot);
@@ -1670,7 +1689,7 @@ impl SpikeApp {
         self.selected = Some(key);
         self.query_focused = false;
         self.modal = ModalState::None;
-        let details = process_details(&data.process);
+        let details = process_details(&data.process, self.collected());
         let tree_targets = self.tree_targets_for(data);
         self.menu = Some(MenuState {
             source: MenuSource::Processes,
@@ -1770,7 +1789,7 @@ impl SpikeApp {
         let Some(data) = self.selected_row() else {
             return;
         };
-        let details = process_details(&data.process);
+        let details = process_details(&data.process, self.collected());
         cx.write_to_clipboard(ClipboardItem::new_string(details));
         self.show_notice(true, "Process details copied to the clipboard.", cx);
     }
@@ -2098,7 +2117,7 @@ impl SpikeApp {
             expanded: false,
             targets,
             tree_targets,
-            details: process_details(&process),
+            details: process_details(&process, self.collected()),
             display_name: process.display_name().to_string(),
             path: process.executable_path.clone(),
             efficiency_enabled: !process.efficiency_mode,
@@ -2331,7 +2350,10 @@ impl SpikeApp {
         if self.view == View::Details {
             if control && key.eq_ignore_ascii_case("c") {
                 if let Some(process) = self.selected_detail() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(process_details(&process)));
+                    cx.write_to_clipboard(ClipboardItem::new_string(process_details(
+                        &process,
+                        self.collected(),
+                    )));
                     self.show_notice(true, "Process details copied to the clipboard.", cx);
                 }
                 return;
@@ -2484,10 +2506,7 @@ impl Render for SpikeApp {
             .sum::<f32>()
             .max(available);
         let lead = lead_column(&self.layouts.active().content);
-        let collected = self
-            .snapshot
-            .as_ref()
-            .map_or(DataNeeds::NONE, |snapshot| snapshot.collected);
+        let collected = self.collected();
 
         let entity = cx.entity();
         let row_count = self.rows.len();
@@ -2708,6 +2727,7 @@ impl Render for SpikeApp {
                     &self.details_query,
                     self.details_query_focused,
                     total_memory,
+                    collected,
                     self.details_scroll.clone(),
                     self.details_h_scroll.clone(),
                     compact,
@@ -3109,8 +3129,8 @@ impl Render for SpikeApp {
             }
             ModalState::Details { process } => {
                 let process = (*process).clone();
-                let rows = details_rows(&process);
-                let details_text = process_details(&process);
+                let rows = details_rows(&process, collected);
+                let details_text = process_details(&process, collected);
                 let backdrop = div()
                     .id("tm-details-backdrop")
                     .absolute()
@@ -5014,6 +5034,7 @@ fn details_view(
     query: &str,
     query_focused: bool,
     total_memory: u64,
+    collected: DataNeeds,
     scroll: UniformListScrollHandle,
     h_scroll: ScrollHandle,
     compact: bool,
@@ -5232,6 +5253,15 @@ fn details_view(
                     let text_color = TEXT;
                     let muted_color = if is_selected { TEXT } else { MUTED };
                     let details = &process.details;
+                    // Just switched on: wait instead of showing zeros.
+                    let known = |need: DataNeeds, value: String| {
+                        if collected.contains(need) {
+                            value
+                        } else {
+                            "…".to_string()
+                        }
+                    };
+                    let detail = |value: String| known(DataNeeds::DETAILS, value);
                     row = row
                         .child(detail_cell(
                             process.name.clone(),
@@ -5256,7 +5286,7 @@ fn details_view(
                             muted_color,
                         ))
                         .child(detail_cell(
-                            details.user_name.clone().unwrap_or_else(|| "-".to_string()),
+                            detail(details.user_name.clone().unwrap_or_else(|| "-".to_string())),
                             DetailsColumn::User.width(),
                             false,
                             muted_color,
@@ -5267,7 +5297,10 @@ fn details_view(
                             heat_hex("cpu", process, 0),
                         ))
                         .child(metric_cell(
-                            format_ram(process.private_working_set_bytes),
+                            known(
+                                DataNeeds::PRIVATE_RAM,
+                                format_ram(process.private_working_set_bytes),
+                            ),
                             DetailsColumn::Memory.width(),
                             heat_hex("ram", process, total_memory),
                         ))
@@ -5290,7 +5323,7 @@ fn details_view(
                             muted_color,
                         ))
                         .child(detail_cell(
-                            details.priority.clone().unwrap_or_else(|| "-".to_string()),
+                            detail(details.priority.clone().unwrap_or_else(|| "-".to_string())),
                             DetailsColumn::Priority.width(),
                             false,
                             muted_color,
@@ -5302,28 +5335,30 @@ fn details_view(
                             muted_color,
                         ))
                         .child(detail_cell(
-                            details.thread_count.to_string(),
+                            detail(details.thread_count.to_string()),
                             DetailsColumn::Threads.width(),
                             true,
                             muted_color,
                         ))
                         .child(detail_cell(
-                            details.handle_count.to_string(),
+                            detail(details.handle_count.to_string()),
                             DetailsColumn::Handles.width(),
                             true,
                             muted_color,
                         ))
                         .child(detail_cell(
-                            details.platform.clone().unwrap_or_else(|| "-".to_string()),
+                            detail(details.platform.clone().unwrap_or_else(|| "-".to_string())),
                             DetailsColumn::Platform.width(),
                             false,
                             muted_color,
                         ))
                         .child(detail_cell(
-                            details
-                                .architecture
-                                .clone()
-                                .unwrap_or_else(|| "-".to_string()),
+                            detail(
+                                details
+                                    .architecture
+                                    .clone()
+                                    .unwrap_or_else(|| "-".to_string()),
+                            ),
                             DetailsColumn::Architecture.width(),
                             false,
                             muted_color,
@@ -5344,10 +5379,13 @@ fn details_view(
                             muted_color,
                         ))
                         .child(detail_cell(
-                            details
-                                .command_line
-                                .clone()
-                                .unwrap_or_else(|| "-".to_string()),
+                            known(
+                                DataNeeds::COMMAND_LINE,
+                                details
+                                    .command_line
+                                    .clone()
+                                    .unwrap_or_else(|| "-".to_string()),
+                            ),
                             DetailsColumn::CommandLine.width(),
                             false,
                             muted_color,
@@ -5866,7 +5904,21 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
         ));
     }
 
+    let shows_network = app
+        .layouts
+        .active()
+        .content
+        .needs()
+        .contains(DataNeeds::PROCESS_NETWORK);
     let network_control: AnyElement = match integration.network_access {
+        NetworkAccess::Ready if !shows_network => div()
+            .flex()
+            .items_center()
+            .h(px(28.0))
+            .px_3()
+            .text_color(rgb(DIM))
+            .child("Off")
+            .into_any_element(),
         NetworkAccess::NeedsSetup => flat_action_button(
             "settings-network-admin-setup",
             "Restart as administrator",
@@ -5930,6 +5982,9 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
             .into_any_element(),
     };
     let network_description = match integration.network_access {
+        NetworkAccess::Ready if !shows_network => {
+            "Off because the current layout doesn't show Network."
+        }
         NetworkAccess::NeedsSetup => {
             "Per-process Network cells need Windows ETW access. Windows grants this provider only to administrators, so restart Oxet as administrator. No sign-out is needed."
         }
@@ -6254,37 +6309,79 @@ fn end_task_list(items: &[String]) -> Option<AnyElement> {
     Some(list.into_any_element())
 }
 
-fn process_details(process: &ProcessSnapshot) -> String {
+/// `value`, unless the data behind it was not collected.
+fn if_collected(collected: DataNeeds, need: DataNeeds, value: String) -> String {
+    if collected.contains(need) {
+        value
+    } else {
+        "Not collected in this layout".to_string()
+    }
+}
+
+fn process_details(process: &ProcessSnapshot, collected: DataNeeds) -> String {
     let details = &process.details;
-    format!(
-        "{} (PID {})\nPublisher: {}\nStatus: {}\nUser: {}\nArchitecture: {}\nPriority: {}\nCPU: {}%\nCPU time: {}\nPrivate working set: {}\nWorking set (total): {}\nPrivate commit: {}\nPaged pool: {}\nNP pool: {}\nThreads: {}\nHandles: {}\nDisk: {}\nNetwork: {}\nGPU: {}\nStarted: {}\nPath: {}\nCommand line: {}",
-        process.name,
-        process.key.pid,
-        process.publisher.as_deref().unwrap_or("—"),
-        if process.efficiency_mode {
-            "Efficiency mode"
-        } else {
-            "Normal"
-        },
-        details.user_name.as_deref().unwrap_or("—"),
-        details.architecture.as_deref().unwrap_or("—"),
-        details.priority.as_deref().unwrap_or("—"),
-        format_percent(process.cpu_percent),
-        format_cpu_time(details.cpu_time_100ns),
-        format_ram(process.private_working_set_bytes),
-        format_ram(process.working_set_bytes),
-        format_bytes(process.private_bytes),
-        format_bytes(details.paged_pool_bytes),
-        format_bytes(details.nonpaged_pool_bytes),
-        details.thread_count,
-        details.handle_count,
-        format_disk_rate(process.disk_bytes_per_sec),
-        format_network_rate(process.network_megabits_per_sec),
-        format_gpu_percent(process.gpu_percent),
-        format_started_time(process.key.start_time_100ns),
-        process.executable_path.as_deref().unwrap_or("—"),
-        details.command_line.as_deref().unwrap_or("—"),
-    )
+    let or_dash = |value: &Option<String>| value.clone().unwrap_or_else(|| "—".to_string());
+    let detail = |value: String| if_collected(collected, DataNeeds::DETAILS, value);
+    let status = if process.efficiency_mode {
+        "Efficiency mode"
+    } else {
+        "Normal"
+    };
+    let lines = [
+        ("Publisher", or_dash(&process.publisher)),
+        ("Status", status.to_string()),
+        ("User", detail(or_dash(&details.user_name))),
+        ("Architecture", detail(or_dash(&details.architecture))),
+        ("Priority", detail(or_dash(&details.priority))),
+        ("CPU", format!("{}%", format_percent(process.cpu_percent))),
+        ("CPU time", format_cpu_time(details.cpu_time_100ns)),
+        (
+            "Private working set",
+            if_collected(
+                collected,
+                DataNeeds::PRIVATE_RAM,
+                format_ram(process.private_working_set_bytes),
+            ),
+        ),
+        ("Working set (total)", format_ram(process.working_set_bytes)),
+        ("Private commit", format_bytes(process.private_bytes)),
+        ("Paged pool", format_bytes(details.paged_pool_bytes)),
+        ("NP pool", format_bytes(details.nonpaged_pool_bytes)),
+        ("Threads", detail(details.thread_count.to_string())),
+        ("Handles", detail(details.handle_count.to_string())),
+        ("Disk", format_disk_rate(process.disk_bytes_per_sec)),
+        (
+            "Network",
+            if_collected(
+                collected,
+                DataNeeds::PROCESS_NETWORK,
+                format_network_rate(process.network_megabits_per_sec),
+            ),
+        ),
+        (
+            "GPU",
+            if_collected(
+                collected,
+                DataNeeds::GPU,
+                format_gpu_percent(process.gpu_percent),
+            ),
+        ),
+        ("Started", format_started_time(process.key.start_time_100ns)),
+        ("Path", or_dash(&process.executable_path)),
+        (
+            "Command line",
+            if_collected(
+                collected,
+                DataNeeds::COMMAND_LINE,
+                or_dash(&details.command_line),
+            ),
+        ),
+    ];
+    let mut text = format!("{} (PID {})", process.name, process.key.pid);
+    for (label, value) in lines {
+        text.push_str(&format!("\n{label}: {value}"));
+    }
+    text
 }
 
 fn format_started_time(start_time_100ns: u64) -> String {
@@ -6315,7 +6412,7 @@ fn format_started_time(start_time_100ns: u64) -> String {
     "—".to_string()
 }
 
-fn details_rows(process: &ProcessSnapshot) -> Vec<(&'static str, String)> {
+fn details_rows(process: &ProcessSnapshot, collected: DataNeeds) -> Vec<(&'static str, String)> {
     vec![
         ("Name", process.name.clone()),
         ("PID", process.key.pid.to_string()),
@@ -6334,16 +6431,31 @@ fn details_rows(process: &ProcessSnapshot) -> Vec<(&'static str, String)> {
         ("CPU", format!("{}%", format_percent(process.cpu_percent))),
         (
             "RAM (private)",
-            format_ram(process.private_working_set_bytes),
+            if_collected(
+                collected,
+                DataNeeds::PRIVATE_RAM,
+                format_ram(process.private_working_set_bytes),
+            ),
         ),
         ("Working set (total)", format_ram(process.working_set_bytes)),
         ("Private commit", format_bytes(process.private_bytes)),
         ("Disk", format_disk_rate(process.disk_bytes_per_sec)),
         (
             "Network",
-            format_network_rate(process.network_megabits_per_sec),
+            if_collected(
+                collected,
+                DataNeeds::PROCESS_NETWORK,
+                format_network_rate(process.network_megabits_per_sec),
+            ),
         ),
-        ("GPU", format_gpu_percent(process.gpu_percent)),
+        (
+            "GPU",
+            if_collected(
+                collected,
+                DataNeeds::GPU,
+                format_gpu_percent(process.gpu_percent),
+            ),
+        ),
         ("Started", format_started_time(process.key.start_time_100ns)),
         (
             "Path",
@@ -6626,11 +6738,27 @@ fn restore_window_placement(saved: SavedWindow) {
 #[cfg(not(windows))]
 fn restore_window_placement(_saved: SavedWindow) {}
 
+/// What the saved layout shows, so the first samples already skip the rest.
+pub fn initial_needs() -> DataNeeds {
+    let preferences = UiPrefs::load();
+    LayoutStore::new(LayoutStore::default_dir())
+        .load(
+            &preferences.layout_order,
+            &preferences.active_layout,
+            &preferences.legacy_table(),
+        )
+        .set
+        .active()
+        .content
+        .needs()
+}
+
 pub fn run(
     snapshots: Receiver<Snapshot>,
     commands: Sender<AppCommand>,
     results: Receiver<ActionResult>,
     refresh_interval: Arc<AtomicU64>,
+    data_needs: Arc<AtomicU32>,
 ) {
     let preferences = UiPrefs::load();
     refresh_interval.store(preferences.refresh_ms, Ordering::Relaxed);
@@ -6681,8 +6809,10 @@ pub fn run(
                     let results = results.clone();
                     let prefs = initial_preferences.clone();
                     let interval = interval_for_app.clone();
-                    let app = cx
-                        .new(|cx| SpikeApp::new(snapshots, commands, results, prefs, interval, cx));
+                    let needs = data_needs.clone();
+                    let app = cx.new(|cx| {
+                        SpikeApp::new(snapshots, commands, results, prefs, interval, needs, cx)
+                    });
                     app.update(cx, |this, cx| {
                         this.bounds_subscription =
                             Some(cx.observe_window_bounds(window, |this, window, cx| {
@@ -6720,5 +6850,51 @@ mod tests {
         assert!(preferences.layout_order.is_empty());
         assert_eq!(preferences.switcher, "sidebar");
         assert_eq!(preferences.widths[4], 140.0);
+    }
+
+    #[test]
+    fn copied_details_say_when_something_was_not_collected() {
+        let process = ProcessSnapshot {
+            key: ProcessKey {
+                pid: 7,
+                start_time_100ns: 1,
+            },
+            name: "tool.exe".to_string(),
+            description: None,
+            parent_pid: 0,
+            executable_path: None,
+            is_windows_image: false,
+            has_window: false,
+            app_id: None,
+            publisher: None,
+            efficiency_mode: false,
+            cpu_percent: 0.0,
+            working_set_bytes: Some(2048),
+            private_working_set_bytes: None,
+            private_bytes: 0,
+            disk_bytes_per_sec: 0.0,
+            network_megabits_per_sec: None,
+            gpu_percent: None,
+            details: Default::default(),
+        };
+        let skipped = process_details(&process, DataNeeds::NONE);
+        for field in [
+            "GPU",
+            "Network",
+            "Threads",
+            "Handles",
+            "User",
+            "Private working set",
+            "Command line",
+        ] {
+            let line = format!("{field}: Not collected in this layout");
+            assert!(skipped.contains(&line), "{field}\n{skipped}");
+        }
+        assert!(
+            skipped.contains("Working set (total): 2.00 KiB"),
+            "{skipped}"
+        );
+        let collected = process_details(&process, DataNeeds::ALL);
+        assert!(!collected.contains("Not collected"), "{collected}");
     }
 }

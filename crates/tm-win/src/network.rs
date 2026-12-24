@@ -61,6 +61,10 @@ impl NetworkMonitor {
     pub fn start() -> Option<Self> {
         let session_name = wide_string(NETWORK_SESSION_NAME);
 
+        // Bytes left over from an earlier session belong to no interval.
+        if let Ok(mut pending) = PENDING_BYTES.lock() {
+            pending.clear();
+        }
         // A stale session from a previous crash is stopped and replaced.
         set_error(0);
         let first = start_session(&session_name);
