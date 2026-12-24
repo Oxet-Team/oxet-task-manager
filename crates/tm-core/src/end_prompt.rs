@@ -70,18 +70,23 @@ mod tests {
     #[test]
     fn a_single_process_shows_its_real_name_and_pid() {
         let main = target(5016, "explorer.exe");
-        let prompt = end_task_prompt("Windows Explorer", &main, &[main.clone()], false);
+        let prompt = end_task_prompt(
+            "Windows Explorer",
+            &main,
+            std::slice::from_ref(&main),
+            false,
+        );
         assert_eq!(prompt.heading, "Windows Explorer: explorer.exe (PID 5016)");
         assert!(prompt.items.is_empty());
         // A tree with nothing under it reads the same.
-        let tree = end_task_prompt("Windows Explorer", &main, &[main.clone()], true);
+        let tree = end_task_prompt("Windows Explorer", &main, std::slice::from_ref(&main), true);
         assert_eq!(tree, prompt);
     }
 
     #[test]
     fn the_name_is_not_repeated_when_there_is_no_software_name() {
         let main = target(12, "tool.exe");
-        let prompt = end_task_prompt("tool.exe", &main, &[main.clone()], false);
+        let prompt = end_task_prompt("tool.exe", &main, std::slice::from_ref(&main), false);
         assert_eq!(prompt.heading, "tool.exe (PID 12)");
     }
 
