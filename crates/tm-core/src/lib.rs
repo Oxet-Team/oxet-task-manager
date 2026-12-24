@@ -4,6 +4,7 @@
 mod command;
 mod format;
 mod group;
+mod layout;
 mod model;
 mod parts;
 mod query;
@@ -15,6 +16,7 @@ pub use format::{
     format_percent_header,
 };
 pub use group::{ProcessCategory, ProcessGroup, build_process_groups};
+pub use layout::{EditHistory, Layout, LayoutContent, LayoutError, LayoutSet, SavedSort};
 pub use model::{
     CpuDeviceSnapshot, CpuTimes, DevicesSnapshot, DiskDeviceSnapshot, GpuDeviceSnapshot,
     IntegrationStatus, NetworkAccess, NetworkDeviceSnapshot, ProcessDetails, ProcessKey,
