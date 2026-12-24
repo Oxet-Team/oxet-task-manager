@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use tm_core::{
     CpuTimes, IntegrationStatus, ProcessDetails, ProcessKey, ProcessReading, SystemReading,
+    clean_description,
 };
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, UNICODE_STRING};
@@ -55,6 +56,13 @@ struct StaticProcessDetails {
     command_line: Option<String>,
 }
 
+/// Strings from an executable's version resource.
+#[derive(Debug, Clone, Default)]
+struct VersionInfo {
+    publisher: Option<String>,
+    description: Option<String>,
+}
+
 /// One complete raw collection from Windows.
 #[derive(Debug, Clone)]
 pub struct Collection {
@@ -81,8 +89,8 @@ pub struct WindowsCollector {
     network_totals: HashMap<ProcessKey, u64>,
     windows_dir: Option<String>,
     path_by_key: HashMap<ProcessKey, Option<String>>,
-    publisher_by_key: HashMap<ProcessKey, Option<String>>,
-    publisher_by_path: HashMap<String, Option<String>>,
+    version_info_by_key: HashMap<ProcessKey, VersionInfo>,
+    version_info_by_path: HashMap<String, VersionInfo>,
     static_details_by_key: HashMap<ProcessKey, StaticProcessDetails>,
     integration: IntegrationStatus,
     integration_refreshed: Option<Instant>,
@@ -112,8 +120,8 @@ impl WindowsCollector {
                 .ok()
                 .map(|root| root.to_ascii_lowercase()),
             path_by_key: HashMap::new(),
-            publisher_by_key: HashMap::new(),
-            publisher_by_path: HashMap::new(),
+            version_info_by_key: HashMap::new(),
+            version_info_by_path: HashMap::new(),
             static_details_by_key: HashMap::new(),
             integration: IntegrationStatus::default(),
             integration_refreshed: None,
@@ -189,7 +197,7 @@ impl WindowsCollector {
             }
         }
 
-        self.publisher_by_key
+        self.version_info_by_key
             .retain(|key, _| seen_keys.contains(key));
         self.path_by_key.retain(|key, _| seen_keys.contains(key));
         self.static_details_by_key
@@ -239,17 +247,23 @@ impl WindowsCollector {
             }
         };
 
-        let publisher = match self.publisher_by_key.get(&key) {
+        let VersionInfo {
+            publisher,
+            description,
+        } = match self.version_info_by_key.get(&key) {
             Some(cached) => cached.clone(),
             None => {
-                let publisher = executable_path.as_deref().and_then(|path| {
-                    self.publisher_by_path
-                        .entry(path.to_string())
-                        .or_insert_with(|| publisher_for_path(path))
-                        .clone()
-                });
-                self.publisher_by_key.insert(key, publisher.clone());
-                publisher
+                let info = executable_path
+                    .as_deref()
+                    .map(|path| {
+                        self.version_info_by_path
+                            .entry(path.to_string())
+                            .or_insert_with(|| version_info_for_path(path))
+                            .clone()
+                    })
+                    .unwrap_or_default();
+                self.version_info_by_key.insert(key, info.clone());
+                info
             }
         };
 
@@ -292,6 +306,7 @@ impl WindowsCollector {
         ProcessReading {
             key,
             name,
+            description,
             parent_pid,
             executable_path,
             is_windows_image,
@@ -307,7 +322,7 @@ impl WindowsCollector {
                 .private_working_set_by_pid
                 .get(&pid)
                 .copied()
-                .unwrap_or(counters.working_set_bytes),
+                .or(counters.working_set_bytes),
             private_bytes: counters.private_bytes,
             disk_bytes_total: counters.disk_bytes_total,
             network_bytes_total: None,
@@ -709,7 +724,7 @@ fn open_process(pid: u32) -> Option<OwnedHandle> {
 struct ProcessCounters {
     creation_time_100ns: u64,
     cpu_time_100ns: u64,
-    working_set_bytes: u64,
+    working_set_bytes: Option<u64>,
     private_bytes: u64,
     paged_pool_bytes: u64,
     nonpaged_pool_bytes: u64,
@@ -768,11 +783,7 @@ fn query_process_counters(handle: HANDLE) -> ProcessCounters {
         } else {
             0
         },
-        working_set_bytes: if memory_ok {
-            counters.WorkingSetSize as u64
-        } else {
-            0
-        },
+        working_set_bytes: memory_ok.then_some(counters.WorkingSetSize as u64),
         private_bytes: if memory_ok {
             counters.PrivateUsage as u64
         } else {
@@ -839,7 +850,23 @@ fn query_full_image_path(handle: HANDLE) -> Option<String> {
     Some(String::from_utf16_lossy(&buffer[..len]))
 }
 
-fn publisher_for_path(path: &str) -> Option<String> {
+fn version_info_for_path(path: &str) -> VersionInfo {
+    let Some(block) = version_block(path) else {
+        return VersionInfo::default();
+    };
+    let translations = version_translations(&block);
+    let find = |field: &str| {
+        translations.iter().find_map(|&(language, code_page)| {
+            query_version_string(&block, language, code_page, field)
+        })
+    };
+    VersionInfo {
+        publisher: find("CompanyName"),
+        description: find("FileDescription").and_then(|raw| clean_description(&raw)),
+    }
+}
+
+fn version_block(path: &str) -> Option<Vec<u8>> {
     let wide_path = wide_string(path);
     // SAFETY: The path is nul-terminated UTF-16. A zero size means there is no
     // version resource or the file cannot be read.
@@ -859,7 +886,12 @@ fn publisher_for_path(path: &str) -> Option<String> {
         )
     }
     .ok()?;
+    Some(block)
+}
 
+/// Language and code page pairs to try, best first.
+fn version_translations(block: &[u8]) -> Vec<(u16, u16)> {
+    let mut translations = Vec::new();
     let translations_query = wide_string(r"\VarFileInfo\Translation");
     let mut translations_ptr = std::ptr::null_mut();
     let mut translations_len = 0u32;
@@ -884,22 +916,28 @@ fn publisher_for_path(path: &str) -> Option<String> {
                 translations_len as usize / 2,
             )
         };
-        for pair in pairs.as_chunks::<2>().0 {
-            if let Some(publisher) = query_company_name(&block, pair[0], pair[1]) {
-                return Some(publisher);
-            }
-        }
+        translations.extend(
+            pairs
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| (pair[0], pair[1])),
+        );
     }
 
     // Some resources omit the translation table; try common English entries.
-    [(0x0409u16, 0x04b0u16), (0x0409, 0x04e4), (0x0409, 0x0000)]
-        .into_iter()
-        .find_map(|(language, code_page)| query_company_name(&block, language, code_page))
+    translations.extend([(0x0409, 0x04b0), (0x0409, 0x04e4), (0x0409, 0x0000)]);
+    translations
 }
 
-fn query_company_name(block: &[u8], language: u16, code_page: u16) -> Option<String> {
+fn query_version_string(
+    block: &[u8],
+    language: u16,
+    code_page: u16,
+    field: &str,
+) -> Option<String> {
     let query = wide_string(&format!(
-        "\\StringFileInfo\\{language:04x}{code_page:04x}\\CompanyName"
+        "\\StringFileInfo\\{language:04x}{code_page:04x}\\{field}"
     ));
     let mut value_ptr = std::ptr::null_mut();
     let mut value_len = 0u32;
@@ -922,11 +960,11 @@ fn query_company_name(block: &[u8], language: u16, code_page: u16) -> Option<Str
     // SAFETY: For string values, `value_len` is the number of UTF-16 code
     // units in the returned buffer.
     let units = unsafe { slice::from_raw_parts(value_ptr as *const u16, value_len as usize) };
-    let publisher = String::from_utf16_lossy(units)
+    let value = String::from_utf16_lossy(units)
         .trim_matches('\0')
         .trim()
         .to_string();
-    (!publisher.is_empty()).then_some(publisher)
+    (!value.is_empty()).then_some(value)
 }
 
 struct OwnedHandle(HANDLE);
@@ -1001,7 +1039,7 @@ mod tests {
             .find(|process| process.key.pid == current_pid)
             .expect("current process should be present");
         assert!(current.name.to_ascii_lowercase().ends_with(".exe"));
-        assert!(current.working_set_bytes > 0);
+        assert!(current.working_set_bytes.is_some_and(|bytes| bytes > 0));
         assert!(current.details.thread_count > 0);
         assert!(current.details.handle_count > 0);
         assert!(current.details.architecture.is_some());
@@ -1028,15 +1066,15 @@ mod tests {
     }
 
     #[test]
-    fn publisher_lookup_reads_a_system_executable_when_present() {
+    fn version_info_reads_a_system_file_when_present() {
         let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
         let candidate = std::path::PathBuf::from(system_root)
             .join("System32")
             .join("kernel32.dll");
         if candidate.is_file() {
-            let publisher = publisher_for_path(&candidate.to_string_lossy());
-            if let Some(publisher) = publisher {
-                assert!(!publisher.trim().is_empty());
+            let info = version_info_for_path(&candidate.to_string_lossy());
+            for value in [info.publisher, info.description] {
+                assert!(!value.expect("kernel32 has version info").trim().is_empty());
             }
         }
     }

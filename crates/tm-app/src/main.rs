@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use tm_core::{ActionResult, AppCommand, ProcessSort, RateTracker, Snapshot, sort_processes};
+use tm_core::{
+    ActionResult, AppCommand, DataNeeds, ProcessSort, RateTracker, Snapshot, sort_processes,
+};
 
 const DEFAULT_SAMPLE_INTERVAL_MS: u64 = 1000;
 
@@ -276,8 +278,12 @@ fn sampler_loop(
         match collector.collect() {
             Ok(collection) => {
                 last_sample_at = Some(sample_at);
-                let snapshot =
-                    tracker.ingest(collection.system, collection.processes, elapsed_seconds);
+                let snapshot = tracker.ingest(
+                    collection.system,
+                    collection.processes,
+                    elapsed_seconds,
+                    DataNeeds::ALL,
+                );
                 if sender.send(snapshot).is_err() {
                     break;
                 }
@@ -310,13 +316,18 @@ fn dump_snapshot() -> Result<(), String> {
     let mut collector = tm_win::WindowsCollector::new();
 
     let first = collector.collect().map_err(|error| error.to_string())?;
-    let _baseline = tracker.ingest(first.system, first.processes, 0.0);
+    let _baseline = tracker.ingest(first.system, first.processes, 0.0, DataNeeds::ALL);
 
     let interval = Duration::from_millis(750);
     thread::sleep(interval);
 
     let second = collector.collect().map_err(|error| error.to_string())?;
-    let snapshot = tracker.ingest(second.system, second.processes, interval.as_secs_f64());
+    let snapshot = tracker.ingest(
+        second.system,
+        second.processes,
+        interval.as_secs_f64(),
+        DataNeeds::ALL,
+    );
 
     let mut processes = snapshot.processes;
     sort_processes(&mut processes, ProcessSort::default());
@@ -354,7 +365,7 @@ fn dump_snapshot() -> Result<(), String> {
     for process in processes.iter().take(20) {
         println!(
             "{:<30} {:<22} {:<16} {:>7} {:>11} {:>11} {:>11} {:>8}",
-            truncate_for_terminal(&process.name, 30),
+            truncate_for_terminal(process.display_name(), 30),
             truncate_for_terminal(process.publisher.as_deref().unwrap_or("—"), 22),
             if process.efficiency_mode {
                 "Efficiency mode"
@@ -362,7 +373,9 @@ fn dump_snapshot() -> Result<(), String> {
                 ""
             },
             format_percent(process.cpu_percent),
-            format_bytes(process.private_working_set_bytes),
+            process
+                .private_working_set_bytes
+                .map_or_else(|| "—".to_string(), format_bytes),
             format_disk_rate(process.disk_bytes_per_sec),
             format_network_rate(process.network_megabits_per_sec),
             format_gpu_percent(process.gpu_percent),

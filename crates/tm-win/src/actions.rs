@@ -393,10 +393,18 @@ fn end_task(targets: &[ProcessTarget]) -> ActionResult {
         } else {
             ActionResult::error(format!("Ended {succeeded} of {total} processes. {error}"))
         }
-    } else if total == 1 {
-        ActionResult::success(format!("Ended {}.", targets[0].name))
     } else {
-        ActionResult::success(format!("Ended {total} processes."))
+        ActionResult::success(ended_message(targets))
+    }
+}
+
+/// The first target is the main process.
+fn ended_message(targets: &[ProcessTarget]) -> String {
+    let main = &targets[0].name;
+    match targets.len() - 1 {
+        0 => format!("Ended {main}."),
+        1 => format!("Ended {main} and 1 more process."),
+        others => format!("Ended {main} and {others} more processes."),
     }
 }
 
@@ -682,5 +690,73 @@ impl Drop for OwnedHandle {
         unsafe {
             let _ = CloseHandle(self.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Stdio;
+    use tm_core::ProcessKey;
+
+    fn target(pid: u32, start_time_100ns: u64, name: &str) -> ProcessTarget {
+        ProcessTarget {
+            key: ProcessKey {
+                pid,
+                start_time_100ns,
+            },
+            name: name.to_string(),
+            efficiency_mode: false,
+        }
+    }
+
+    #[test]
+    fn ended_messages_use_the_process_name() {
+        let browser = target(10, 1, "browser.exe");
+        let other = target(11, 1, "helper.exe");
+        assert_eq!(
+            ended_message(&[target(5, 1, "explorer.exe")]),
+            "Ended explorer.exe."
+        );
+        assert_eq!(
+            ended_message(&[browser.clone(), other.clone()]),
+            "Ended browser.exe and 1 more process."
+        );
+        assert_eq!(
+            ended_message(&[browser, other.clone(), other]),
+            "Ended browser.exe and 2 more processes."
+        );
+    }
+
+    #[test]
+    fn a_reused_pid_is_not_ended() {
+        // `pause` waits for input that never arrives on the open pipe.
+        let mut child = Command::new("cmd.exe")
+            .args(["/c", "pause"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("cmd.exe should start");
+        // SAFETY: Query access to our own child; the handle is closed on drop.
+        let handle = OwnedHandle::new(
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, child.id()) }.unwrap(),
+        );
+        let (mut creation, mut exit, mut kernel, mut user) = Default::default();
+        // SAFETY: All pointers refer to live stack values.
+        unsafe { GetProcessTimes(handle.0, &mut creation, &mut exit, &mut kernel, &mut user) }
+            .unwrap();
+        let started =
+            (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+
+        let result = execute(AppCommand::EndTask {
+            targets: vec![target(child.id(), started - 1, "cmd.exe")],
+        });
+        let still_running = child.try_wait().unwrap().is_none();
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        assert!(!result.ok, "{}", result.message);
+        assert!(still_running);
     }
 }

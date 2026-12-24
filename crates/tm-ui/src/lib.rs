@@ -23,12 +23,12 @@ use gpui_platform::application;
 use serde::{Deserialize, Serialize};
 use theme::{rgb, rgba, set_light_theme};
 use tm_core::{
-    ActionResult, AppCommand, DiskDeviceSnapshot, GpuDeviceSnapshot, NetworkAccess,
+    ActionResult, AppCommand, DiskDeviceSnapshot, EndPrompt, GpuDeviceSnapshot, NetworkAccess,
     NetworkDeviceSnapshot, ProcessCategory, ProcessKey, ProcessSnapshot, ProcessSort,
     ProcessSortColumn, ProcessTarget, ServiceAction, ServiceSnapshot, ServiceState, Snapshot,
-    SortDirection, SystemSnapshot, TaskManagerIntegration, build_process_groups, filter_processes,
-    format_bytes, format_disk_rate, format_gpu_percent, format_network_rate, format_percent,
-    format_percent_header,
+    SortDirection, SystemSnapshot, TaskManagerIntegration, build_process_groups, end_task_prompt,
+    filter_processes, format_bytes, format_disk_rate, format_gpu_percent, format_network_rate,
+    format_percent, format_percent_header,
 };
 
 trait RestrictUniformListScroll {
@@ -730,10 +730,11 @@ impl Column {
             ProcessSortColumn::Status => Column::Status,
             ProcessSortColumn::Publisher => Column::Publisher,
             ProcessSortColumn::CpuPercent => Column::Cpu,
-            ProcessSortColumn::Memory => Column::Memory,
+            ProcessSortColumn::Ram => Column::Memory,
             ProcessSortColumn::Disk => Column::Disk,
             ProcessSortColumn::Network => Column::Network,
             ProcessSortColumn::Gpu => Column::Gpu,
+            _ => Column::Name,
         }
     }
 
@@ -743,7 +744,7 @@ impl Column {
             Column::Status => ProcessSortColumn::Status,
             Column::Publisher => ProcessSortColumn::Publisher,
             Column::Cpu => ProcessSortColumn::CpuPercent,
-            Column::Memory => ProcessSortColumn::Memory,
+            Column::Memory => ProcessSortColumn::Ram,
             Column::Disk => ProcessSortColumn::Disk,
             Column::Network => ProcessSortColumn::Network,
             Column::Gpu => ProcessSortColumn::Gpu,
@@ -1001,7 +1002,7 @@ struct MenuState {
 enum ModalState {
     None,
     EndTask {
-        label: String,
+        prompt: EndPrompt,
         targets: Vec<ProcessTarget>,
     },
     RunTask {
@@ -1504,24 +1505,21 @@ impl SpikeApp {
                 break;
             }
         }
-        snapshot
+        let mut processes: Vec<&ProcessSnapshot> = snapshot
             .processes
             .iter()
             .filter(|process| included.contains(&process.key))
+            .collect();
+        // The end-task message names the first target.
+        processes.sort_by_key(|process| process.key != data.process.key);
+        processes
+            .into_iter()
             .map(|process| ProcessTarget {
                 key: process.key,
                 name: process.name.clone(),
                 efficiency_mode: process.efficiency_mode,
             })
             .collect()
-    }
-
-    fn end_task_label(process: &ProcessSnapshot, is_root: bool, group_size: usize) -> String {
-        if is_root && group_size > 1 {
-            format!("{} ({} processes)", process.name, group_size)
-        } else {
-            format!("{} (PID {})", process.name, process.key.pid)
-        }
     }
 
     fn apply_resize_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
@@ -1674,7 +1672,7 @@ impl SpikeApp {
             targets: data.targets.clone(),
             tree_targets,
             process: data.process.clone(),
-            display_name: data.process.name.clone(),
+            display_name: data.process.display_name().to_string(),
             path: data.process.executable_path.clone(),
             efficiency_enabled: !data.targets.iter().all(|t| t.efficiency_mode),
             details,
@@ -1694,14 +1692,14 @@ impl SpikeApp {
         let Some(data) = self.selected_row() else {
             return;
         };
-        let label = Self::end_task_label(&data.process, data.is_root, data.group_size);
-        self.open_end_dialog(label, data.targets, window, cx);
+        self.open_end_dialog(&data.process, data.targets, false, window, cx);
     }
 
     fn open_end_dialog(
         &mut self,
-        label: String,
+        process: &ProcessSnapshot,
         targets: Vec<ProcessTarget>,
+        tree: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1710,7 +1708,13 @@ impl SpikeApp {
             self.send_command(AppCommand::EndTask { targets }, cx);
             return;
         }
-        self.modal = ModalState::EndTask { label, targets };
+        let main = ProcessTarget {
+            key: process.key,
+            name: process.name.clone(),
+            efficiency_mode: process.efficiency_mode,
+        };
+        let prompt = end_task_prompt(process.display_name(), &main, &targets, tree);
+        self.modal = ModalState::EndTask { prompt, targets };
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -2020,13 +2024,12 @@ impl SpikeApp {
         let Some(process) = self.selected_detail() else {
             return;
         };
-        let label = format!("{} (PID {})", process.name, process.key.pid);
         let targets = vec![ProcessTarget {
             key: process.key,
             name: process.name.clone(),
             efficiency_mode: process.efficiency_mode,
         }];
-        self.open_end_dialog(label, targets, window, cx);
+        self.open_end_dialog(&process, targets, false, window, cx);
     }
 
     fn tree_targets_for_process(&self, process: &ProcessSnapshot) -> Vec<ProcessTarget> {
@@ -2085,7 +2088,7 @@ impl SpikeApp {
             targets,
             tree_targets,
             details: process_details(&process),
-            display_name: process.name.clone(),
+            display_name: process.display_name().to_string(),
             path: process.executable_path.clone(),
             efficiency_enabled: !process.efficiency_mode,
             process,
@@ -2774,7 +2777,7 @@ impl Render for SpikeApp {
                                             heat_hex(3, &data.process, total_memory),
                                         ));
                                         row = row.child(metric_cell(
-                                            format_bytes(data.process.private_working_set_bytes),
+                                            format_ram(data.process.private_working_set_bytes),
                                             render_widths[4],
                                             heat_hex(4, &data.process, total_memory),
                                         ));
@@ -2999,32 +3002,22 @@ impl Render for SpikeApp {
                 ));
                 menu_el = menu_el.child(div().h(px(1.0)).w_full().bg(rgb(0x3a3a3a)).my_1());
             }
-            let label =
-                SpikeApp::end_task_label(&menu.process, menu.has_children, menu.targets.len());
             let targets = menu.targets.clone();
-            let end_label = label.clone();
+            let end_process = menu.process.clone();
             menu_el = menu_el.child(menu_item(
                 "tm-menu-end",
                 "End task",
                 cx.listener(move |this, _, window, cx| {
-                    this.open_end_dialog(end_label.clone(), targets.clone(), window, cx);
+                    this.open_end_dialog(&end_process, targets.clone(), false, window, cx);
                 }),
             ));
             let tree_targets = menu.tree_targets.clone();
-            let tree_label = if tree_targets.len() > 1 {
-                format!(
-                    "{} (process tree, {} processes)",
-                    menu.display_name,
-                    tree_targets.len()
-                )
-            } else {
-                label.clone()
-            };
+            let tree_process = menu.process.clone();
             menu_el = menu_el.child(menu_item(
                 "tm-menu-end-tree",
                 "End process tree",
                 cx.listener(move |this, _, window, cx| {
-                    this.open_end_dialog(tree_label.clone(), tree_targets.clone(), window, cx);
+                    this.open_end_dialog(&tree_process, tree_targets.clone(), true, window, cx);
                 }),
             ));
             let eff_targets = menu.targets.clone();
@@ -3103,7 +3096,7 @@ impl Render for SpikeApp {
         }
 
         match modal_state {
-            ModalState::EndTask { label, targets } => {
+            ModalState::EndTask { prompt, targets } => {
                 let backdrop = div()
                     .id("spike-modal-backdrop")
                     .absolute()
@@ -3141,8 +3134,9 @@ impl Render for SpikeApp {
                     .child(
                         div()
                             .text_color(rgb(MUTED))
-                            .child(format!("End {label}? Unsaved data may be lost.")),
+                            .child(format!("End {}? Unsaved data may be lost.", prompt.heading)),
                     )
+                    .children(end_task_list(&prompt.items))
                     .child(
                         div()
                             .flex()
@@ -5511,7 +5505,7 @@ fn details_view(
                             heat_hex(3, process, 0),
                         ))
                         .child(metric_cell(
-                            format_bytes(process.private_working_set_bytes),
+                            format_ram(process.private_working_set_bytes),
                             DetailsColumn::Memory.width(),
                             heat_hex(4, process, total_memory),
                         ))
@@ -6674,7 +6668,7 @@ fn name_cell(data: &FlatProcess, width: f32) -> impl IntoElement {
             .min_w(px(0.0))
             .truncate()
             .text_color(rgb(if data.is_root { TEXT } else { MUTED }))
-            .child(data.process.name.clone()),
+            .child(data.process.display_name().to_string()),
     )
 }
 
@@ -6713,7 +6707,8 @@ fn heat_hex(index: usize, process: &ProcessSnapshot, total_memory: u64) -> u32 {
             if total_memory == 0 {
                 0.0
             } else {
-                ((process.private_working_set_bytes as f64 / total_memory as f64) * 4.0)
+                ((process.private_working_set_bytes.unwrap_or(0) as f64 / total_memory as f64)
+                    * 4.0)
                     .clamp(0.0, 1.0) as f32
             }
         }
@@ -6748,6 +6743,37 @@ fn blend_hex(a: u32, b: u32, t: f32) -> u32 {
     (ch(16) << 16) | (ch(8) << 8) | ch(0)
 }
 
+fn format_ram(bytes: Option<u64>) -> String {
+    bytes.map_or_else(|| "—".to_string(), format_bytes)
+}
+
+/// Everything an end-task confirmation covers, scrolling after eight rows.
+fn end_task_list(items: &[String]) -> Option<AnyElement> {
+    if items.is_empty() {
+        return None;
+    }
+    let mut list = div()
+        .id("tm-end-list")
+        .flex()
+        .flex_col()
+        .max_h(px(8.0 * 22.0))
+        .overflow_y_scroll()
+        .px_2()
+        .rounded_md()
+        .bg(rgb(0x1f1f1f));
+    for item in items {
+        list = list.child(
+            div()
+                .h(px(22.0))
+                .flex_shrink_0()
+                .truncate()
+                .text_sm()
+                .child(item.clone()),
+        );
+    }
+    Some(list.into_any_element())
+}
+
 fn process_details(process: &ProcessSnapshot) -> String {
     let details = &process.details;
     format!(
@@ -6765,8 +6791,8 @@ fn process_details(process: &ProcessSnapshot) -> String {
         details.priority.as_deref().unwrap_or("—"),
         format_percent(process.cpu_percent),
         format_cpu_time(details.cpu_time_100ns),
-        format_bytes(process.private_working_set_bytes),
-        format_bytes(process.working_set_bytes),
+        format_ram(process.private_working_set_bytes),
+        format_ram(process.working_set_bytes),
         format_bytes(process.private_bytes),
         format_bytes(details.paged_pool_bytes),
         format_bytes(details.nonpaged_pool_bytes),
@@ -6828,12 +6854,9 @@ fn details_rows(process: &ProcessSnapshot) -> Vec<(&'static str, String)> {
         ("CPU", format!("{}%", format_percent(process.cpu_percent))),
         (
             "Memory (private WS)",
-            format_bytes(process.private_working_set_bytes),
+            format_ram(process.private_working_set_bytes),
         ),
-        (
-            "Working set (total)",
-            format_bytes(process.working_set_bytes),
-        ),
+        ("Working set (total)", format_ram(process.working_set_bytes)),
         ("Private commit", format_bytes(process.private_bytes)),
         ("Disk", format_disk_rate(process.disk_bytes_per_sec)),
         (
