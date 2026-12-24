@@ -7,6 +7,7 @@ use gpui::{
 };
 use tm_core::{AppCommand, Area, LayoutContent, NetworkAccess};
 
+use crate::customize::{Flow, customize_row, editable, with_part_menu};
 use crate::layout_switcher::{page_title, title_switcher};
 use crate::theme::rgb;
 use crate::{
@@ -176,6 +177,9 @@ pub(crate) fn render_toolbar(
     cx: &mut Context<SpikeApp>,
 ) -> AnyElement {
     let title = page_title("Processes", title_switcher(app, cx));
+    if app.customizing() {
+        return editable_toolbar(app, title, cx);
+    }
     let ids = toolbar_ids(&app.layouts.active().content, &app.toolbar_state());
     let has_search = ids.contains(&"search");
 
@@ -191,7 +195,8 @@ pub(crate) fn render_toolbar(
             .items_center()
             .gap_2();
         for id in ids.into_iter().filter(|id| *id != "search") {
-            buttons = buttons.child(toolbar_part(app, id, cx));
+            let part = toolbar_part(app, id, cx);
+            buttons = buttons.child(with_part_menu(Area::Toolbar, id, div().child(part), cx));
         }
         return div()
             .flex()
@@ -210,7 +215,10 @@ pub(crate) fn render_toolbar(
                     .child(title.flex_shrink_0())
                     .child(buttons),
             )
-            .children(has_search.then(|| search_box(app, cx).w_full()))
+            .children(has_search.then(|| {
+                let search = search_box(app, cx).w_full();
+                with_part_menu(Area::Toolbar, "search", div().child(search), cx)
+            }))
             .into_any_element();
     }
 
@@ -229,16 +237,44 @@ pub(crate) fn render_toolbar(
     }
     for id in ids {
         toolbar = toolbar.child(if id == "search" {
+            let search = search_box(app, cx).w(px(310.0));
             div()
                 .flex()
                 .flex_1()
                 .justify_center()
                 .px_2()
-                .child(search_box(app, cx).w(px(310.0)))
+                .child(with_part_menu(Area::Toolbar, id, div().child(search), cx))
                 .into_any_element()
         } else {
-            toolbar_part(app, id, cx)
+            let part = toolbar_part(app, id, cx);
+            with_part_menu(Area::Toolbar, id, div().child(part), cx).into_any_element()
         });
+    }
+    toolbar.into_any_element()
+}
+
+/// Every toolbar part of the layout as a movable chip, in its real order.
+fn editable_toolbar(app: &SpikeApp, title: gpui::Div, cx: &mut Context<SpikeApp>) -> AnyElement {
+    let mut toolbar = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .min_h(px(64.0))
+        .px_5()
+        .py_2()
+        .flex_shrink_0()
+        .bg(rgb(0x202020))
+        .child(title)
+        .child(div().flex_1());
+    for spec in app.layouts.active().content.visible(Area::Toolbar) {
+        let width = if spec.id == "search" { 220.0 } else { 0.0 };
+        toolbar = toolbar.child(
+            editable(app, spec, Flow::Row, spec.label.into_any_element(), cx)
+                .h(px(32.0))
+                .min_w(px(width)),
+        );
     }
     toolbar.into_any_element()
 }
@@ -391,7 +427,8 @@ pub(crate) fn render_menu(
         }
         MenuSource::Details => menu_rows(&DETAILS_MENU, |_| true),
     };
-    let height: f32 = 10.0
+    let can_customize = menu.source == MenuSource::Processes;
+    let height: f32 = if can_customize { 49.0 } else { 10.0 }
         + rows
             .iter()
             .map(|row| match row {
@@ -426,6 +463,11 @@ pub(crate) fn render_menu(
                 .into_any_element(),
             MenuRow::Item(id) => menu_part(id, menu, cx),
         });
+    }
+    if can_customize {
+        element = element
+            .child(div().h(px(1.0)).w_full().bg(rgb(0x3a3a3a)).my_1())
+            .child(customize_row(cx));
     }
     element.into_any_element()
 }
