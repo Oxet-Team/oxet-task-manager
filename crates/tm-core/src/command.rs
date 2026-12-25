@@ -47,6 +47,10 @@ pub enum AppCommand {
     SetTaskManagerReplacement {
         enabled: bool,
     },
+    /// Set up the service that counts network bytes per process. Windows asks
+    /// for an administrator once.
+    SetUpNetworkHelper,
+    RemoveNetworkHelper,
     RelaunchElevated,
 }
 

@@ -8,6 +8,8 @@
 #define AppName "Oxet Task Manager"
 #define AppPublisher "Oxet Team"
 #define AppExeName "oxet-task-manager.exe"
+#define HelperExeName "oxet-network-helper.exe"
+#define HelperService "OxetNetworkHelper"
 #define AppURL "https://github.com/Oxet-Team/oxet-task-manager"
 
 [Setup]
@@ -48,9 +50,11 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "networkhelper"; Description: "Set up the helper for network use per app, so Oxet never has to ask for an administrator. It only runs while you use it."; GroupDescription: "Network:"
 
 [Files]
 Source: "{#AppSourceDir}\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#AppSourceDir}\{#HelperExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
@@ -60,9 +64,12 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
 
 [Run]
+Filename: "{app}\{#HelperExeName}"; Parameters: "--install"; StatusMsg: "Setting up the network helper..."; Flags: runhidden waituntilterminated; Tasks: networkhelper
+Filename: "{app}\{#HelperExeName}"; Parameters: "--uninstall"; Flags: runhidden waituntilterminated; Tasks: not networkhelper
 Filename: "{app}\{#AppExeName}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
+Filename: "{app}\{#HelperExeName}"; Parameters: "--uninstall"; RunOnceId: "RemoveNetworkHelper"; Flags: runhidden waituntilterminated skipifdoesntexist
 Filename: "{app}\{#AppExeName}"; Parameters: "--remove-task-manager-replacement"; RunOnceId: "RemoveTaskManagerReplacement"; Flags: runhidden waituntilterminated skipifdoesntexist
 
 [Code]
@@ -83,6 +90,13 @@ begin
   end;
   { Make sure any lingering helper or unresponsive window releases the exe. }
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM {#AppExeName} /F', '', SW_HIDE,
+    ewWaitUntilTerminated, ResultCode);
+  { The helper stops its trace when it is stopped properly. Only a helper that
+    does not react is ended. }
+  if Exec(ExpandConstant('{sys}\sc.exe'), 'stop {#HelperService}', '', SW_HIDE,
+    ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+    Sleep(1500);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM {#HelperExeName} /F', '', SW_HIDE,
     ewWaitUntilTerminated, ResultCode);
 end;
 

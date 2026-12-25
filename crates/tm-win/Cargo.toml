@@ -8,9 +8,9 @@ repository.workspace = true
 authors.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-log.workspace = true
 thiserror.workspace = true
 tm-core.workspace = true
+tm-net.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dxgi",

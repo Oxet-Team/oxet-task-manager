@@ -6,6 +6,7 @@ mod details_page;
 mod hidden_parts;
 mod layout_store;
 mod layout_switcher;
+mod network_switch;
 mod performance_page;
 mod process_parts;
 mod process_table;
@@ -45,6 +46,7 @@ use layout_switcher::{
     SwitcherMenu, layouts_settings, page_title, render_switcher_menu, reset_dialog, switcher_tabs,
     title_switcher,
 };
+use network_switch::{network_settings, wanted_data};
 use performance_page::{DeviceMenu, device_menu, performance_view};
 use process_parts::{render_menu, render_toolbar, shortcut_view, view_after_layout_change};
 use process_table::{
@@ -58,11 +60,11 @@ use tab_bar::{BarShape, bar_menu, render_tab_bar};
 use theme::{rgb, rgba, set_light_theme};
 use tm_core::{
     ActionResult, AppCommand, Area, DataNeeds, DiskDeviceSnapshot, EndPrompt, GpuDeviceSnapshot,
-    LayoutSet, NetworkAccess, NetworkDeviceSnapshot, Page, ProcessCategory, ProcessKey,
-    ProcessSnapshot, ProcessTarget, SavedSort, ServiceAction, ServiceSnapshot, Side, Snapshot,
-    SystemSnapshot, TabBar, TaskManagerIntegration, build_process_groups, end_task_prompt,
-    filter_processes, format_bytes, format_disk_rate, format_gpu_percent, format_network_rate,
-    format_percent, format_percent_header, process_tree,
+    LayoutSet, NetworkDeviceSnapshot, Page, ProcessCategory, ProcessKey, ProcessSnapshot,
+    ProcessTarget, SavedSort, ServiceAction, ServiceSnapshot, Side, Snapshot, SystemSnapshot,
+    TabBar, TaskManagerIntegration, build_process_groups, end_task_prompt, filter_processes,
+    format_bytes, format_disk_rate, format_gpu_percent, format_network_rate, format_percent,
+    format_percent_header, process_tree,
 };
 use toolbar::icons_only;
 
@@ -821,6 +823,9 @@ struct UiPrefs {
     restore_last_page: bool,
     #[serde(default = "default_refresh_ms")]
     refresh_ms: u64,
+    /// Network use per app is switched on.
+    #[serde(default)]
+    network_tracking: bool,
     #[serde(default)]
     details_sort_column: usize,
     #[serde(default)]
@@ -882,6 +887,7 @@ impl Default for UiPrefs {
             confirm_end_task: true,
             restore_last_page: true,
             refresh_ms: default_refresh_ms(),
+            network_tracking: false,
             details_sort_column: 0,
             details_sort_descending: false,
             active_layout: default_active_layout(),
@@ -1069,6 +1075,7 @@ struct SpikeApp {
     confirm_end_task: bool,
     restore_last_page: bool,
     refresh_ms: u64,
+    network_tracking: bool,
     refresh_interval: Arc<AtomicU64>,
     /// Tells the sampler which optional data the layout shows.
     data_needs: Arc<AtomicU32>,
@@ -1180,6 +1187,7 @@ impl SpikeApp {
         let theme_mode = ThemeMode::from_pref(&preferences.theme);
         let confirm_end_task = preferences.confirm_end_task;
         let restore_last_page = preferences.restore_last_page;
+        let network_tracking = preferences.network_tracking;
         let refresh_ms = preferences.refresh_ms;
         refresh_interval.store(refresh_ms, Ordering::Relaxed);
         let mut layout_store = LayoutStore::new(LayoutStore::default_dir());
@@ -1265,6 +1273,7 @@ impl SpikeApp {
             confirm_end_task,
             restore_last_page,
             refresh_ms,
+            network_tracking,
             refresh_interval,
             data_needs,
             details_query: String::new(),
@@ -1313,6 +1322,7 @@ impl SpikeApp {
         preferences.confirm_end_task = self.confirm_end_task;
         preferences.restore_last_page = self.restore_last_page;
         preferences.refresh_ms = self.refresh_ms;
+        preferences.network_tracking = self.network_tracking;
         preferences.active_layout = self.layouts.active().id.clone();
         preferences.layout_order = self
             .layouts
@@ -1378,14 +1388,27 @@ impl SpikeApp {
 
     /// Optional data in the snapshot on screen.
     fn collected(&self) -> DataNeeds {
-        self.snapshot
+        let collected = self
+            .snapshot
             .as_ref()
-            .map_or(DataNeeds::NONE, |snapshot| snapshot.collected)
+            .map_or(DataNeeds::NONE, |snapshot| snapshot.collected);
+        if self.network_tracking {
+            collected
+        } else {
+            // Switched off, so there is nothing to wait for.
+            collected.union(DataNeeds::PROCESS_NETWORK)
+        }
+    }
+
+    /// Tell the sampler what to collect from now on.
+    fn request_data(&self) {
+        let needs = self.layouts.active().content.needs();
+        let needs = wanted_data(needs, self.network_tracking);
+        self.data_needs.store(needs.bits(), Ordering::Relaxed);
     }
 
     fn after_layout_change(&mut self) {
-        let needs = self.layouts.active().content.needs();
-        self.data_needs.store(needs.bits(), Ordering::Relaxed);
+        self.request_data();
         self.query_focused &= search_keeps_focus(
             &self.layouts.active().content,
             SearchField::Processes,
@@ -1627,6 +1650,7 @@ impl SpikeApp {
         self.confirm_end_task = true;
         self.restore_last_page = true;
         self.refresh_ms = 1000;
+        self.network_tracking = false;
         self.refresh_interval.store(1000, Ordering::Relaxed);
         self.layouts.reset_built_ins();
         self.switcher = SwitcherPosition::default();
@@ -2194,7 +2218,7 @@ impl SpikeApp {
                     self.modal = ModalState::None;
                     window.focus(&self.focus, cx);
                 } else if key == "enter" {
-                    self.send_command(AppCommand::RelaunchElevated, cx);
+                    self.set_up_network(window, cx);
                 }
                 cx.notify();
                 return;
@@ -3291,18 +3315,18 @@ impl Render for SpikeApp {
                         div()
                             .text_xl()
                             .font_weight(gpui::FontWeight::BOLD)
-                            .child("Turn on per-process Network"),
+                            .child("Turn on network use per app"),
                     )
                     .child(
                         div()
                             .text_color(rgb(MUTED))
-                            .child("Windows requires administrator access for per-process Network data. Restart Oxet as administrator to turn it on now. No Windows sign-out is needed."),
+                            .child("Windows only shows this to administrators, so Oxet sets up a small helper that does it. You approve it once. After that it stays on until you turn it off, also when you open Oxet again."),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(DIM))
-                            .child("Restarting closes this window after you approve the Windows administrator prompt."),
+                            .child("The helper only counts how many bytes each app sends and receives. It runs only while Oxet shows network use, and you can remove it in Settings."),
                     )
                     .child(
                         div()
@@ -3322,9 +3346,9 @@ impl Render for SpikeApp {
                             ))
                             .child(accent_button(
                                 "tm-activate-admin",
-                                "Restart as administrator",
-                                cx.listener(|this, _, _, cx| {
-                                    this.send_command(AppCommand::RelaunchElevated, cx);
+                                "Turn on",
+                                cx.listener(|this, _, window, cx| {
+                                    this.set_up_network(window, cx);
                                 }),
                             )),
                     );
@@ -3800,102 +3824,6 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
         ));
     }
 
-    let shows_network = app
-        .layouts
-        .active()
-        .content
-        .needs()
-        .contains(DataNeeds::PROCESS_NETWORK);
-    let network_control: AnyElement = match integration.network_access {
-        NetworkAccess::Ready if !shows_network => div()
-            .flex()
-            .items_center()
-            .h(px(28.0))
-            .px_3()
-            .text_color(rgb(DIM))
-            .child("Off")
-            .into_any_element(),
-        NetworkAccess::NeedsSetup => flat_action_button(
-            "settings-network-admin-setup",
-            "Restart as administrator",
-            true,
-            cx.listener(|this, _, _, cx| {
-                this.send_command(AppCommand::RelaunchElevated, cx);
-            }),
-        ),
-        NetworkAccess::Active => div()
-            .flex()
-            .items_center()
-            .h(px(28.0))
-            .px_3()
-            .text_color(rgb(GREEN))
-            .child("Active")
-            .into_any_element(),
-        NetworkAccess::Ready => {
-            if let Some(code) = integration.network_error_code {
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .h(px(28.0))
-                            .px_3()
-                            .border_1()
-                            .border_color(rgb(0x844545))
-                            .text_color(rgb(TEXT))
-                            .child(format!("ETW error {code}")),
-                    )
-                    .child(flat_action_button(
-                        "settings-network-admin-retry",
-                        "Restart as administrator",
-                        true,
-                        cx.listener(|this, _, _, cx| {
-                            this.send_command(AppCommand::RelaunchElevated, cx);
-                        }),
-                    ))
-                    .into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .items_center()
-                    .h(px(28.0))
-                    .px_3()
-                    .text_color(rgb(GREEN))
-                    .child("Starting...")
-                    .into_any_element()
-            }
-        }
-        NetworkAccess::Unavailable => div()
-            .flex()
-            .items_center()
-            .h(px(28.0))
-            .px_3()
-            .text_color(rgb(DIM))
-            .child("Unavailable")
-            .into_any_element(),
-    };
-    let network_description = match integration.network_access {
-        NetworkAccess::Ready if !shows_network => {
-            "Off because the current layout doesn't show Network."
-        }
-        NetworkAccess::NeedsSetup => {
-            "Per-process Network cells need Windows ETW access. Windows grants this provider only to administrators, so restart Oxet as administrator. No sign-out is needed."
-        }
-        NetworkAccess::Active => {
-            "Per-process network traffic is live. The Network column shows real Mbps for every process."
-        }
-        NetworkAccess::Ready if integration.network_error_code.is_some() => {
-            "Access is granted, but Windows refused to start the real-time ETW session. Restart as administrator to retry with elevated access, and report the error code if it persists."
-        }
-        NetworkAccess::Ready => {
-            "Access is granted. The ETW monitor is starting; per-process network data will appear shortly."
-        }
-        NetworkAccess::Unavailable => "Per-process network access is unavailable on this system.",
-    };
-
     let (tm_active, tm_conflict) = match &integration.task_manager {
         TaskManagerIntegration::Active => (true, None),
         TaskManagerIntegration::Stale => (false, None),
@@ -4003,18 +3931,14 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
         ))
         .child(settings_section(
             "Integration",
-            vec![
-                settings_row(
-                    "Per-process network access",
-                    network_description,
-                    network_control,
-                ),
-                settings_row(
+            network_settings(app, cx)
+                .into_iter()
+                .chain([settings_row(
                     "Replace Windows Task Manager",
                     tm_description,
                     tm_control,
-                ),
-            ],
+                )])
+                .collect(),
         ))
         .child(settings_section("Behavior", behavior))
         .child(settings_section(
@@ -4641,17 +4565,18 @@ fn restore_window_placement(_saved: SavedWindow) {}
 /// What the saved layout shows, so the first samples already skip the rest.
 pub fn initial_needs() -> DataNeeds {
     let preferences = UiPrefs::load();
-    LayoutStore::new(LayoutStore::default_dir())
+    let layouts = LayoutStore::new(LayoutStore::default_dir())
         .load(
             &preferences.layout_order,
             &preferences.active_layout,
             &preferences.legacy_table(),
             &preferences.shared_settings(),
         )
-        .set
-        .active()
-        .content
-        .needs()
+        .set;
+    wanted_data(
+        layouts.active().content.needs(),
+        preferences.network_tracking,
+    )
 }
 
 pub fn run(

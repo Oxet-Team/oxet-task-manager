@@ -29,7 +29,7 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
   - Selected resource, View all mode, and Show all adapters persist. Keyboard: `[`/`]`, Up/Down, number keys, `V`, `A`, Pause/Resume.
 - **Details tab:** flat sortable/searchable process table with Name, PID, Status, User name, CPU, RAM, Commit size, Paged pool, NP pool, Priority, CPU time, Threads, Handles, Platform, Architecture, Start time, Path, and Command line. Right-click actions reuse End task, End process tree, Efficiency mode, Details, Open file location, and Copy details. Protected processes show `-` for unavailable fields.
 - **Services tab:** SCM service table with Name, PID, Description, Status, and Group, live state polling, search, **Start**, **Stop**, **Restart**, and **Open Services**. Stop/Restart confirm first; access-denied errors are reported without auto-elevation or force-stopping dependencies.
-- **Settings:** flat rows opened from the bottom-left gear. Includes **Theme** (Dark / Light / System, following Windows appearance), restart-as-administrator for per-process network access, Windows Task Manager replacement, refresh interval (`1s` / `2s` / `5s`), confirm-before-ending tasks, restore last page/window, reset layout, reset all settings, and About.
+- **Settings:** flat rows opened from the bottom-left gear. Includes **Theme** (Dark / Light / System, following Windows appearance), the switch for network use per app, restarting as administrator, Windows Task Manager replacement, refresh interval (`1s` / `2s` / `5s`), confirm-before-ending tasks, restore last page/window, reset layout, reset all settings, and About.
 - Dense, virtualized process table modeled on modern Task Manager:
   - **Name** (the software's own description), **Process name**, **PID** and **Command line**. End-task confirmations always show the real process name and PID.
   - **Status** (`Efficiency mode` when Windows EcoQoS is active), **Publisher**
@@ -61,9 +61,11 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
 
 ### Per-process network access
 
-Windows requires administrator access for the system TCP/IP ETW trace used to account per-process network bytes. Performance Log Users membership is not enough, so signing out and back in does not activate per-process data. The Network **header** percentage always works through PDH, but per-process Network cells stay unknown until the ETW monitor is active.
+Windows only gives administrators the system TCP/IP trace that shows network use per process. Oxet uses a small service for it, so you approve it once and Oxet itself stays a normal app. The Network **header** percentage always works.
 
-To turn on per-process Network in the normal app, choose **Network: activate** in the Processes toolbar or restart Oxet as administrator from **Settings > Integration > Per-process network access**. Oxet requests elevation, closes the normal window, and reopens the same session as administrator. No Windows sign-out is needed. If elevation or the ETW session fails, Oxet shows the error and keeps per-process Network unavailable; it does not leave a hidden helper running.
+Turn it on with **Network: activate** in the Processes toolbar, or in **Settings > Integration > Network use per app**. The setting is off by default and is remembered. The installer sets up the service. The portable version asks for an administrator once, the first time you turn it on.
+
+The service (`OxetNetworkHelper`) only counts bytes per process. It starts when Oxet needs it, stops 10 seconds after Oxet closes or stops showing Network, and is removed when you uninstall Oxet or choose **Remove helper**. While it runs, any signed-in user of the PC can read those counts. See [ADR 0004](docs/adr/0004-network-helper.md).
 
 ### Replace Windows Task Manager
 
@@ -125,6 +127,7 @@ Outputs are written to `dist/`. Pushing a `v*` tag that matches the workspace ve
 oxet-task-manager/
 ├─ crates/
 │  ├─ tm-core/      # pure domain model, rate math, sorting/filtering, formatting
+│  ├─ tm-net/       # Network bytes per process, and the helper service that counts them
 │  ├─ tm-win/       # Windows data collection and action worker
 │  ├─ tm-ui/        # GPUI table, dialogs, menus, icons and keyboard UI
 │  └─ tm-app/       # executable, sampler thread, CLI modes
@@ -152,7 +155,7 @@ These are our own clearly stated definitions, not exact Windows Task Manager par
 - **CPU:** per-process CPU time delta divided by total system CPU capacity delta across all logical processors; header is system busy percentage.
 - **RAM:** private working set from PDH (`\Process(*)\Working Set - Private` mapped by `ID Process`), matching Windows Task Manager's Memory column. The header is `(physical total - available) / physical total`. Full working set and private commit remain available in `Copy details`. If PDH cannot supply a process's private working set, it falls back to `GetProcessMemoryInfo` working set.
 - **Disk:** per-process bytes read plus written per second (`GetProcessIoCounters` deltas). Header is `\PhysicalDisk(_Total)\% Disk Time` via PDH, capped at 100%.
-- **Network:** per-process TCP/UDP payload bytes from elevated ETW system TCP/IP events, excluding loopback, converted to Mbps. Header is the busiest adapter's link utilization from PDH (`Bytes Total/sec` vs `Current Bandwidth`).
+- **Network:** per-process TCP/UDP payload bytes from ETW system TCP/IP events, read by the network helper, excluding loopback, converted to Mbps. Header is the busiest adapter's link utilization from PDH (`Bytes Total/sec` vs `Current Bandwidth`).
 - **GPU:** per-process sum of `\GPU Engine(*)\Utilization Percentage` across engines for its PID, capped at 100%. Header is the busiest engine's summed utilization, capped at 100%. Missing counters show `—`.
 - **Efficiency mode:** `ProcessPowerThrottling` state has `PROCESS_POWER_THROTTLING_EXECUTION_SPEED`; blank otherwise.
 - **Publisher:** `CompanyName` from the executable's version resource; `—` when unavailable or access is denied.

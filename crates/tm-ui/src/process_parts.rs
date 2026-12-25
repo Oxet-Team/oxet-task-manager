@@ -2,10 +2,11 @@
 //! rules for tabs a layout hides.
 
 use gpui::{AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Styled, div, px};
-use tm_core::{AppCommand, Area, LayoutContent, NetworkAccess};
+use tm_core::{AppCommand, Area, LayoutContent};
 
 use crate::customize::customize_row;
 use crate::layout_switcher::{page_title, title_switcher};
+use crate::network_switch::NetworkSwitch;
 use crate::search_box::{SearchField, search_box};
 use crate::theme::rgb;
 use crate::toolbar::{
@@ -68,7 +69,7 @@ pub(crate) fn view_after_layout_change(current: View, content: &LayoutContent) -
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ToolbarState {
     pub paused: bool,
-    /// Per-process network data still needs activation.
+    /// Network use per app is off or does not work.
     pub network_inactive: bool,
     /// The search box has text or focus.
     pub searching: bool,
@@ -134,27 +135,13 @@ pub(crate) fn menu_item_available(id: &str, has_children: bool, content: &Layout
 }
 
 impl SpikeApp {
-    fn network_access(&self) -> (NetworkAccess, bool) {
-        let (access, error) = self
-            .snapshot
-            .as_ref()
-            .map(|snapshot| {
-                let integration = &snapshot.system.integration;
-                (integration.network_access, integration.network_error_code)
-            })
-            .unwrap_or((NetworkAccess::Unavailable, None));
-        let inactive = match access {
-            NetworkAccess::Active => false,
-            NetworkAccess::Ready => error.is_some(),
-            _ => true,
-        };
-        (access, inactive)
-    }
-
     pub(crate) fn toolbar_state(&self) -> ToolbarState {
         ToolbarState {
             paused: self.paused,
-            network_inactive: self.network_access().1,
+            network_inactive: matches!(
+                self.network_switch(),
+                NetworkSwitch::Off { .. } | NetworkSwitch::Failed(_)
+            ),
             searching: self.searching(SearchField::Processes),
         }
     }
@@ -217,14 +204,12 @@ fn toolbar_part(app: &SpikeApp, id: &'static str, cx: &mut Context<SpikeApp>) ->
             }),
         ),
         "network_activate" => {
-            let access = app.network_access().0;
-            let label = match access {
-                NetworkAccess::NeedsSetup => "Network: activate",
-                NetworkAccess::Ready => "Network: error",
-                NetworkAccess::Unavailable => "Network unavailable",
-                NetworkAccess::Active => "Network data",
+            let failed = matches!(app.network_switch(), NetworkSwitch::Failed(_));
+            let label = if failed {
+                "Network: error"
+            } else {
+                "Network: activate"
             };
-            let open_activation_modal = access == NetworkAccess::NeedsSetup;
             tool_button(
                 app,
                 ToolButton {
@@ -232,12 +217,10 @@ fn toolbar_part(app: &SpikeApp, id: &'static str, cx: &mut Context<SpikeApp>) ->
                     ..plain("tm-network-setup", label, true)
                 },
                 cx.listener(move |this, _, window, cx| {
-                    if open_activation_modal {
-                        this.modal = ModalState::NetworkActivation;
-                        window.focus(&this.focus, cx);
-                        cx.notify();
-                    } else {
+                    if failed {
                         this.set_view(View::Settings, window, cx);
+                    } else {
+                        this.toggle_network(window, cx);
                     }
                 }),
             )

@@ -324,10 +324,12 @@ fn dump_snapshot() -> Result<(), String> {
     };
 
     let mut tracker = RateTracker::new();
-    let mut collector = tm_win::WindowsCollector::new(DataNeeds::ALL);
+    // The network service is only for people who switched it on in the app.
+    let needs = DataNeeds::ALL.without(DataNeeds::PROCESS_NETWORK);
+    let mut collector = tm_win::WindowsCollector::new(needs);
 
     let first = collector
-        .collect(DataNeeds::ALL)
+        .collect(needs)
         .map_err(|error| error.to_string())?;
     let _baseline = tracker.ingest(first.system, first.processes, 0.0, first.collected);
 
@@ -335,7 +337,7 @@ fn dump_snapshot() -> Result<(), String> {
     thread::sleep(interval);
 
     let second = collector
-        .collect(DataNeeds::ALL)
+        .collect(needs)
         .map_err(|error| error.to_string())?;
     let snapshot = tracker.ingest(
         second.system,

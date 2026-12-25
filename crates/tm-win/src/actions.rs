@@ -46,6 +46,8 @@ pub fn execute(command: AppCommand) -> ActionResult {
             },
             "Task Manager integration updated.",
         ),
+        AppCommand::SetUpNetworkHelper => network_helper(true),
+        AppCommand::RemoveNetworkHelper => network_helper(false),
         AppCommand::RelaunchElevated => relaunch_elevated(),
     }
 }
@@ -315,7 +317,58 @@ fn open_services() -> ActionResult {
     }
 }
 
+/// Set up or remove the network service, with one administrator prompt.
+fn network_helper(install: bool) -> ActionResult {
+    let helper = std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name(tm_net::setup::HELPER_EXE))
+        .filter(|helper| helper.is_file());
+    let Some(helper) = helper else {
+        return ActionResult::error(format!(
+            "{} is missing from Oxet's folder. Install Oxet again to get it back.",
+            tm_net::setup::HELPER_EXE
+        ));
+    };
+    let (argument, done, failed) = if install {
+        (
+            "--install",
+            "Network use per app is on. You won't be asked again.",
+            "Could not set up the network helper",
+        )
+    } else {
+        (
+            "--uninstall",
+            "The network helper was removed.",
+            "Could not remove the network helper",
+        )
+    };
+    match run_as_administrator(&helper, argument) {
+        Ok(0) => ActionResult::success(done),
+        Ok(code) => ActionResult::error(format!("{failed} (Windows error {code}).")),
+        Err(result) => result,
+    }
+}
+
 fn run_elevated_helper(arguments: &str, success_message: &str) -> ActionResult {
+    let Ok(exe) = std::env::current_exe() else {
+        return ActionResult::error("Could not locate the Oxet executable.");
+    };
+    crate::clear_integration_result();
+    let exit_code = match run_as_administrator(&exe, arguments) {
+        Ok(exit_code) => exit_code,
+        Err(result) => return result,
+    };
+    let result = crate::read_integration_result();
+    crate::clear_integration_result();
+    match result {
+        Some(result) => result,
+        None if exit_code == 0 => ActionResult::success(success_message),
+        None => ActionResult::error(format!("Elevated helper failed (exit code {exit_code}).")),
+    }
+}
+
+/// Run a program as administrator, wait for it, and return its exit code.
+fn run_as_administrator(exe: &std::path::Path, arguments: &str) -> Result<u32, ActionResult> {
     use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
     use windows::Win32::UI::Shell::{
         SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -323,10 +376,6 @@ fn run_elevated_helper(arguments: &str, success_message: &str) -> ActionResult {
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
     use windows::core::PCWSTR;
 
-    let Ok(exe) = std::env::current_exe() else {
-        return ActionResult::error("Could not locate the Oxet executable.");
-    };
-    crate::clear_integration_result();
     let exe_wide = wide_string(&exe.to_string_lossy());
     let params_wide = wide_string(arguments);
     let verb_wide = wide_string("runas");
@@ -343,14 +392,16 @@ fn run_elevated_helper(arguments: &str, success_message: &str) -> ActionResult {
     // strings for the duration of the call.
     if let Err(error) = unsafe { ShellExecuteExW(&mut info as *mut SHELLEXECUTEINFOW) } {
         let code = error.code().0 as u32 & 0xFFFF;
-        return if code == 1223 || is_access_denied(&error) {
+        return Err(if code == 1223 || is_access_denied(&error) {
             ActionResult::error("Elevation was cancelled or denied.")
         } else {
             ActionResult::error(format!("Could not start elevated helper (error {code})."))
-        };
+        });
     }
     if info.hProcess.0.is_null() {
-        return ActionResult::error("Elevated helper did not return a process handle.");
+        return Err(ActionResult::error(
+            "Elevated helper did not return a process handle.",
+        ));
     }
     // SAFETY: hProcess is owned until closed below.
     let wait = unsafe { WaitForSingleObject(info.hProcess, INFINITE) };
@@ -358,15 +409,11 @@ fn run_elevated_helper(arguments: &str, success_message: &str) -> ActionResult {
     let _ = unsafe { GetExitCodeProcess(info.hProcess, &mut exit_code) };
     let _ = unsafe { CloseHandle(info.hProcess) };
     if wait.0 != 0 {
-        return ActionResult::error("Timed out waiting for the elevated helper.");
+        return Err(ActionResult::error(
+            "Timed out waiting for the elevated helper.",
+        ));
     }
-    let result = crate::read_integration_result();
-    crate::clear_integration_result();
-    match result {
-        Some(result) => result,
-        None if exit_code == 0 => ActionResult::success(success_message),
-        None => ActionResult::error(format!("Elevated helper failed (exit code {exit_code}).")),
-    }
+    Ok(exit_code)
 }
 
 fn end_task(targets: &[ProcessTarget]) -> ActionResult {

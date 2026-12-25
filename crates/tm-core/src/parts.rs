@@ -461,7 +461,7 @@ static CATALOG: &[PartSpec] = &[
         Area::Toolbar,
         "network_activate",
         "Network: activate",
-        "Restarts Oxet as administrator to show network use.",
+        "Turns on network use per app. Goes away once it is on.",
         FULL,
         DataNeeds::NONE,
     ),

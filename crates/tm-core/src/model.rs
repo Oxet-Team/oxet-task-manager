@@ -165,13 +165,16 @@ pub struct ServiceSnapshot {
     pub accepts_pause: bool,
 }
 
-/// One-time per-process network access state.
+/// Per-process network data: what it takes to turn it on, or that it is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NetworkAccess {
     #[default]
     Unavailable,
+    /// Needs one approval by an administrator.
     NeedsSetup,
+    /// Can be on without asking anyone.
     Ready,
+    /// Data is coming in.
     Active,
 }
 
@@ -207,6 +210,8 @@ impl TaskManagerIntegration {
 pub struct IntegrationStatus {
     pub network_access: NetworkAccess,
     pub network_error_code: Option<u32>,
+    /// Oxet itself runs as administrator.
+    pub elevated: bool,
     pub task_manager: TaskManagerIntegration,
 }
 

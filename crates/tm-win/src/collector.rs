@@ -111,8 +111,7 @@ impl WindowsCollector {
     pub fn new(needs: DataNeeds) -> Self {
         let network = needs
             .contains(DataNeeds::PROCESS_NETWORK)
-            .then(start_network)
-            .flatten();
+            .then(NetworkMonitor::default);
         Self {
             pdh: PdhSampler::new(needs),
             devices: DeviceCatalog::new(),
@@ -168,11 +167,13 @@ impl WindowsCollector {
             self.integration = crate::integration::integration_status();
             self.integration_refreshed = Some(Instant::now());
         }
+        let network_window = self.network.as_mut().and_then(NetworkMonitor::take_window);
         system.integration = self.integration.clone();
-        let network_window = self
-            .network
-            .as_ref()
-            .and_then(NetworkMonitor::take_window_bytes);
+        if let Some(network) = &self.network {
+            let setup = system.integration.network_access;
+            system.integration.network_access = network.access(setup);
+            system.integration.network_error_code = network.error();
+        }
         let processes = self.collect_processes(&pdh_sample, network_window.as_ref(), collected)?;
         Ok(Collection {
             system,
@@ -188,8 +189,8 @@ impl WindowsCollector {
         }
         let wants_network = needs.contains(DataNeeds::PROCESS_NETWORK);
         if wants_network != self.needs.contains(DataNeeds::PROCESS_NETWORK) {
-            // Dropping the monitor stops its ETW session.
-            self.network = wants_network.then(start_network).flatten();
+            // Without a connection the service stops by itself.
+            self.network = wants_network.then(NetworkMonitor::default);
             self.network_totals.clear();
             self.integration_refreshed = None;
         }
@@ -417,16 +418,6 @@ fn private_ram(pid: u32, pdh: &PdhSample, full: Option<u64>) -> Option<u64> {
         return None;
     }
     pdh.private_working_set_by_pid.get(&pid).copied().or(full)
-}
-
-fn start_network() -> Option<NetworkMonitor> {
-    let network = NetworkMonitor::start();
-    if network.is_none() {
-        log::info!(
-            "per-process network accounting is unavailable; starting a real-time ETW session requires elevation"
-        );
-    }
-    network
 }
 
 fn collect_thread_counts() -> HashMap<u32, u32> {
