@@ -3,6 +3,8 @@
 //! While it is on, [`CommandGate`] is locked, so nothing can end a process or
 //! change the system whatever the user clicks or presses.
 
+use crate::performance_page::Device;
+use crate::process_table::text_tooltip;
 use flume::Sender;
 use gpui::{
     AnyElement, AppContext, Context, DragMoveEvent, InteractiveElement, IntoElement, KeyDownEvent,
@@ -10,8 +12,9 @@ use gpui::{
     Styled, Window, div, point, px,
 };
 use tm_core::{
-    AppCommand, Area, EditHistory, LayoutContent, LayoutError, LayoutSet, Page, PartSpec, Side,
-    TabBar, TabStyle, catalog, part,
+    AppCommand, Area, DeviceKind, DeviceRef, EditHistory, GraphSize, LayoutContent, LayoutError,
+    LayoutSet, ListSide, Page, PartSpec, PerformanceSetup, Scope, Side, TabBar, TabStyle, catalog,
+    part,
 };
 
 use crate::search_box::SearchField;
@@ -111,11 +114,24 @@ impl NameEdit {
     }
 }
 
+/// What is on screen while customizing: it decides which parts can be edited
+/// and which devices a change applies to.
+#[derive(Debug, Clone, PartialEq)]
+struct Place {
+    page: Option<Page>,
+    shape: BarShape,
+    /// Kind of the open device page.
+    kind: Option<DeviceKind>,
+    scope: Scope,
+    /// Devices shown on Performance.
+    devices: usize,
+}
+
 /// Areas that can be edited on a page, in the order Tab visits them, with the
 /// heading each has under + Add.
-fn page_areas(page: Option<Page>) -> Vec<(&'static str, Area)> {
+fn page_areas(place: &Place) -> Vec<(&'static str, Area)> {
     let mut areas = vec![("Tabs", Area::Tabs), ("Tab bar", Area::Bar)];
-    areas.extend_from_slice(match page {
+    areas.extend_from_slice(match place.page {
         Some(Page::Processes) => &[
             ("Toolbar", Area::Toolbar),
             ("Columns", Area::Columns),
@@ -130,8 +146,16 @@ fn page_areas(page: Option<Page>) -> Vec<(&'static str, Area)> {
             ("Toolbar", Area::ServicesToolbar),
             ("Columns", Area::ServicesColumns),
         ],
-        Some(Page::Performance) | None => &[],
+        Some(Page::Performance) => &[("Toolbar", Area::PerformanceToolbar)],
+        None => &[],
     });
+    if let (Some(Page::Performance), Some(kind)) = (place.page, place.kind) {
+        areas.push(("Sections", Area::Sections(kind)));
+        if !matches!(kind, DeviceKind::Cpu | DeviceKind::Ram) {
+            areas.push(("Graphs", Area::Graphs(kind)));
+        }
+        areas.push(("Numbers", Area::Numbers(kind)));
+    }
     areas
 }
 
@@ -144,25 +168,52 @@ fn page_menu(page: Option<Page>) -> Option<Area> {
     }
 }
 
+/// Something + Add can bring back.
+#[derive(Debug, Clone, PartialEq)]
+enum Addable {
+    Part(&'static PartSpec),
+    Device(DeviceRef, String),
+    /// Every device of a kind that was hidden as a whole.
+    Kind(DeviceKind),
+}
+
+impl Addable {
+    fn label(&self) -> String {
+        match self {
+            Self::Part(part) => part.label.to_string(),
+            Self::Device(_, title) => title.clone(),
+            Self::Kind(kind) => format!("All {}", kind.plural()),
+        }
+    }
+}
+
 /// Hidden parts of the open page, grouped for the + Add panel. Empty groups
 /// are left out, and the tabs and their extras come last.
-fn addable_parts(
-    content: &LayoutContent,
-    page: Option<Page>,
-) -> Vec<(&'static str, Vec<&'static PartSpec>)> {
-    let mut areas = page_areas(page);
+fn addable_parts(content: &LayoutContent, place: &Place) -> Vec<(&'static str, Vec<Addable>)> {
+    let mut areas = page_areas(place);
     areas.rotate_left(2);
     areas
         .into_iter()
         .map(|(title, area)| {
             let parts = catalog()
                 .iter()
-                .filter(|part| part.area == area && !content.shows(area, part.id))
+                .filter(|part| part.area == area && !content.shows_for(area, part.id, &place.scope))
+                .map(Addable::Part)
                 .collect::<Vec<_>>();
             (title, parts)
         })
         .filter(|(_, parts)| !parts.is_empty())
         .collect()
+}
+
+/// Hidden devices, after any kind that was hidden as a whole.
+fn addable_devices(setup: &PerformanceSetup, present: Vec<(DeviceRef, String)>) -> Vec<Addable> {
+    let kinds = setup.hidden_kinds.iter().copied().map(Addable::Kind);
+    let devices = present
+        .into_iter()
+        .filter(|(device, _)| !setup.shows(device))
+        .map(|(device, title)| Addable::Device(device, title));
+    kinds.chain(devices).collect()
 }
 
 /// What the keyboard is on: a control in the Customize bar, or a part.
@@ -172,11 +223,21 @@ enum Focus {
     Add,
     Side,
     Style,
+    ListSide,
+    GraphSize,
+    Scope,
     Undo,
     Reset,
     Delete,
     Done,
     Part(Area, &'static str),
+    /// A device on Performance, by its position among the shown ones.
+    Device(usize),
+}
+
+/// Kinds a PC can have several of, so one of them can be set up on its own.
+fn has_scope(kind: DeviceKind) -> bool {
+    !matches!(kind, DeviceKind::Cpu | DeviceKind::Ram)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -225,39 +286,48 @@ fn customize_key(key: &str, control: bool, shift: bool, context: KeyContext) -> 
 }
 
 /// Visible parts of the open page in the order Tab visits them.
-fn part_order(
-    content: &LayoutContent,
-    page: Option<Page>,
-    shape: BarShape,
-) -> Vec<(Area, &'static str)> {
-    page_areas(page)
+fn part_order(content: &LayoutContent, place: &Place) -> Vec<(Area, &'static str)> {
+    page_areas(place)
         .into_iter()
         .flat_map(|(_, area)| {
             content
-                .visible(area)
+                .visible_for(area, &place.scope)
                 .into_iter()
                 .map(move |part| (area, part.id))
         })
-        .filter(|(area, id)| *area != Area::Bar || shape.has_room_for(id))
+        .filter(|(area, id)| *area != Area::Bar || place.shape.has_room_for(id))
         .collect()
 }
 
 /// Everything Tab visits: usable controls, then parts.
-fn focus_order(set: &LayoutSet, page: Option<Page>, shape: BarShape, can_undo: bool) -> Vec<Focus> {
+fn focus_order(set: &LayoutSet, place: &Place, can_undo: bool) -> Vec<Focus> {
+    let on_performance = place.page == Some(Page::Performance);
     let controls = [
         Some(Focus::Name),
         Some(Focus::Add),
         Some(Focus::Side),
         Some(Focus::Style),
+        on_performance.then_some(Focus::ListSide),
+        place.kind.map(|_| Focus::GraphSize),
+        place
+            .kind
+            .filter(|kind| has_scope(*kind))
+            .map(|_| Focus::Scope),
         can_undo.then_some(Focus::Undo),
         Some(Focus::Reset),
         (set.layouts().len() > 1).then_some(Focus::Delete),
         Some(Focus::Done),
     ];
-    let parts = part_order(&set.active().content, page, shape)
+    let parts = part_order(&set.active().content, place)
         .into_iter()
         .map(|(area, id)| Focus::Part(area, id));
-    controls.into_iter().flatten().chain(parts).collect()
+    let devices = (0..place.devices).map(Focus::Device);
+    controls
+        .into_iter()
+        .flatten()
+        .chain(parts)
+        .chain(devices)
+        .collect()
 }
 
 /// Next or previous stop, wrapping around. Starts over when the current one is
@@ -317,6 +387,10 @@ pub(crate) struct CustomizeState {
     /// Where the editable process menu is open.
     menu_at: Option<Point<Pixels>>,
     drop: Option<DropTarget>,
+    /// Device a dragged device would land next to, and whether after it.
+    device_drop: Option<(usize, bool)>,
+    /// The next changes are for this device only.
+    only: Option<String>,
 }
 
 /// Right-click menu for a part outside Customize mode.
@@ -335,16 +409,21 @@ struct DraggedPart {
     label: &'static str,
 }
 
+/// What follows the pointer while something is dragged.
+fn drag_chip(label: impl IntoElement) -> impl IntoElement {
+    div()
+        .px_3()
+        .py_1()
+        .rounded_md()
+        .bg(rgb(0x2f6fb0))
+        .text_color(rgb(0xffffff))
+        .text_sm()
+        .child(label)
+}
+
 impl Render for DraggedPart {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px_3()
-            .py_1()
-            .rounded_md()
-            .bg(rgb(0x2f6fb0))
-            .text_color(rgb(0xffffff))
-            .text_sm()
-            .child(self.label)
+        drag_chip(self.label)
     }
 }
 
@@ -396,7 +475,134 @@ impl SpikeApp {
         self.menu = None;
         self.part_menu = None;
         self.bar_menu = None;
+        self.device_menu = None;
         self.switcher_menu = None;
+    }
+
+    fn place(&self) -> Place {
+        let page = self.view.page();
+        let on_performance = page == Some(Page::Performance);
+        let open = on_performance
+            .then(|| self.open_device())
+            .flatten()
+            .filter(|_| !self.performance().view_all);
+        let scope = open.as_ref().map_or(Scope::Shared, |device| {
+            self.device_scope(&device.reference.id)
+        });
+        Place {
+            page,
+            shape: self.bar_shape,
+            kind: open.map(|device| device.reference.kind),
+            scope,
+            devices: if on_performance {
+                self.shown_devices().len()
+            } else {
+                0
+            },
+        }
+    }
+
+    /// Whether changes to an open device page are for this device or for all
+    /// of its kind.
+    fn device_scope(&self, id: &str) -> Scope {
+        let own = self.performance().own.contains_key(id);
+        let chosen = self
+            .customize
+            .as_ref()
+            .is_some_and(|state| state.only.as_deref() == Some(id));
+        if own || chosen {
+            Scope::Device(id.to_string())
+        } else {
+            Scope::Shared
+        }
+    }
+
+    /// Switch between "all disks" and "only this disk". Going back to all
+    /// drops the device's own setup, which Undo brings back.
+    fn toggle_scope(&mut self, cx: &mut Context<Self>) {
+        let Some(device) = self.open_device() else {
+            return;
+        };
+        let id = device.reference.id;
+        let shared = self.device_scope(&id) == Scope::Shared;
+        if let Some(state) = &mut self.customize {
+            state.only = shared.then(|| id.clone());
+        }
+        if !shared && self.performance().own.contains_key(&id) {
+            self.edit_layout(cx, |layouts| {
+                layouts.use_shared_setup(&id);
+                Ok(())
+            });
+        }
+        cx.notify();
+    }
+
+    fn next_list_side(&mut self, cx: &mut Context<Self>) {
+        self.change_performance(cx, |page| {
+            page.list_side = next_of(&ListSide::ALL, page.list_side);
+        });
+    }
+
+    fn next_graph_size(&mut self, cx: &mut Context<Self>) {
+        let place = self.place();
+        let Some(kind) = place.kind else {
+            return;
+        };
+        let size = self.layouts.active().content.graph_size(kind, &place.scope);
+        self.edit_layout(cx, |layouts| {
+            layouts.set_graph_size(&place.scope, kind, next_of(&GraphSize::ALL, size));
+            Ok(())
+        });
+    }
+
+    /// Hidden parts and devices for the + Add panel.
+    fn addable(&self) -> Vec<(&'static str, Vec<Addable>)> {
+        let place = self.place();
+        let mut groups = addable_parts(&self.layouts.active().content, &place);
+        if place.page == Some(Page::Performance) {
+            let present = self
+                .present_devices()
+                .into_iter()
+                .map(|device| {
+                    let item = device.item;
+                    let title = if item.detail.is_empty() {
+                        item.title
+                    } else {
+                        format!("{} · {}", item.title, item.detail)
+                    };
+                    (device.reference, title)
+                })
+                .collect();
+            let devices = addable_devices(self.performance(), present);
+            if !devices.is_empty() {
+                groups.insert(0, ("Devices", devices));
+            }
+        }
+        groups
+    }
+
+    fn remove_device(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(device) = self.shown_devices().into_iter().nth(index) else {
+            return;
+        };
+        let present = self.present_refs();
+        self.edit_layout(cx, |layouts| {
+            layouts.hide_device(&device.reference.id, &present)
+        });
+    }
+
+    fn move_device(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        let Some(device) = self.shown_devices().into_iter().nth(from) else {
+            return;
+        };
+        let present = self.present_refs();
+        self.edit_layout(cx, |layouts| {
+            layouts.move_device(&device.reference.id, to, &present);
+            Ok(())
+        });
+        if let Some(state) = &mut self.customize {
+            state.focus = Some(Focus::Device(to));
+        }
     }
 
     /// Edit the active layout as one undo step.
@@ -448,7 +654,8 @@ impl SpikeApp {
     }
 
     fn remove_part(&mut self, area: Area, id: &'static str, cx: &mut Context<Self>) {
-        self.edit_layout(cx, |layouts| layouts.hide(area, id));
+        let scope = self.place().scope;
+        self.edit_layout(cx, |layouts| layouts.hide_in(&scope, area, id));
     }
 
     fn drop_part(&mut self, dragged: &DraggedPart, cx: &mut Context<Self>) {
@@ -461,7 +668,12 @@ impl SpikeApp {
             cx.notify();
             return;
         };
-        let visible = self.layouts.active().content.visible(dragged.area);
+        let scope = self.place().scope;
+        let visible = self
+            .layouts
+            .active()
+            .content
+            .visible_for(dragged.area, &scope);
         let position = |id: &str| visible.iter().position(|part| part.id == id);
         let (Some(from), Some(onto)) = (position(dragged.id), position(target.id)) else {
             return;
@@ -469,7 +681,7 @@ impl SpikeApp {
         let index = drop_index(from, onto, target.after);
         let (area, id) = (dragged.area, dragged.id);
         self.edit_layout(cx, |layouts| {
-            layouts.move_part(area, id, index);
+            layouts.move_part_in(&scope, area, id, index);
             Ok(())
         });
     }
@@ -499,12 +711,23 @@ impl SpikeApp {
     /// Hide a part outside Customize mode, with a quick way back.
     fn quick_hide(&mut self, area: Area, id: &'static str, cx: &mut Context<Self>) {
         self.part_menu = None;
+        let scope = self.place().scope;
+        let label = part(area, id).map_or("Part", |part| part.label);
+        self.quick_edit(label, cx, |layouts| layouts.hide_in(&scope, area, id));
+    }
+
+    /// Hide something outside Customize mode, offering Undo in a notice.
+    pub(crate) fn quick_edit(
+        &mut self,
+        label: &str,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut LayoutSet) -> Result<(), LayoutError>,
+    ) {
         let before = self.layouts.clone();
-        match self.layouts.hide(area, id) {
+        match change(&mut self.layouts) {
             Ok(()) => {
                 self.after_layout_change();
                 self.persist_preferences(cx);
-                let label = part(area, id).map_or("Part", |part| part.label);
                 self.show_notice(true, &format!("{label} hidden."), cx);
                 self.notice_undo = Some(QuickUndo::new(before, &self.layouts));
             }
@@ -636,28 +859,20 @@ impl SpikeApp {
     }
 
     fn step_customize_focus(&mut self, forward: bool) {
+        let place = self.place();
         let Some(state) = &mut self.customize else {
             return;
         };
-        let page = self.view.page();
-        let order = focus_order(
-            &self.layouts,
-            page,
-            self.bar_shape,
-            state.history.can_undo(),
-        );
+        let order = focus_order(&self.layouts, &place, state.history.can_undo());
         let next = step_focus(&order, state.focus, forward);
         state.focus = Some(next);
         // Menu items are only on screen while the process menu is open.
-        let on_menu = matches!(next, Focus::Part(area, _) if Some(area) == page_menu(page));
+        let on_menu = matches!(next, Focus::Part(area, _) if Some(area) == page_menu(place.page));
         state.menu_at = on_menu.then(|| state.menu_at.unwrap_or(point(px(420.0), px(220.0))));
     }
 
     fn step_add_row(&mut self, forward: bool) {
-        let count: usize = addable_parts(&self.layouts.active().content, self.view.page())
-            .iter()
-            .map(|(_, parts)| parts.len())
-            .sum();
+        let count: usize = self.addable().iter().map(|(_, parts)| parts.len()).sum();
         let Some(state) = &mut self.customize else {
             return;
         };
@@ -676,44 +891,67 @@ impl SpikeApp {
         }
     }
 
+    fn focused_device(&self) -> Option<usize> {
+        match self.customize.as_ref()?.focus? {
+            Focus::Device(index) => Some(index),
+            _ => None,
+        }
+    }
+
     fn move_focused(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let place = self.place();
+        let step =
+            |index: usize, count: usize| index.checked_add_signed(delta).filter(|to| *to < count);
+        if let Some(index) = self.focused_device() {
+            if let Some(to) = step(index, place.devices) {
+                self.move_device(index, to, cx);
+            }
+            return;
+        }
         let Some((area, id)) = self.focused_part() else {
             return;
         };
-        let visible = self.layouts.active().content.visible(area);
+        let visible = self
+            .layouts
+            .active()
+            .content
+            .visible_for(area, &place.scope);
         let Some(index) = visible.iter().position(|part| part.id == id) else {
             return;
         };
-        let Some(to) = index
-            .checked_add_signed(delta)
-            .filter(|to| *to < visible.len())
-        else {
+        let Some(to) = step(index, visible.len()) else {
             return;
         };
         self.edit_layout(cx, |layouts| {
-            layouts.move_part(area, id, to);
+            layouts.move_part_in(&place.scope, area, id, to);
             Ok(())
         });
     }
 
     /// Remove the focused part and move on to the one that takes its place.
     fn remove_focused(&mut self, cx: &mut Context<Self>) {
+        if let Some(index) = self.focused_device() {
+            self.remove_device(index, cx);
+            let left = self.shown_devices().len();
+            if let Some(state) = &mut self.customize {
+                state.focus = Some(Focus::Device(index.min(left.saturating_sub(1))));
+            }
+            return;
+        }
         let Some((area, id)) = self.focused_part() else {
             return;
         };
-        let index = self
-            .layouts
-            .active()
-            .content
-            .visible(area)
-            .iter()
-            .position(|part| part.id == id);
+        let visible = |app: &Self| {
+            let scope = app.place().scope;
+            app.layouts.active().content.visible_for(area, &scope)
+        };
+        let index = visible(self).iter().position(|part| part.id == id);
         self.remove_part(area, id, cx);
-        let visible = self.layouts.active().content.visible(area);
-        if visible.iter().any(|part| part.id == id) {
+        let left = visible(self);
+        if left.iter().any(|part| part.id == id) {
             return; // The removal was refused.
         }
-        let next = index.and_then(|index| visible.get(index).or(visible.last()));
+        let next = index.and_then(|index| left.get(index).or(left.last()));
         if let Some(state) = &mut self.customize {
             state.focus = next.map(|part| Focus::Part(area, part.id));
         }
@@ -726,13 +964,13 @@ impl SpikeApp {
         if state.add_at.is_some() {
             let row = state.add_row;
             let chosen = row.and_then(|row| {
-                addable_parts(&self.layouts.active().content, self.view.page())
+                self.addable()
                     .into_iter()
                     .flat_map(|(_, parts)| parts)
                     .nth(row)
             });
-            if let Some(spec) = chosen {
-                self.add_part(spec.area, spec.id, cx);
+            if let Some(chosen) = chosen {
+                self.add(chosen, cx);
             }
             return;
         }
@@ -751,6 +989,14 @@ impl SpikeApp {
             Some(Focus::Reset) => self.reset_customized(cx),
             Some(Focus::Delete) => self.edit_layout(cx, LayoutSet::delete_active),
             Some(Focus::Done) => self.finish_customizing(cx),
+            Some(Focus::ListSide) => self.next_list_side(cx),
+            Some(Focus::GraphSize) => self.next_graph_size(cx),
+            Some(Focus::Scope) => self.toggle_scope(cx),
+            Some(Focus::Device(index)) => {
+                if let Some(device) = self.shown_devices().into_iter().nth(index) {
+                    self.select_resource(device.item.key, cx);
+                }
+            }
             Some(Focus::Part(..)) | None => {}
         }
     }
@@ -778,13 +1024,18 @@ impl SpikeApp {
         });
     }
 
-    fn add_part(&mut self, area: Area, id: &'static str, cx: &mut Context<Self>) {
+    fn add(&mut self, chosen: Addable, cx: &mut Context<Self>) {
+        let scope = self.place().scope;
         self.edit_layout(cx, |layouts| {
-            layouts.show(area, id);
+            match &chosen {
+                Addable::Part(part) => layouts.show_in(&scope, part.area, part.id),
+                Addable::Device(device, _) => layouts.show_device(device),
+                Addable::Kind(kind) => layouts.show_kind(*kind),
+            }
             Ok(())
         });
-        if let Some(state) = &mut self.customize {
-            state.focus = Some(Focus::Part(area, id));
+        if let (Addable::Part(part), Some(state)) = (&chosen, &mut self.customize) {
+            state.focus = Some(Focus::Part(part.area, part.id));
         }
     }
 }
@@ -800,8 +1051,29 @@ pub(crate) enum Flow {
     IconColumn,
 }
 
+impl Flow {
+    /// Whether a pointer over a part means "after it".
+    fn is_after(self, pointer: Point<Pixels>, center: Point<Pixels>) -> bool {
+        match self {
+            Self::Row => pointer.x > center.x,
+            Self::Column | Self::IconColumn => pointer.y > center.y,
+        }
+    }
+
+    /// Line showing where a dragged part will land.
+    fn drop_line(self, after: bool) -> gpui::Div {
+        let line = div().absolute().bg(rgb(DROP_LINE));
+        match (self, after) {
+            (Self::Row, false) => line.left_0().top_0().bottom_0().w(px(2.0)),
+            (Self::Row, true) => line.right_0().top_0().bottom_0().w(px(2.0)),
+            (_, false) => line.top_0().left_0().right_0().h(px(2.0)),
+            (_, true) => line.bottom_0().left_0().right_0().h(px(2.0)),
+        }
+    }
+}
+
 /// Spoken name such as "CPU column, 5 of 9".
-fn part_label(content: &LayoutContent, spec: &PartSpec) -> String {
+fn part_label(content: &LayoutContent, spec: &PartSpec, scope: &Scope) -> String {
     let kind = match spec.area {
         Area::Tabs => "tab",
         Area::Columns | Area::DetailsColumns | Area::ServicesColumns => "column",
@@ -814,7 +1086,7 @@ fn part_label(content: &LayoutContent, spec: &PartSpec) -> String {
         Area::Graphs(_) => "graph",
         Area::Numbers(_) => "number",
     };
-    let visible = content.visible(spec.area);
+    let visible = content.visible_for(spec.area, scope);
     let index = visible.iter().position(|part| part.id == spec.id);
     format!(
         "{} {kind}, {} of {}",
@@ -852,15 +1124,7 @@ pub(crate) fn editable(
         .iter()
         .position(|part| part.area == area && part.id == id)
         .unwrap_or_default();
-    let line = drop.map(|target| {
-        let line = div().absolute().bg(rgb(DROP_LINE));
-        match (flow, target.after) {
-            (Flow::Row, false) => line.left_0().top_0().bottom_0().w(px(2.0)),
-            (Flow::Row, true) => line.right_0().top_0().bottom_0().w(px(2.0)),
-            (_, false) => line.top_0().left_0().right_0().h(px(2.0)),
-            (_, true) => line.bottom_0().left_0().right_0().h(px(2.0)),
-        }
-    });
+    let line = drop.map(|target| flow.drop_line(target.after));
 
     let mut remove = div()
         .id(("customize-remove", key))
@@ -905,7 +1169,11 @@ pub(crate) fn editable(
         .bg(rgb(if selected { 0x2c4f72 } else { 0x223247 }))
         .text_color(rgb(0xdbeafe))
         .cursor_grab()
-        .aria_label(part_label(&app.layouts.active().content, spec))
+        .aria_label(part_label(
+            &app.layouts.active().content,
+            spec,
+            &app.place().scope,
+        ))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, _, cx| {
@@ -932,11 +1200,7 @@ pub(crate) fn editable(
                     return;
                 };
                 let next = if same_area && event.bounds.contains(&position) {
-                    let center = event.bounds.center();
-                    let after = match flow {
-                        Flow::Row => position.x > center.x,
-                        Flow::Column | Flow::IconColumn => position.y > center.y,
-                    };
+                    let after = flow.is_after(position, event.bounds.center());
                     Some(DropTarget { area, id, after })
                 } else if state
                     .drop
@@ -1107,12 +1371,7 @@ pub(crate) fn customize_bar(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> Optio
             )
             .into_any_element(),
         ));
-    let note = (app.view == View::Performance).then(|| {
-        div()
-            .text_xs()
-            .text_color(rgb(0xdbeafe))
-            .child("Only the tabs can be changed on this page for now.")
-    });
+    let performance = performance_controls(app, state, cx);
     Some(
         div()
             .flex()
@@ -1125,9 +1384,76 @@ pub(crate) fn customize_bar(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> Optio
             .border_b_1()
             .border_color(rgb(0x3f6f9f))
             .child(controls)
-            .children(note)
+            .children(performance)
             .into_any_element(),
     )
+}
+
+/// Second row of the bar on Performance.
+fn performance_controls(
+    app: &SpikeApp,
+    state: &CustomizeState,
+    cx: &mut Context<SpikeApp>,
+) -> Option<AnyElement> {
+    let place = app.place();
+    if place.page != Some(Page::Performance) {
+        return None;
+    }
+    let side = app.performance().list_side.label();
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(focus_ring(
+            state,
+            Focus::ListSide,
+            flat_action_button(
+                "customize-list-side",
+                &format!("Device list: {side}"),
+                true,
+                cx.listener(|this, _, _, cx| this.next_list_side(cx)),
+            ),
+        ));
+    if let Some(kind) = place.kind {
+        let size = app.layouts.active().content.graph_size(kind, &place.scope);
+        row = row.child(focus_ring(
+            state,
+            Focus::GraphSize,
+            flat_action_button(
+                "customize-graph-size",
+                &format!("Graphs: {}", size.label()),
+                true,
+                cx.listener(|this, _, _, cx| this.next_graph_size(cx)),
+            ),
+        ));
+        if has_scope(kind) {
+            let only = place.scope != Scope::Shared;
+            let label = if only {
+                format!("Changes: only this {}", kind.singular())
+            } else {
+                format!("Changes: all {}", kind.plural())
+            };
+            row = row
+                .child(focus_ring(
+                    state,
+                    Focus::Scope,
+                    flat_action_button(
+                        "customize-scope",
+                        &label,
+                        true,
+                        cx.listener(|this, _, _, cx| this.toggle_scope(cx)),
+                    ),
+                ))
+                .child(div().text_xs().text_color(rgb(0xdbeafe)).child(if only {
+                    "This one has its own setup."
+                } else {
+                    "Click to change only this one."
+                }));
+        }
+    }
+    Some(row.into_any_element())
 }
 
 /// Popups that belong to customizing: + Add, the editable process menu, and
@@ -1169,6 +1495,7 @@ pub(crate) fn popup(
             cx.listener(|this, _, _, cx| {
                 this.part_menu = None;
                 this.bar_menu = None;
+                this.device_menu = None;
                 this.close_layer(cx);
                 cx.notify();
             }),
@@ -1266,7 +1593,7 @@ fn add_panel(
     let highlighted = app.customize.as_ref().and_then(|state| state.add_row);
     let mut row = 0;
     let new_parts = app.layouts.new_parts();
-    let groups = addable_parts(&app.layouts.active().content, app.view.page());
+    let groups = app.addable();
     let rows: usize = groups.iter().map(|(_, parts)| parts.len() + 1).sum();
     let height = (rows.max(1) as f32 * 30.0 + 10.0).min(viewport.height.as_f32() - 90.0);
     let mut content = div()
@@ -1293,29 +1620,30 @@ fn add_panel(
                 .text_color(rgb(MUTED))
                 .child(title),
         );
-        for spec in parts {
-            let (area, id) = (spec.area, spec.id);
-            let new = new_parts
-                .iter()
-                .any(|part| part.area == area && part.id == id);
+        for choice in parts {
+            let new = matches!(&choice, Addable::Part(spec) if new_parts.contains(spec));
             let background = if highlighted == Some(row) {
                 0x2c4f72
             } else {
                 0x2b2b2b
             };
-            row += 1;
+            let label = choice.label();
+            let about = match &choice {
+                Addable::Part(spec) => spec.about.to_string(),
+                Addable::Device(..) | Addable::Kind(_) => label.clone(),
+            };
             content = content.child(
-                popup_row(gpui::SharedString::from(format!("add-{title}-{id}")))
+                popup_row(("add-row", row))
                     .bg(rgb(background))
+                    .tooltip(text_tooltip(about))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.add_part(area, id, cx);
-                        }),
+                        cx.listener(move |this, _, _, cx| this.add(choice.clone(), cx)),
                     )
-                    .child(spec.label)
+                    .child(div().min_w(px(0.0)).truncate().child(label))
                     .children(new.then(|| div().text_xs().text_color(rgb(0x4c9be8)).child("New"))),
             );
+            row += 1;
         }
     }
     popup(at, height, viewport, content, cx)
@@ -1355,21 +1683,110 @@ fn editable_menu(
     popup(at, height, viewport, content, cx)
 }
 
-/// Covers pages whose contents cannot be customized yet, so their buttons and
-/// menus do nothing.
-pub(crate) fn page_shield(app: &SpikeApp) -> Option<AnyElement> {
-    (app.customizing() && app.view == View::Performance).then(|| {
-        div()
-            .id("customize-shield")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .occlude()
-            .bg(rgb(0x000000))
-            .opacity(0.25)
-            .into_any_element()
-    })
+/// A device being dragged.
+#[derive(Clone)]
+struct DraggedDevice {
+    index: usize,
+    title: String,
+}
+
+impl Render for DraggedDevice {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        drag_chip(self.title.clone())
+    }
+}
+
+/// A device in Customize mode: open, drag, or remove it.
+pub(crate) fn editable_device(
+    app: &SpikeApp,
+    index: usize,
+    device: &Device,
+    flow: Flow,
+    body: AnyElement,
+    cx: &mut Context<SpikeApp>,
+) -> gpui::Stateful<gpui::Div> {
+    let state = app.customize.as_ref();
+    let selected = state.is_some_and(|state| state.focus == Some(Focus::Device(index)));
+    let drop = state
+        .and_then(|state| state.device_drop)
+        .filter(|(target, _)| *target == index);
+    let title = device.item.title.clone();
+    let remove = div()
+        .id(("device-remove", index))
+        .absolute()
+        .top(px(2.0))
+        .right(px(2.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(18.0))
+        .rounded_sm()
+        .bg(rgb(0x2c4f72))
+        .text_color(rgb(0xdbeafe))
+        .cursor_pointer()
+        .aria_label(format!("Remove {title}"))
+        .hover(|s| s.bg(rgb(0x844545)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.remove_device(index, cx);
+            }),
+        )
+        .child("×");
+    div()
+        .id(("device-part", index))
+        .relative()
+        .border_1()
+        .border_dashed()
+        .border_color(rgb(if selected { 0xdbeafe } else { 0x4c7fb8 }))
+        .cursor_grab()
+        .aria_label(format!("{title}, device {}", index + 1))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                this.commit_name(cx);
+                if let Some(state) = &mut this.customize {
+                    state.focus = Some(Focus::Device(index));
+                }
+                cx.notify();
+            }),
+        )
+        .on_drag(DraggedDevice { index, title }, |dragged, _, _, cx| {
+            cx.new(|_| dragged.clone())
+        })
+        .on_drag_move(
+            cx.listener(move |this, event: &DragMoveEvent<DraggedDevice>, _, cx| {
+                let position = event.event.position;
+                let Some(state) = &mut this.customize else {
+                    return;
+                };
+                let next = if event.bounds.contains(&position) {
+                    Some((index, flow.is_after(position, event.bounds.center())))
+                } else if state.device_drop.is_some_and(|(target, _)| target == index) {
+                    None
+                } else {
+                    return;
+                };
+                if state.device_drop != next {
+                    state.device_drop = next;
+                    cx.notify();
+                }
+            }),
+        )
+        .on_drop(cx.listener(|this, dragged: &DraggedDevice, _, cx| {
+            let target = this
+                .customize
+                .as_mut()
+                .and_then(|state| state.device_drop.take());
+            if let Some((target, after)) = target {
+                this.move_device(dragged.index, drop_index(dragged.index, target, after), cx);
+            }
+            cx.notify();
+        }))
+        .child(body)
+        .child(remove)
+        .children(drop.map(|(_, after)| flow.drop_line(after)))
 }
 
 /// Open the hide menu on right-click, outside Customize mode.
@@ -1464,11 +1881,11 @@ mod tests {
     fn add_lists_only_hidden_parts_by_area() {
         let mut set = LayoutSet::built_ins();
         set.switch("simple");
-        let groups = addable_parts(&set.active().content, Some(Page::Processes));
+        let groups = addable_parts(&set.active().content, &place(Page::Processes));
         let titles: Vec<&str> = groups.iter().map(|(title, _)| *title).collect();
         // Simple hides no menu items, so that group is left out.
         assert_eq!(titles, ["Toolbar", "Columns", "Tabs"]);
-        assert!(groups[1].1.iter().all(|part| part.id != "cpu"));
+        assert!(groups[1].1.iter().all(|choice| choice.label() != "CPU"));
         assert_eq!(groups[2].1.len(), 2);
     }
 
@@ -1525,6 +1942,82 @@ mod tests {
         );
     }
 
+    /// A page in a wide window; Performance shows a disk among five devices.
+    fn place(page: Page) -> Place {
+        let performance = page == Page::Performance;
+        Place {
+            page: Some(page),
+            shape: wide(),
+            kind: performance.then_some(DeviceKind::Disk),
+            scope: Scope::Shared,
+            devices: if performance { 5 } else { 0 },
+        }
+    }
+
+    #[test]
+    fn everything_on_a_device_page_can_be_reached() {
+        let set = LayoutSet::built_ins();
+        let content = &set.active().content;
+        for kind in DeviceKind::ALL {
+            let place = Place {
+                kind: Some(kind),
+                ..place(Page::Performance)
+            };
+            let order = focus_order(&set, &place, false);
+            for area in kind.areas() {
+                for part in content.visible(area) {
+                    assert!(order.contains(&Focus::Part(area, part.id)), "{kind:?}");
+                }
+            }
+            assert!(order.contains(&Focus::ListSide) && order.contains(&Focus::GraphSize));
+            assert_eq!(order.contains(&Focus::Scope), has_scope(kind));
+            assert_eq!(order.last(), Some(&Focus::Device(4)));
+        }
+        let processes = focus_order(&set, &place(Page::Processes), false);
+        assert!(!processes.contains(&Focus::ListSide));
+    }
+
+    #[test]
+    fn add_offers_what_this_device_hides() {
+        let mut set = LayoutSet::built_ins();
+        let only = Scope::Device("disk:A".to_string());
+        let area = Area::Numbers(DeviceKind::Disk);
+        set.hide_in(&only, area, "model").unwrap();
+        let offered = |scope: Scope| {
+            let place = Place {
+                scope,
+                ..place(Page::Performance)
+            };
+            addable_parts(&set.active().content, &place).len()
+        };
+        assert_eq!(offered(only), 1);
+        assert_eq!(offered(Scope::Shared), 0);
+    }
+
+    #[test]
+    fn hidden_devices_and_kinds_can_be_added_back() {
+        let device = |id: &str, kind| {
+            let reference = DeviceRef {
+                id: id.to_string(),
+                kind,
+                extra: false,
+            };
+            (reference, id.to_string())
+        };
+        let present = vec![
+            device("cpu", DeviceKind::Cpu),
+            device("disk:A", DeviceKind::Disk),
+        ];
+        let mut setup = PerformanceSetup::default();
+        assert!(addable_devices(&setup, present.clone()).is_empty());
+        setup.hidden_kinds.insert(DeviceKind::Disk);
+        let labels: Vec<String> = addable_devices(&setup, present)
+            .iter()
+            .map(Addable::label)
+            .collect();
+        assert_eq!(labels, ["All disks", "disk:A"]);
+    }
+
     fn wide() -> BarShape {
         BarShape::new(TabBar::default(), 1280.0)
     }
@@ -1534,11 +2027,17 @@ mod tests {
         let content = LayoutSet::built_ins().active().content.clone();
         let small = BarShape::new(TabBar::default(), 840.0);
         let extras = |shape| -> Vec<&str> {
-            part_order(&content, Some(Page::Services), shape)
-                .into_iter()
-                .filter(|(area, _)| *area == Area::Bar)
-                .map(|(_, id)| id)
-                .collect()
+            part_order(
+                &content,
+                &Place {
+                    shape,
+                    ..place(Page::Services)
+                },
+            )
+            .into_iter()
+            .filter(|(area, _)| *area == Area::Bar)
+            .map(|(_, id)| id)
+            .collect()
         };
         assert_eq!(extras(wide()), ["logo", "label", "hints"]);
         assert_eq!(extras(small), ["logo"]);
@@ -1554,15 +2053,15 @@ mod tests {
                 .filter(|area| area.page() == Some(page) || matches!(area, Area::Tabs | Area::Bar))
                 .map(|area| content.visible(area).len())
                 .sum();
-            let parts = part_order(content, Some(page), wide());
+            let parts = part_order(content, &place(page));
             assert_eq!(parts.len(), visible, "{page:?}");
-            let order = focus_order(&set, Some(page), wide(), false);
+            let order = focus_order(&set, &place(page), false);
             for (area, id) in parts {
                 assert!(order.contains(&Focus::Part(area, id)));
             }
             assert_eq!(order[0], Focus::Name);
             assert!(!order.contains(&Focus::Undo));
-            assert!(focus_order(&set, Some(page), wide(), true).contains(&Focus::Undo));
+            assert!(focus_order(&set, &place(page), true).contains(&Focus::Undo));
         }
     }
 
@@ -1573,10 +2072,13 @@ mod tests {
         set.hide(Area::ServicesToolbar, "stop").unwrap();
         set.hide(Area::Tabs, "services").unwrap();
         let listed = |page: Page| -> Vec<(Area, &str)> {
-            addable_parts(&set.active().content, Some(page))
+            addable_parts(&set.active().content, &place(page))
                 .into_iter()
                 .flat_map(|(_, parts)| parts)
-                .map(|part| (part.area, part.id))
+                .map(|choice| match choice {
+                    Addable::Part(part) => (part.area, part.id),
+                    other => panic!("{other:?}"),
+                })
                 .collect()
         };
         assert_eq!(

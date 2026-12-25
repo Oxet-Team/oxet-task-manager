@@ -5,6 +5,7 @@ mod data_table;
 mod details_page;
 mod layout_store;
 mod layout_switcher;
+mod performance_page;
 mod process_parts;
 mod process_table;
 mod search_box;
@@ -22,7 +23,6 @@ use std::time::Duration;
 
 use customize::{
     CommandGate, CustomizeState, GateError, PartMenu, QuickUndo, customize_bar, customize_popups,
-    page_shield,
 };
 use details_page::details_view;
 use flume::{Receiver, Sender};
@@ -30,9 +30,9 @@ use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, FocusHandle,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     ParentElement, PathBuilder, Pixels, QuitMode, Render, RenderImage, ScrollHandle,
-    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, Subscription, TaskExt,
-    TitlebarOptions, UniformList, UniformListScrollHandle, Window, WindowAppearance, WindowBounds,
-    WindowOptions, canvas, div, point, px, size, uniform_list,
+    ScrollStrategy, StatefulInteractiveElement, Styled, Subscription, TaskExt, TitlebarOptions,
+    UniformList, UniformListScrollHandle, Window, WindowAppearance, WindowBounds, WindowOptions,
+    canvas, div, point, px, size, uniform_list,
 };
 use gpui_platform::application;
 use layout_store::{LayoutStore, LegacyTable, SharedSettings, SwitcherPosition, write_safely};
@@ -40,6 +40,7 @@ use layout_switcher::{
     SwitcherMenu, layouts_settings, page_title, render_switcher_menu, reset_dialog, switcher_tabs,
     title_switcher,
 };
+use performance_page::{DeviceMenu, device_menu, performance_view};
 use process_parts::{render_menu, render_toolbar, shortcut_view, view_after_layout_change};
 use process_table::{
     CellContext, ResizeDrag, column_widths, lead_column, process_sort, render_cell, render_header,
@@ -589,7 +590,8 @@ fn format_speed_ghz(mhz: u32) -> String {
     format!("{:.2} GHz", mhz as f32 / 1000.0)
 }
 
-fn build_resource_items(system: &SystemSnapshot, show_all_adapters: bool) -> Vec<ResourceItem> {
+/// Every device in its default order, which `device_refs` shares.
+fn build_resource_items(system: &SystemSnapshot) -> Vec<ResourceItem> {
     let devices = &system.devices;
     let mut items = Vec::new();
 
@@ -669,9 +671,6 @@ fn build_resource_items(system: &SystemSnapshot, show_all_adapters: bool) -> Vec
     }
 
     for network in &devices.networks {
-        if !show_all_adapters && network.is_extra {
-            continue;
-        }
         let send = network.send_bytes_per_sec.unwrap_or(0.0);
         let receive = network.receive_bytes_per_sec.unwrap_or(0.0);
         let current = if !network.is_up {
@@ -1028,8 +1027,8 @@ struct SpikeApp {
     modal: ModalState,
     view: View,
     selected_resource: ResourceKey,
-    perf_view_all: bool,
-    show_all_adapters: bool,
+    /// Right-click menu of a device on the Performance page.
+    device_menu: Option<DeviceMenu>,
     history: ResourceHistories,
     notice: Option<(bool, String)>,
     notice_seq: u64,
@@ -1163,8 +1162,6 @@ impl SpikeApp {
         .detach();
 
         let selected_resource = ResourceKey::from_pref(&preferences.perf_resource);
-        let perf_view_all = preferences.perf_view_all;
-        let show_all_adapters = preferences.show_all_adapters;
         let theme_mode = ThemeMode::from_pref(&preferences.theme);
         let confirm_end_task = preferences.confirm_end_task;
         let restore_last_page = preferences.restore_last_page;
@@ -1221,8 +1218,7 @@ impl SpikeApp {
             modal: ModalState::None,
             view,
             selected_resource,
-            perf_view_all,
-            show_all_adapters,
+            device_menu: None,
             history: ResourceHistories::new(),
             notice: None,
             notice_seq: 0,
@@ -1292,8 +1288,6 @@ impl SpikeApp {
         let mut preferences = self.preferences.clone();
         preferences.view = self.view.pref_value();
         preferences.perf_resource = self.selected_resource.pref_value();
-        preferences.perf_view_all = self.perf_view_all;
-        preferences.show_all_adapters = self.show_all_adapters;
         preferences.theme = self.theme_mode.pref_value().to_string();
         preferences.confirm_end_task = self.confirm_end_task;
         preferences.restore_last_page = self.restore_last_page;
@@ -1307,63 +1301,6 @@ impl SpikeApp {
             .collect();
         preferences.switcher = self.switcher.pref_value().to_string();
         preferences
-    }
-
-    fn visible_resources(&self) -> Vec<ResourceItem> {
-        self.snapshot
-            .as_ref()
-            .map(|snapshot| build_resource_items(&snapshot.system, self.show_all_adapters))
-            .unwrap_or_default()
-    }
-
-    fn select_resource(&mut self, key: ResourceKey, cx: &mut Context<Self>) {
-        if self.selected_resource != key || self.perf_view_all {
-            self.selected_resource = key;
-            self.perf_view_all = false;
-            self.persist_preferences(cx);
-            cx.notify();
-        }
-    }
-
-    fn set_perf_view_all(&mut self, view_all: bool, cx: &mut Context<Self>) {
-        if self.perf_view_all != view_all {
-            self.perf_view_all = view_all;
-            self.persist_preferences(cx);
-            cx.notify();
-        }
-    }
-
-    fn set_show_all_adapters(&mut self, show_all: bool, cx: &mut Context<Self>) {
-        if self.show_all_adapters != show_all {
-            self.show_all_adapters = show_all;
-            let items = self.visible_resources();
-            if !items.iter().any(|item| item.key == self.selected_resource) {
-                self.selected_resource = ResourceKey::Cpu;
-            }
-            self.persist_preferences(cx);
-            cx.notify();
-        }
-    }
-
-    fn cycle_resource(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let items = self.visible_resources();
-        if items.is_empty() {
-            return;
-        }
-        let len = items.len() as isize;
-        let current = items
-            .iter()
-            .position(|item| item.key == self.selected_resource)
-            .unwrap_or(0) as isize;
-        let next = (current + delta).rem_euclid(len) as usize;
-        self.select_resource(items[next].key.clone(), cx);
-    }
-
-    fn select_resource_by_index(&mut self, index: usize, cx: &mut Context<Self>) {
-        let items = self.visible_resources();
-        if let Some(item) = items.get(index) {
-            self.select_resource(item.key.clone(), cx);
-        }
     }
 
     fn set_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
@@ -1672,8 +1609,6 @@ impl SpikeApp {
         self.layouts.reset_built_ins();
         self.switcher = SwitcherPosition::default();
         self.selected_resource = ResourceKey::Cpu;
-        self.perf_view_all = false;
-        self.show_all_adapters = false;
         self.view = View::Processes;
         self.after_layout_change();
         self.persist_preferences(cx);
@@ -2271,10 +2206,11 @@ impl SpikeApp {
             self.handle_customize_key(event, cx);
             return;
         }
-        if self.part_menu.is_some() || self.bar_menu.is_some() {
+        if self.part_menu.is_some() || self.bar_menu.is_some() || self.device_menu.is_some() {
             if key == "escape" {
                 self.part_menu = None;
                 self.bar_menu = None;
+                self.device_menu = None;
                 cx.notify();
             }
             return;
@@ -2327,14 +2263,12 @@ impl SpikeApp {
                         }
                     }
                     "v" => {
-                        let next = !self.perf_view_all;
-                        self.set_perf_view_all(next, cx);
+                        self.toggle_view_all(cx);
                     }
                     "a" => {
-                        let next = !self.show_all_adapters;
-                        self.set_show_all_adapters(next, cx);
+                        self.toggle_all_adapters(cx);
                     }
-                    "escape" if self.perf_view_all => self.set_perf_view_all(false, cx),
+                    "escape" if self.performance().view_all => self.toggle_view_all(cx),
                     _ => {}
                 }
             }
@@ -2682,11 +2616,6 @@ impl Render for SpikeApp {
             );
 
         let tab_bar = render_tab_bar(self, shape, cx);
-        let system_snapshot = self
-            .snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.system.clone());
-        let history = self.history.clone();
         let main_panel: AnyElement = match self.view {
             View::Processes => div()
                 .flex()
@@ -2705,17 +2634,7 @@ impl Render for SpikeApp {
                         .child(table_card),
                 )
                 .into_any_element(),
-            View::Performance => performance_view(
-                title_switcher(self, cx),
-                system_snapshot,
-                &history,
-                self.paused,
-                compact,
-                &self.selected_resource,
-                self.perf_view_all,
-                self.show_all_adapters,
-                cx,
-            ),
+            View::Performance => performance_view(self, compact, cx),
             View::Details => details_view(self, available, compact, cx),
             View::Services => services_view(self, available, compact, cx),
             View::Settings => settings_view(self, compact, cx),
@@ -2756,8 +2675,7 @@ impl Render for SpikeApp {
                     .flex_1()
                     .min_w(px(0.0))
                     .min_h(px(0.0))
-                    .child(main_panel)
-                    .children(page_shield(self)),
+                    .child(main_panel),
             );
         root = match shape.side {
             Side::Left => root.flex_row().child(tab_bar).child(page),
@@ -2836,6 +2754,7 @@ impl Render for SpikeApp {
         root = root
             .children(render_switcher_menu(self, viewport, cx))
             .children(bar_menu(self, viewport, cx))
+            .children(device_menu(self, viewport, cx))
             .children(customize_popups(self, viewport, cx));
 
         match modal_state {
@@ -3707,1065 +3626,6 @@ fn line_graph(
     wrapper.into_any_element()
 }
 
-fn unit_for_item(item: &ResourceItem) -> (GraphUnit, f64) {
-    match &item.kind {
-        ResourceKind::Network(_) => (GraphUnit::BitsPerSecond, 125.0),
-        _ => (GraphUnit::Percent, 100.0),
-    }
-}
-
-fn perf_resource_row(
-    item: &ResourceItem,
-    active: bool,
-    mini_series: &[f64],
-    cx: &mut Context<SpikeApp>,
-) -> AnyElement {
-    let key = item.key.clone();
-    let (unit, floor) = unit_for_item(item);
-    let mut info = div()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_w(px(0.0))
-        .gap_0()
-        .pl(px(11.0))
-        .child(
-            div()
-                .text_sm()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(if active { TEXT } else { MUTED }))
-                .truncate()
-                .child(item.title.clone()),
-        );
-    if !item.detail.is_empty() {
-        info = info.child(
-            div()
-                .text_xs()
-                .text_color(rgb(DIM))
-                .truncate()
-                .child(item.detail.clone()),
-        );
-    }
-    info = info.child(
-        div()
-            .text_xs()
-            .text_color(rgb(if active { item.accent } else { DIM }))
-            .truncate()
-            .child(item.current.clone()),
-    );
-    div()
-        .id(SharedString::from(format!(
-            "perf-tab-{}",
-            item.key.pref_value()
-        )))
-        .relative()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .h(px(68.0))
-        .w_full()
-        .pr(px(8.0))
-        .cursor_pointer()
-        .aria_label(item.title.clone())
-        .bg(rgb(if active { 0x202830 } else { 0x181818 }))
-        .hover(|s| s.bg(rgb(0x1f2328)))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _, window, cx| {
-                this.select_resource(key.clone(), cx);
-                window.focus(&this.focus, cx);
-            }),
-        )
-        .child(
-            div()
-                .absolute()
-                .left(px(0.0))
-                .top_0()
-                .bottom_0()
-                .w(px(3.0))
-                .bg(rgb(if active { item.accent } else { 0x181818 })),
-        )
-        .child(info)
-        .child(
-            div()
-                .w(px(78.0))
-                .h(px(36.0))
-                .flex_shrink_0()
-                .child(line_graph(
-                    mini_series,
-                    item.accent,
-                    36.0,
-                    false,
-                    false,
-                    unit,
-                    floor,
-                )),
-        )
-        .into_any_element()
-}
-
-fn perf_tab_pill(item: &ResourceItem, active: bool, cx: &mut Context<SpikeApp>) -> AnyElement {
-    let key = item.key.clone();
-    div()
-        .id(SharedString::from(format!(
-            "perf-tab-mini-{}",
-            item.key.pref_value()
-        )))
-        .flex()
-        .flex_1()
-        .min_w(px(0.0))
-        .h_full()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap_0()
-        .px_1()
-        .cursor_pointer()
-        .aria_label(item.title.clone())
-        .bg(rgb(if active { 0x202830 } else { 0x181818 }))
-        .border_b_2()
-        .border_color(rgb(if active { item.accent } else { 0x181818 }))
-        .hover(|s| s.bg(rgb(0x1f2328)))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _, window, cx| {
-                this.select_resource(key.clone(), cx);
-                window.focus(&this.focus, cx);
-            }),
-        )
-        .child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(if active { TEXT } else { MUTED }))
-                .truncate()
-                .child(item.title.clone()),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(if active { item.accent } else { DIM }))
-                .truncate()
-                .child(item.current.clone()),
-        )
-        .into_any_element()
-}
-
-fn memory_composition_bar(system: &SystemSnapshot) -> AnyElement {
-    let total = system.physical_total_bytes.max(1);
-    let used_fraction =
-        (system.physical_used_bytes.min(total) as f64 / total as f64).clamp(0.0, 1.0) as f32;
-    let available = total.saturating_sub(system.physical_used_bytes);
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .w_full()
-        .child(
-            div()
-                .w_full()
-                .h(px(10.0))
-                .bg(rgb(0x242424))
-                .border_1()
-                .border_color(rgb(0x343434))
-                .child(
-                    canvas(
-                        move |_, _, _| {},
-                        move |bounds, _, window, _| {
-                            let left = bounds.origin.x.as_f32();
-                            let top = bounds.origin.y.as_f32();
-                            let width = bounds.size.width.as_f32();
-                            let height = bounds.size.height.as_f32();
-                            paint_canvas_rect(
-                                window,
-                                left,
-                                top,
-                                width * used_fraction,
-                                height,
-                                rgb(MEMORY_COLOR),
-                            );
-                        },
-                    )
-                    .size_full(),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_4()
-                .text_xs()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(div().w(px(8.0)).h(px(8.0)).bg(rgb(MEMORY_COLOR)))
-                        .child(div().text_color(rgb(MUTED)).child(format!(
-                            "In use {}",
-                            format_bytes(system.physical_used_bytes)
-                        ))),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(div().w(px(8.0)).h(px(8.0)).bg(rgb(0x3a3a3a)))
-                        .child(
-                            div()
-                                .text_color(rgb(MUTED))
-                                .child(format!("Available {}", format_bytes(available))),
-                        ),
-                ),
-        )
-        .into_any_element()
-}
-
-fn resource_stats(
-    system: &SystemSnapshot,
-    histories: &ResourceHistories,
-    item: &ResourceItem,
-) -> Vec<(String, String)> {
-    let devices = &system.devices;
-    let series = histories.main_series(&item.key);
-    let peak = series.iter().copied().fold(0.0_f64, f64::max);
-    let average = if series.is_empty() {
-        0.0
-    } else {
-        series.iter().sum::<f64>() / series.len() as f64
-    };
-    let peak_text = if matches!(item.kind, ResourceKind::Network(_)) {
-        format_rate_short(peak)
-    } else {
-        format!("{peak:.0}%")
-    };
-    let average_text = if matches!(item.kind, ResourceKind::Network(_)) {
-        format_rate_short(average)
-    } else {
-        format!("{average:.0}%")
-    };
-    let mut stats: Vec<(String, String)> = Vec::new();
-    match &item.kind {
-        ResourceKind::Cpu => {
-            let cpu = &devices.cpu;
-            stats.push((
-                "Utilization".into(),
-                format!("{}%", format_percent(system.cpu_percent)),
-            ));
-            stats.push((
-                "Speed".into(),
-                cpu.current_speed_mhz
-                    .filter(|value| *value > 0)
-                    .map(format_speed_ghz)
-                    .unwrap_or_else(|| "—".into()),
-            ));
-            stats.push((
-                "Base speed".into(),
-                if cpu.base_speed_mhz > 0 {
-                    format_speed_ghz(cpu.base_speed_mhz)
-                } else {
-                    "-".into()
-                },
-            ));
-            stats.push(("Sockets".into(), cpu.sockets.max(1).to_string()));
-            stats.push(("Cores".into(), cpu.cores.to_string()));
-            stats.push((
-                "Logical processors".into(),
-                cpu.logical_processors
-                    .max(system.logical_processor_count)
-                    .to_string(),
-            ));
-            stats.push((
-                "Virtualization".into(),
-                match cpu.virtualization_enabled {
-                    Some(true) => "Enabled".into(),
-                    Some(false) => "Disabled".into(),
-                    None => "—".into(),
-                },
-            ));
-            stats.push(("Processes".into(), system.process_count.to_string()));
-            stats.push(("Threads".into(), system.thread_count.to_string()));
-            stats.push(("Handles".into(), system.handle_count.to_string()));
-            stats.push(("Up time".into(), format_uptime(cpu.uptime_seconds)));
-        }
-        ResourceKind::Memory => {
-            let total = system.physical_total_bytes;
-            let used = system.physical_used_bytes;
-            stats.push((
-                "In use".into(),
-                format!(
-                    "{} / {} ({}%)",
-                    format_bytes(used),
-                    format_bytes(total),
-                    format_percent(system.memory_used_percent())
-                ),
-            ));
-            stats.push(("Available".into(), format_bytes(total.saturating_sub(used))));
-            stats.push((
-                "Committed".into(),
-                format!(
-                    "{} / {}",
-                    format_bytes(system.commit_used_bytes),
-                    format_bytes(system.commit_limit_bytes)
-                ),
-            ));
-            stats.push((
-                "Commit charge".into(),
-                format!("{}%", format_percent(system.commit_used_percent())),
-            ));
-            stats.push((
-                "Cached".into(),
-                devices
-                    .memory_cached_bytes
-                    .map(format_bytes)
-                    .unwrap_or_else(|| "—".into()),
-            ));
-            stats.push((
-                "Modified".into(),
-                devices
-                    .memory_modified_bytes
-                    .map(format_bytes)
-                    .unwrap_or_else(|| "—".into()),
-            ));
-            stats.push((
-                "Standby".into(),
-                devices
-                    .memory_standby_bytes
-                    .map(format_bytes)
-                    .unwrap_or_else(|| "—".into()),
-            ));
-        }
-        ResourceKind::Disk(disk) => {
-            stats.push((
-                "Active time".into(),
-                format_percent_header(disk.active_percent),
-            ));
-            stats.push((
-                "Capacity".into(),
-                disk.capacity_bytes
-                    .map(format_bytes)
-                    .unwrap_or_else(|| "—".into()),
-            ));
-            stats.push((
-                "Free space".into(),
-                disk.free_bytes
-                    .map(format_bytes)
-                    .unwrap_or_else(|| "—".into()),
-            ));
-            stats.push((
-                "Model".into(),
-                if disk.model.is_empty() {
-                    "—".into()
-                } else {
-                    disk.model.clone()
-                },
-            ));
-            stats.push((
-                "Type".into(),
-                format!("{} ({})", disk.media_type, disk.bus_type),
-            ));
-            stats.push((
-                "Read".into(),
-                format_bytes_per_sec(disk.read_bytes_per_sec.unwrap_or(0.0)),
-            ));
-            stats.push((
-                "Write".into(),
-                format_bytes_per_sec(disk.write_bytes_per_sec.unwrap_or(0.0)),
-            ));
-        }
-        ResourceKind::Network(network) => {
-            stats.push((
-                "Send".into(),
-                format_rate_short(network.send_bytes_per_sec.unwrap_or(0.0)),
-            ));
-            stats.push((
-                "Receive".into(),
-                format_rate_short(network.receive_bytes_per_sec.unwrap_or(0.0)),
-            ));
-            stats.push((
-                "Link speed".into(),
-                network
-                    .link_speed_bps
-                    .map(format_link_speed)
-                    .unwrap_or_else(|| "—".into()),
-            ));
-            stats.push((
-                "Adapter".into(),
-                if network.description.is_empty() {
-                    network.name.clone()
-                } else {
-                    network.description.clone()
-                },
-            ));
-            stats.push(("Status".into(), network.status.clone()));
-            stats.push((
-                "Utilization".into(),
-                format_percent_header(network.utilization_percent),
-            ));
-        }
-        ResourceKind::Gpu(gpu) => {
-            stats.push((
-                "Utilization".into(),
-                format_percent_header(gpu.utilization_percent),
-            ));
-            stats.push((
-                "Dedicated RAM".into(),
-                match gpu.dedicated_memory_used_bytes {
-                    Some(used) => format!(
-                        "{} / {}",
-                        format_bytes(used),
-                        gpu.dedicated_memory_limit_bytes
-                            .map(format_bytes)
-                            .unwrap_or_else(|| "—".into())
-                    ),
-                    None => "—".into(),
-                },
-            ));
-            stats.push((
-                "Shared RAM".into(),
-                match gpu.shared_memory_used_bytes {
-                    Some(used) => format!(
-                        "{} / {}",
-                        format_bytes(used),
-                        gpu.shared_memory_limit_bytes
-                            .map(format_bytes)
-                            .unwrap_or_else(|| "—".into())
-                    ),
-                    None => "—".into(),
-                },
-            ));
-            stats.push((
-                "Driver".into(),
-                gpu.driver_version.clone().unwrap_or_else(|| "—".into()),
-            ));
-            stats.push(("Adapter".into(), gpu.name.clone()));
-        }
-    }
-    stats.push(("Peak (60 samples)".into(), peak_text));
-    stats.push(("Average (60 samples)".into(), average_text));
-    stats
-}
-
-fn small_graph_panel(
-    label: &str,
-    current: &str,
-    series: &[f64],
-    accent: u32,
-    unit: GraphUnit,
-    floor_max: f64,
-    height: f32,
-) -> AnyElement {
-    div()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_w(px(0.0))
-        .gap_1()
-        .p_2()
-        .border_1()
-        .border_color(rgb(0x343434))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .truncate()
-                        .child(label.to_string()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(accent))
-                        .child(current.to_string()),
-                ),
-        )
-        .child(line_graph(
-            series, accent, height, true, false, unit, floor_max,
-        ))
-        .into_any_element()
-}
-
-fn performance_detail(
-    system: &SystemSnapshot,
-    histories: &ResourceHistories,
-    item: &ResourceItem,
-    compact: bool,
-) -> AnyElement {
-    let (unit, floor) = unit_for_item(item);
-    let main_series = histories.main_series(&item.key);
-    let mut detail = div()
-        .id("perf-detail")
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_w(px(0.0))
-        .min_h(px(0.0))
-        .overflow_y_scroll()
-        .px(px(if compact { 16.0 } else { 24.0 }))
-        .py(px(16.0))
-        .gap_4()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_end()
-                .justify_between()
-                .gap_4()
-                .w_full()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(
-                            div()
-                                .text_2xl()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT))
-                                .child(item.title.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(DIM))
-                                .truncate()
-                                .child(item.subtitle.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_end()
-                        .flex_shrink_0()
-                        .child(
-                            div()
-                                .text_2xl()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(item.accent))
-                                .child(item.big_value.clone()),
-                        )
-                        .child(div().text_xs().text_color(rgb(DIM)).child("Current")),
-                ),
-        )
-        .child(
-            div()
-                .w_full()
-                .border_1()
-                .border_color(rgb(0x343434))
-                .child(line_graph(
-                    &main_series,
-                    item.accent,
-                    if compact { 166.0 } else { 226.0 },
-                    true,
-                    true,
-                    unit,
-                    floor,
-                )),
-        );
-
-    match &item.kind {
-        ResourceKind::Cpu => {
-            let core_count = system.devices.cpu.per_core_percent.len();
-            if core_count > 0 {
-                let per_row = if compact { 2 } else { 4 };
-                let mut grid = div().flex().flex_col().gap_2().w_full();
-                for (row_index, chunk) in (0..core_count)
-                    .collect::<Vec<_>>()
-                    .chunks(per_row)
-                    .enumerate()
-                {
-                    let mut row = div().flex().flex_row().gap_2().w_full();
-                    for core in chunk {
-                        let core_series: Vec<f64> = histories
-                            .cpu_cores
-                            .get(*core)
-                            .map(|series| series.iter().copied().collect())
-                            .unwrap_or_default();
-                        let current = system
-                            .devices
-                            .cpu
-                            .per_core_percent
-                            .get(*core)
-                            .copied()
-                            .unwrap_or(0.0);
-                        row = row.child(small_graph_panel(
-                            &format!("CPU {core}"),
-                            &format!("{}%", format_percent(current)),
-                            &core_series,
-                            item.accent,
-                            GraphUnit::Percent,
-                            100.0,
-                            44.0,
-                        ));
-                    }
-                    for _ in chunk.len()..per_row {
-                        row = row.child(div().flex_1());
-                    }
-                    grid = grid.child(row);
-                    let _ = row_index;
-                }
-                detail = detail.child(grid);
-            }
-        }
-        ResourceKind::Memory => {
-            detail = detail.child(memory_composition_bar(system));
-        }
-        ResourceKind::Disk(disk) => {
-            if let Some(history) = histories.disks.get(&disk.index) {
-                let read: Vec<f64> = history.read.iter().copied().collect();
-                let write: Vec<f64> = history.write.iter().copied().collect();
-                detail = detail.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_3()
-                        .w_full()
-                        .child(small_graph_panel(
-                            "Read",
-                            &format_bytes_per_sec(disk.read_bytes_per_sec.unwrap_or(0.0)),
-                            &read,
-                            item.accent,
-                            GraphUnit::BytesPerSecond,
-                            1024.0 * 1024.0,
-                            74.0,
-                        ))
-                        .child(small_graph_panel(
-                            "Write",
-                            &format_bytes_per_sec(disk.write_bytes_per_sec.unwrap_or(0.0)),
-                            &write,
-                            item.accent,
-                            GraphUnit::BytesPerSecond,
-                            1024.0 * 1024.0,
-                            74.0,
-                        )),
-                );
-            }
-        }
-        ResourceKind::Network(network) => {
-            if let Some(history) = histories.networks.get(&network.key) {
-                let send: Vec<f64> = history.send.iter().copied().collect();
-                let receive: Vec<f64> = history.receive.iter().copied().collect();
-                detail = detail.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_3()
-                        .w_full()
-                        .child(small_graph_panel(
-                            "Send",
-                            &format_rate_short(network.send_bytes_per_sec.unwrap_or(0.0)),
-                            &send,
-                            item.accent,
-                            GraphUnit::BitsPerSecond,
-                            125.0,
-                            74.0,
-                        ))
-                        .child(small_graph_panel(
-                            "Receive",
-                            &format_rate_short(network.receive_bytes_per_sec.unwrap_or(0.0)),
-                            &receive,
-                            item.accent,
-                            GraphUnit::BitsPerSecond,
-                            125.0,
-                            74.0,
-                        )),
-                );
-            }
-        }
-        ResourceKind::Gpu(gpu) => {
-            if let Some(history) = histories.gpus.get(&gpu.key) {
-                let dedicated: Vec<f64> = history.dedicated.iter().copied().collect();
-                let shared: Vec<f64> = history.shared.iter().copied().collect();
-                detail = detail.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_3()
-                        .w_full()
-                        .child(small_graph_panel(
-                            "Dedicated GPU RAM",
-                            &gpu.dedicated_memory_used_bytes
-                                .map(format_bytes)
-                                .unwrap_or_else(|| "—".into()),
-                            &dedicated,
-                            item.accent,
-                            GraphUnit::Bytes,
-                            1024.0 * 1024.0 * 64.0,
-                            74.0,
-                        ))
-                        .child(small_graph_panel(
-                            "Shared GPU RAM",
-                            &gpu.shared_memory_used_bytes
-                                .map(format_bytes)
-                                .unwrap_or_else(|| "—".into()),
-                            &shared,
-                            item.accent,
-                            GraphUnit::Bytes,
-                            1024.0 * 1024.0 * 64.0,
-                            74.0,
-                        )),
-                );
-            }
-        }
-    }
-
-    let stats = resource_stats(system, histories, item);
-    let per_row = if compact { 2 } else { 3 };
-    let mut stat_rows = div().flex().flex_col().w_full().gap_4().pt_1();
-    for chunk in stats.chunks(per_row) {
-        let mut row = div().flex().flex_row().w_full().gap_5();
-        for (label, value) in chunk {
-            row = row.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .gap_1()
-                    .child(div().text_xs().text_color(rgb(DIM)).child(label.clone()))
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT))
-                            .child(value.clone()),
-                    ),
-            );
-        }
-        for _ in chunk.len()..per_row {
-            row = row.child(div().flex_1());
-        }
-        stat_rows = stat_rows.child(row);
-    }
-    detail = detail.child(stat_rows);
-    detail.into_any_element()
-}
-
-fn performance_tile(
-    item: &ResourceItem,
-    histories: &ResourceHistories,
-    active: bool,
-    compact: bool,
-    cx: &mut Context<SpikeApp>,
-) -> AnyElement {
-    let (unit, floor) = unit_for_item(item);
-    let series = histories.main_series(&item.key);
-    let key = item.key.clone();
-    let footer = if item.detail.is_empty() {
-        item.current.clone()
-    } else {
-        item.detail.clone()
-    };
-    div()
-        .id(SharedString::from(format!(
-            "perf-tile-{}",
-            item.key.pref_value()
-        )))
-        .flex()
-        .flex_col()
-        .w_full()
-        .gap_2()
-        .p_3()
-        .bg(rgb(0x1a1a1a))
-        .border_1()
-        .border_color(rgb(if active { 0x3f6f9f } else { 0x2a2a2a }))
-        .cursor_pointer()
-        .aria_label(item.title.clone())
-        .hover(|s| s.border_color(rgb(0x3f5266)))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _, window, cx| {
-                this.select_resource(key.clone(), cx);
-                window.focus(&this.focus, cx);
-            }),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .min_w(px(0.0))
-                        .child(
-                            div()
-                                .w(px(8.0))
-                                .h(px(8.0))
-                                .flex_shrink_0()
-                                .bg(rgb(item.accent)),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT))
-                                .truncate()
-                                .child(item.title.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_lg()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(rgb(item.accent))
-                        .child(item.big_value.clone()),
-                ),
-        )
-        .child(
-            div()
-                .w_full()
-                .border_1()
-                .border_color(rgb(0x242424))
-                .child(line_graph(
-                    &series,
-                    item.accent,
-                    if compact { 92.0 } else { 116.0 },
-                    true,
-                    true,
-                    unit,
-                    floor,
-                )),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(DIM))
-                .truncate()
-                .child(footer),
-        )
-        .into_any_element()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn performance_view(
-    switcher: Option<AnyElement>,
-    system: Option<SystemSnapshot>,
-    histories: &ResourceHistories,
-    paused: bool,
-    compact: bool,
-    selected: &ResourceKey,
-    view_all: bool,
-    show_all_adapters: bool,
-    cx: &mut Context<SpikeApp>,
-) -> AnyElement {
-    let items = system
-        .as_ref()
-        .map(|system| build_resource_items(system, show_all_adapters))
-        .unwrap_or_default();
-    let active_key = if items.iter().any(|item| &item.key == selected) {
-        selected.clone()
-    } else {
-        items
-            .first()
-            .map(|item| item.key.clone())
-            .unwrap_or(ResourceKey::Cpu)
-    };
-    let has_extra = system.as_ref().is_some_and(has_extra_adapters);
-
-    let mut controls = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .child(flat_button(
-            "perf-tab-view",
-            "Tab view",
-            !view_all,
-            cx.listener(|this, _, _, cx| this.set_perf_view_all(false, cx)),
-        ))
-        .child(flat_button(
-            "perf-view-all",
-            "View all",
-            view_all,
-            cx.listener(|this, _, _, cx| this.set_perf_view_all(true, cx)),
-        ));
-    if has_extra {
-        controls = controls.child(flat_button(
-            "perf-show-all-adapters",
-            "Show all adapters",
-            show_all_adapters,
-            cx.listener(|this, _, _, cx| {
-                let next = !this.show_all_adapters;
-                this.set_show_all_adapters(next, cx);
-            }),
-        ));
-    }
-    controls = controls.child(flat_button(
-        "perf-pause",
-        if paused { "Resume" } else { "Pause" },
-        false,
-        cx.listener(|this, _, _, cx| {
-            this.paused = !this.paused;
-            cx.notify();
-        }),
-    ));
-
-    let header = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .h(px(60.0))
-        .px(px(if compact { 16.0 } else { 20.0 }))
-        .flex_shrink_0()
-        .bg(rgb(0x202020))
-        .border_b_1()
-        .border_color(rgb(0x2a2a2a))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(page_title("Performance", switcher))
-                .child(div().text_xs().text_color(rgb(DIM)).child(if paused {
-                    "Paused — history frozen"
-                } else {
-                    "Live system activity · 60-sample history"
-                })),
-        )
-        .child(controls);
-
-    let body: AnyElement = if let Some(system) = system {
-        if items.is_empty() {
-            div()
-                .flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .text_color(rgb(DIM))
-                .child("Waiting for performance data…")
-                .into_any_element()
-        } else if view_all {
-            let mut grid = div()
-                .id("perf-all-scroll")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .overflow_y_scroll()
-                .p_4()
-                .gap_4();
-            let per_row = if compact { 1 } else { 2 };
-            for chunk in items.chunks(per_row) {
-                let mut row = div().flex().flex_row().w_full().gap_4().items_stretch();
-                for item in chunk {
-                    row = row.child(div().flex_1().min_w(px(0.0)).child(performance_tile(
-                        item,
-                        histories,
-                        item.key == active_key,
-                        compact,
-                        cx,
-                    )));
-                }
-                for _ in chunk.len()..per_row {
-                    row = row.child(div().flex_1());
-                }
-                grid = grid.child(row);
-            }
-            grid.into_any_element()
-        } else if compact {
-            let mut tabs = div()
-                .flex()
-                .flex_row()
-                .w_full()
-                .h(px(54.0))
-                .flex_shrink_0()
-                .bg(rgb(0x181818))
-                .border_b_1()
-                .border_color(rgb(0x2a2a2a));
-            for item in &items {
-                tabs = tabs.child(perf_tab_pill(item, item.key == active_key, cx));
-            }
-            let active_item = items
-                .iter()
-                .find(|item| item.key == active_key)
-                .unwrap_or(&items[0]);
-            let detail = performance_detail(&system, histories, active_item, compact);
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .child(tabs)
-                .child(detail)
-                .into_any_element()
-        } else {
-            let mut list = div()
-                .id("perf-tab-scroll")
-                .flex()
-                .flex_col()
-                .w(px(226.0))
-                .flex_shrink_0()
-                .h_full()
-                .bg(rgb(0x181818))
-                .border_r_1()
-                .border_color(rgb(0x2a2a2a))
-                .overflow_y_scroll()
-                .py_1();
-            for item in &items {
-                let mini = histories.main_series(&item.key);
-                list = list.child(perf_resource_row(item, item.key == active_key, &mini, cx));
-            }
-            let active_item = items
-                .iter()
-                .find(|item| item.key == active_key)
-                .unwrap_or(&items[0]);
-            let detail = performance_detail(&system, histories, active_item, compact);
-            div()
-                .flex()
-                .flex_row()
-                .flex_1()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .child(list)
-                .child(detail)
-                .into_any_element()
-        }
-    } else {
-        div()
-            .flex()
-            .flex_1()
-            .items_center()
-            .justify_center()
-            .text_color(rgb(DIM))
-            .child("Waiting for performance data…")
-            .into_any_element()
-    };
-
-    div()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_w(px(0.0))
-        .min_h(px(0.0))
-        .bg(rgb(BG))
-        .child(header)
-        .child(body)
-        .into_any_element()
-}
 fn compare_text(a: &str, b: &str) -> std::cmp::Ordering {
     a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())
 }
