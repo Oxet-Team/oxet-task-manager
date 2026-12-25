@@ -91,7 +91,7 @@ Bottom, icons and text:
 - Position: Automatic (default), Left, Right, Top or Bottom. Automatic is what happens today: on the left, or on top in narrow windows.
 - Any device can be hidden or moved, for example an adapter nobody uses. Right-clicking one offers **Hide**, **Hide all disks** (or adapters, or GPUs) and **Customize...**.
 - A device plugged in later appears by itself after the others of its type, unless that whole type is hidden.
-- Adapters that Oxet leaves out today stay out by default and are listed under **+ Add**. The **Show all adapters** button still shows them all at once, except those the person hid.
+- Adapters that Oxet leaves out today stay out by default and are listed under the **+** of the device list. The **Show all adapters** button still shows them all at once, except those the person hid.
 
 **Device page**
 
@@ -136,7 +136,7 @@ These existing rules now apply on every page:
 
 ## Customize mode on these pages
 
-It works as on Processes: × removes, dragging moves within the same area, **+ Add** brings back, and Undo, Reset and Done do the same as before. **+ Add** lists only the parts of the page that is open, plus tabs and the parts of the tab bar. The keyboard works the same way, and everything new can be done without a mouse.
+It works as on Processes: × removes, dragging moves within the same area, and Undo, Reset and Done do the same as before. Each area with something hidden has its own **+**, which lists only what belongs there. Right-clicking a spot, in or out of Customize mode, adds something at that spot. The keyboard works the same way, and everything new can be done without a mouse.
 
 The page contents can be clicked while customizing, so the layer that blocks them today goes away.
 
@@ -154,7 +154,7 @@ The page contents can be clicked while customizing, so the layer that blocks the
 Built-in parts are only ever hidden, never deleted. There are always several ways back:
 
 - **Undo**, right after hiding something and all through Customize mode.
-- **+ Add**, which lists everything hidden on the open page.
+- The **+** of each area and **Add here** in its right-click menu, which list everything hidden there.
 - **Settings > Layouts > Hidden parts**, a searchable list of everything hidden in this layout, on every page, each with **Add back**. It works even if the page itself is hidden, and adds the page back too when that is needed.
 - **Reset layout** and **Restore built-in layouts**, as today.
 
@@ -162,7 +162,7 @@ A part that is added back returns with the width and size it had. Right-clicking
 
 ## Your own commands
 
-People can add their own items to the right-click menus of Processes and Details, and to the toolbars of those two pages. **+ Add > New command...** asks for:
+People can add their own items to the right-click menus of Processes and Details, and to the toolbars of those two pages. **+ > New command...** asks for:
 
 - a name of 1 to 30 characters
 - the program to run, and optionally its options and start folder
@@ -218,7 +218,7 @@ Then the rest:
 3. "[System Process]" no longer shows the RAM of all programs together.
 4. One layout that cannot be saved no longer stops the others.
 5. Keyboard focus scrolls to the selected part, so nothing off screen can be removed.
-6. The highlighted item in **+ Add** stays in view.
+6. The highlighted item in the list of things to add stays in view.
 7. The switcher next to the title works on every page while customizing.
 8. Clicking a column edge without dragging adds no Undo step.
 9. Every part added by an update gets its "New" label.

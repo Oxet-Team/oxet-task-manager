@@ -6,12 +6,12 @@ use gpui::{
 };
 use tm_core::{Area, LayoutContent, PartSpec};
 
-use crate::customize::{Flow, editable, with_part_menu};
+use crate::customize::{Flow, Zone, editable, part_spot, with_zone_menu};
 use crate::layout_switcher::{page_title, title_switcher};
-use crate::process_parts::editable_toolbar;
 use crate::process_table::{MAX_WIDTH, column_style};
 use crate::search_box::{SearchField, page_toolbar_ids, search_box};
 use crate::theme::rgb;
+use crate::toolbar::{editable_toolbar, toolbar_row};
 use crate::{HEADER_BG, MUTED, SpikeApp, TABLE_BG, TEXT, flat_action_button};
 
 pub(crate) const HEADER_HEIGHT: f32 = 42.0;
@@ -122,7 +122,8 @@ pub(crate) fn page_header(
                         this.open_part_menu(area, id, event, cx);
                     }),
                 )
-                .child(format!("{}{arrow}", column.label));
+                .child(format!("{}{arrow}", column.label))
+                .child(part_spot(app, column));
             if sort.is_some() {
                 cell = cell
                     .cursor_pointer()
@@ -139,7 +140,7 @@ pub(crate) fn page_header(
         };
         header = header.child(cell.child(resize_handle(area, id, width, HEADER_HEIGHT, cx)));
     }
-    header.into_any_element()
+    with_zone_menu(header, Zone::Area(area), cx).into_any_element()
 }
 
 /// Toolbar of Details or Services: title, search, and the layout's parts.
@@ -148,7 +149,6 @@ pub(crate) fn page_toolbar(
     app: &SpikeApp,
     title: &str,
     field: SearchField,
-    compact: bool,
     draw: impl Fn(&SpikeApp, &'static str, &mut Context<SpikeApp>) -> AnyElement,
     cx: &mut Context<SpikeApp>,
 ) -> AnyElement {
@@ -158,62 +158,18 @@ pub(crate) fn page_toolbar(
         return editable_toolbar(app, area, title, cx);
     }
     let content = &app.layouts.active().content;
-    let ids = page_toolbar_ids(content, area, app.searching(field), app.paused);
-    let has_search = ids.contains(&"search");
-    let mut parts = div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .justify_end()
-        .items_center()
-        .gap_2()
-        .min_w(px(0.0));
-    for id in ids.into_iter().filter(|id| *id != "search") {
-        parts = parts.child(if id == "pause" {
-            resume_button(cx)
-        } else {
-            let part = draw(app, id, cx);
-            with_part_menu(area, id, div().child(part), cx).into_any_element()
-        });
-    }
-    let search = has_search.then(|| {
-        let search = search_box(app, field, cx);
-        let search = if compact {
-            search.w_full()
-        } else {
-            search.w(px(420.0))
-        };
-        with_part_menu(area, "search", div().child(search), cx)
-    });
-    let toolbar = div().flex().flex_shrink_0().bg(rgb(0x202020));
-    if compact {
-        let top = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_3()
-            .child(title.flex_shrink_0())
-            .child(parts.flex_1());
-        toolbar
-            .flex_col()
-            .gap_3()
-            .px_4()
-            .py_3()
-            .child(top)
-            .children(search)
-            .into_any_element()
-    } else {
-        toolbar
-            .flex_row()
-            .items_center()
-            .gap_4()
-            .h(px(64.0))
-            .px_5()
-            .child(title)
-            .child(div().flex().flex_1().justify_center().children(search))
-            .child(parts)
-            .into_any_element()
-    }
+    let parts = page_toolbar_ids(content, area, app.searching(field), app.paused)
+        .into_iter()
+        .map(|id| {
+            let part = match id {
+                "search" => search_box(app, field, cx).w_full().into_any_element(),
+                "pause" => resume_button(cx),
+                _ => draw(app, id, cx),
+            };
+            (id, part)
+        })
+        .collect();
+    toolbar_row(app, area, title, parts, cx)
 }
 
 /// Shown on every page while the numbers are frozen.
@@ -236,6 +192,7 @@ pub(crate) fn table_card(
     h_scroll: &ScrollHandle,
     header: AnyElement,
     body: AnyElement,
+    add_chip: Option<AnyElement>,
 ) -> AnyElement {
     let table = div()
         .flex()
@@ -269,7 +226,8 @@ pub(crate) fn table_card(
                 .overflow_x_scroll()
                 .restrict_scroll_to_axis()
                 .child(table),
-        );
+        )
+        .children(add_chip);
     div()
         .flex()
         .flex_col()

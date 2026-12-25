@@ -17,7 +17,7 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
 - GPUI 0.3 window (`tm-ui`) with live collector snapshots and a separate native action worker thread.
 - **Sidebar navigation:** Processes, Performance, Details, and Services views (collapses to an icon rail on narrow windows; Ctrl+1 / Ctrl+2 / Ctrl+3 / Ctrl+4 switch views). Settings opens from the bottom-left gear or Ctrl+, and is not a tab.
 - **Layouts:** several named layouts, starting with **Full**, **Simple** and **Gaming**. Each one has its own tabs, Processes columns (order, width and sorting), toolbar and process menu. The switcher sits in the sidebar, next to the page title, or as tabs along the top (**Settings > Layouts**).
-- **Customize mode (Ctrl+E):** change the app in place. Drag parts to move them, press **×** to remove them, and use **+ Add** to bring them back. Undo covers every change until you press **Done**. No task can be ended and no service changed while customizing. Right-click a column, tab or toolbar button to hide it quickly.
+- **Customize mode (Ctrl+E):** change the app in place. Drag parts to move them, press **×** to remove them, and press the **+** in the same area to bring them back. Undo covers every change until you press **Done**. No task can be ended and no service changed while customizing. At any time, right-click a tab, toolbar, column or graph to hide it or to add something hidden right there.
   - By keyboard: Tab moves between parts, arrow keys move the selected part, Delete removes it, Ctrl+Z undoes, Esc finishes.
   - Settings, one tab, and one of Name, Process name or PID always stay.
   - The contents of Performance, Details and Services cannot be customized yet.

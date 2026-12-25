@@ -10,17 +10,17 @@ use tm_core::{
 };
 
 use crate::customize::{
-    Flow, customize_row, editable, editable_device, keep_block_in_view, popup, popup_row,
-    with_part_menu,
+    Flow, Zone, add_chip, add_here, customize_row, device_spot, editable, editable_device,
+    keep_block_in_view, popup, popup_row, with_part_menu, with_zone_menu,
 };
 use crate::layout_switcher::{page_title, title_switcher};
-use crate::process_parts::editable_toolbar;
 use crate::theme::rgb;
+use crate::toolbar::{ButtonLook, ToolButton, editable_toolbar, part_icon, tool_button};
 use crate::{
     DIM, GraphUnit, MEMORY_COLOR, MUTED, ResourceHistories, ResourceItem, ResourceKey,
-    ResourceKind, SpikeApp, TEXT, build_resource_items, flat_action_button, flat_button,
-    format_bytes_per_sec, format_link_speed, format_rate_short, format_speed_ghz, format_uptime,
-    has_extra_adapters, line_graph, paint_canvas_rect,
+    ResourceKind, SpikeApp, TEXT, build_resource_items, flat_action_button, format_bytes_per_sec,
+    format_link_speed, format_rate_short, format_speed_ghz, format_uptime, has_extra_adapters,
+    line_graph, paint_canvas_rect,
 };
 
 /// A present device: how layouts know it, and what is drawn for it.
@@ -36,6 +36,8 @@ pub(crate) struct DeviceMenu {
     kind: DeviceKind,
     title: String,
     at: gpui::Point<gpui::Pixels>,
+    /// Where something added from this menu goes.
+    index: usize,
 }
 
 fn devices(system: &SystemSnapshot) -> Vec<Device> {
@@ -177,10 +179,11 @@ impl SpikeApp {
         let present = self.present_refs();
         let (label, id, kind) = (menu.title.clone(), menu.id.clone(), menu.kind);
         if whole_kind {
-            let label = format!("All {}", kind.plural());
-            self.quick_edit(&label, cx, |layouts| layouts.hide_kind(kind, &present));
+            let notice = format!("All {} hidden.", kind.plural());
+            self.quick_edit(&notice, cx, |layouts| layouts.hide_kind(kind, &present));
         } else {
-            self.quick_edit(&label, cx, |layouts| layouts.hide_device(&id, &present));
+            let notice = format!("{label} hidden.");
+            self.quick_edit(&notice, cx, |layouts| layouts.hide_device(&id, &present));
         }
     }
 }
@@ -194,6 +197,9 @@ pub(crate) fn device_menu(
     let menu = app.device_menu.clone()?;
     let several = !matches!(menu.kind, DeviceKind::Cpu | DeviceKind::Ram);
     let (one, all) = (menu.clone(), menu.clone());
+    let own = if several { 100.0 } else { 70.0 };
+    let room = viewport.height.as_f32() - own - 24.0;
+    let (add, add_height) = add_here(app, Zone::Devices, menu.index, false, room, cx);
     let content = div()
         .id("device-menu")
         .child(
@@ -217,8 +223,9 @@ pub(crate) fn device_menu(
                 )
                 .child(format!("Hide all {}", menu.kind.plural()))
         }))
+        .children(add)
         .child(customize_row(cx));
-    Some(popup(menu.at, 100.0, viewport, content, cx))
+    Some(popup(menu.at, own + add_height, viewport, content, cx))
 }
 
 fn unit_for_item(item: &ResourceItem) -> (GraphUnit, f64) {
@@ -824,16 +831,19 @@ fn device_entry(
     if app.customizing() {
         return div().child(editable_device(app, index, device, flow, body, cx).w_full());
     }
+    let spot = device_spot(app, index);
     let (id, kind) = (device.reference.id.clone(), device.reference.kind);
     let title = device.item.title.clone();
-    div().child(body).on_mouse_down(
+    div().relative().child(body).child(spot).on_mouse_down(
         MouseButton::Right,
         cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+            cx.stop_propagation();
             this.device_menu = Some(DeviceMenu {
                 id: id.clone(),
                 kind,
                 title: title.clone(),
                 at: event.position,
+                index: this.index_at(Zone::Devices, event.position),
             });
             cx.notify();
         }),
@@ -859,7 +869,7 @@ fn block(
             .child(body)
             .children(keep_block_in_view(app, spec))
     } else {
-        holder.child(body)
+        with_part_menu(app, spec.area, spec.id, holder.child(body), cx)
     }
 }
 
@@ -998,6 +1008,7 @@ fn small_graph(
 
 fn numbers(
     app: &SpikeApp,
+    kind: DeviceKind,
     system: &SystemSnapshot,
     item: &ResourceItem,
     parts: &[&'static PartSpec],
@@ -1034,6 +1045,7 @@ fn numbers(
                     .into_any_element()
             } else {
                 with_part_menu(
+                    app,
                     spec.area,
                     spec.id,
                     div().flex_1().min_w(px(0.0)).child(body),
@@ -1047,7 +1059,8 @@ fn numbers(
         }
         rows = rows.child(row);
     }
-    rows.into_any_element()
+    let chip = add_chip(app, Zone::Area(Area::Numbers(kind)), cx);
+    rows.children(chip).into_any_element()
 }
 
 /// Shown where everything has been hidden, with the way back.
@@ -1136,11 +1149,20 @@ fn device_page(
                         row = row.child(block(app, spec, Flow::Row, graph, cx).flex_1());
                     }
                 }
-                row.into_any_element()
+                row.children(add_chip(app, Zone::Area(Area::Graphs(kind)), cx))
+                    .into_any_element()
             }
             "numbers" => {
                 let parts = content.visible_for(Area::Numbers(kind), &scope);
-                numbers(app, system, item, &parts, if small { 2 } else { 3 }, cx)
+                numbers(
+                    app,
+                    kind,
+                    system,
+                    item,
+                    &parts,
+                    if small { 2 } else { 3 },
+                    cx,
+                )
             }
             _ => continue,
         };
@@ -1150,38 +1172,54 @@ fn device_page(
                 .w_full(),
         );
     }
-    page.into_any_element()
+    let zone = Zone::Area(Area::Sections(kind));
+    with_zone_menu(page.children(add_chip(app, zone, cx)), zone, cx).into_any_element()
 }
 
 fn toolbar_part(app: &SpikeApp, id: &str, cx: &mut Context<SpikeApp>) -> AnyElement {
     let page = app.performance();
+    let icon = part_icon(Area::PerformanceToolbar, id).unwrap_or_default();
+    let button = |id, label, on| ToolButton {
+        id,
+        icon,
+        label,
+        enabled: true,
+        look: ButtonLook::Toggle(on),
+    };
     match id {
-        "tab_view" => flat_button(
-            "perf-tab-view",
-            "Tab view",
-            !page.view_all,
+        "tab_view" => tool_button(
+            app,
+            button("perf-tab-view", "Tab view", !page.view_all),
             cx.listener(|this, _, _, cx| {
                 this.change_performance(cx, |page| page.view_all = false);
             }),
         ),
-        "view_all" => flat_button(
-            "perf-view-all",
-            "View all",
-            page.view_all,
+        "view_all" => tool_button(
+            app,
+            button("perf-view-all", "View all", page.view_all),
             cx.listener(|this, _, _, cx| {
                 this.change_performance(cx, |page| page.view_all = true);
             }),
         ),
-        "all_adapters" => flat_button(
-            "perf-show-all-adapters",
-            "Show all adapters",
-            page.show_all_adapters,
+        "all_adapters" => tool_button(
+            app,
+            button(
+                "perf-show-all-adapters",
+                "Show all adapters",
+                page.show_all_adapters,
+            ),
             cx.listener(|this, _, _, cx| this.toggle_all_adapters(cx)),
         ),
-        "pause" => flat_button(
-            "perf-pause",
-            if app.paused { "Resume" } else { "Pause" },
-            false,
+        "pause" => tool_button(
+            app,
+            ToolButton {
+                icon: if app.paused { "\u{E768}" } else { icon },
+                ..button(
+                    "perf-pause",
+                    if app.paused { "Resume" } else { "Pause" },
+                    false,
+                )
+            },
             cx.listener(|this, _, _, cx| {
                 this.paused = !this.paused;
                 cx.notify();
@@ -1217,14 +1255,15 @@ fn header(app: &SpikeApp, small: bool, cx: &mut Context<SpikeApp>) -> AnyElement
     let mut controls = div().flex().flex_row().items_center().gap_2();
     for id in ids {
         let part = toolbar_part(app, id, cx);
-        controls = controls.child(with_part_menu(area, id, div().child(part), cx));
+        controls = controls.child(with_part_menu(app, area, id, div().child(part), cx));
     }
     let state = if app.paused {
         "Paused — history frozen"
     } else {
         "Live system activity · 60-sample history"
     };
-    div()
+    let bar = div()
+        .id("perf-header")
         .flex()
         .flex_row()
         .items_center()
@@ -1243,8 +1282,8 @@ fn header(app: &SpikeApp, small: bool, cx: &mut Context<SpikeApp>) -> AnyElement
                 .child(title)
                 .child(div().text_xs().text_color(rgb(DIM)).child(state)),
         )
-        .child(controls)
-        .into_any_element()
+        .child(controls);
+    with_zone_menu(bar, Zone::Area(area), cx).into_any_element()
 }
 
 fn tiles(
@@ -1282,7 +1321,8 @@ fn tiles(
         }
         grid = grid.child(row);
     }
-    grid.into_any_element()
+    let grid = grid.children(add_chip(app, Zone::Devices, cx));
+    with_zone_menu(grid, Zone::Devices, cx).into_any_element()
 }
 
 pub(crate) fn performance_view(
@@ -1367,6 +1407,15 @@ pub(crate) fn performance_view(
                 .h_full()
         });
     }
+    let chip = add_chip(app, Zone::Devices, cx);
+    let list = list.children(chip.map(|chip| {
+        if stacked {
+            chip.mx_2().my_1()
+        } else {
+            chip.mx_2().my_auto()
+        }
+    }));
+    let list = with_zone_menu(list, Zone::Devices, cx);
     let detail = device_page(app, system, &open, small, cx);
     let body = div().flex().flex_1().min_w(px(0.0)).min_h(px(0.0));
     let body = match side {

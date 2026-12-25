@@ -7,10 +7,12 @@ use crate::performance_page::Device;
 use crate::process_table::text_tooltip;
 use flume::Sender;
 use gpui::{
-    AnyElement, AppContext, Context, DragMoveEvent, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollHandle,
-    StatefulInteractiveElement, Styled, Window, div, point, px,
+    AnyElement, AppContext, Bounds, Context, DragMoveEvent, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollHandle,
+    StatefulInteractiveElement, Styled, Window, canvas, div, point, px,
 };
+use std::cell::RefCell;
+use std::rc::Rc;
 use tm_core::{
     AppCommand, Area, DeviceKind, DeviceRef, EditHistory, GraphSize, LayoutContent, LayoutError,
     LayoutSet, ListSide, Page, PartSpec, PerformanceSetup, Scope, Side, TabBar, TabStyle, catalog,
@@ -25,6 +27,8 @@ use crate::{DIM, MUTED, ModalState, SpikeApp, TEXT, View, accent_button, flat_ac
 
 const DROP_LINE: u32 = 0x4c9be8;
 const PANEL_WIDTH: f32 = 240.0;
+/// Width of the + over a table header.
+const ADD_CHIP_ROOM: f32 = 40.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GateError {
@@ -126,6 +130,8 @@ struct Place {
     scope: Scope,
     /// Devices shown on Performance.
     devices: usize,
+    /// Whether any device is hidden.
+    more_devices: bool,
 }
 
 /// Areas that can be edited on a page, in the order Tab visits them, with the
@@ -169,7 +175,78 @@ fn page_menu(page: Option<Page>) -> Option<Area> {
     }
 }
 
-/// Something + Add can bring back.
+/// Where parts can be added: one area of the app, or the device list. The
+/// extras around the tabs are added with the tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Zone {
+    Area(Area),
+    Devices,
+}
+
+impl Zone {
+    fn of(area: Area) -> Self {
+        Self::Area(if area == Area::Bar { Area::Tabs } else { area })
+    }
+
+    /// Ends the sentence "Add to ...".
+    fn name(self) -> &'static str {
+        match self {
+            Self::Devices => "the device list",
+            Self::Area(Area::Tabs | Area::Bar) => "the tabs",
+            Self::Area(Area::Columns | Area::DetailsColumns | Area::ServicesColumns) => {
+                "the columns"
+            }
+            Self::Area(Area::Menu | Area::DetailsMenu) => "the menu",
+            Self::Area(Area::Sections(_)) => "this page",
+            Self::Area(Area::Graphs(_)) => "the graphs",
+            Self::Area(Area::Numbers(_)) => "the numbers",
+            Self::Area(_) => "the toolbar",
+        }
+    }
+
+    /// Stable number for element IDs.
+    fn key(self) -> usize {
+        match self {
+            Self::Devices => Area::ALL.len(),
+            Self::Area(area) => Area::ALL
+                .iter()
+                .position(|other| *other == area)
+                .unwrap_or_default(),
+        }
+    }
+}
+
+/// Position among a zone's parts for a pointer, from where each part was last
+/// drawn. Parts may be in a row, in several rows, or stacked.
+fn insert_index(spots: &[Option<Bounds<Pixels>>], at: Point<Pixels>) -> usize {
+    let drawn = || spots.iter().flatten();
+    let distance = |spot: &Bounds<Pixels>| {
+        let above = (spot.top() - at.y).as_f32();
+        let below = (at.y - spot.bottom()).as_f32();
+        above.max(below).max(0.0)
+    };
+    let Some(nearest) = drawn().min_by(|a, b| distance(a).total_cmp(&distance(b))) else {
+        return spots.len();
+    };
+    let stacked = drawn().count() > 1
+        && drawn().all(|spot| (spot.center().x - nearest.center().x).as_f32().abs() < 1.0);
+    let before = |spot: &Bounds<Pixels>| {
+        let center = spot.center();
+        if stacked {
+            center.y < at.y
+        } else if center.y >= nearest.top() && center.y <= nearest.bottom() {
+            center.x < at.x
+        } else {
+            center.y < nearest.top()
+        }
+    };
+    spots
+        .iter()
+        .rposition(|spot| spot.as_ref().is_some_and(before))
+        .map_or(0, |index| index + 1)
+}
+
+/// Something that can be added.
 #[derive(Debug, Clone, PartialEq)]
 enum Addable {
     Part(&'static PartSpec),
@@ -188,17 +265,21 @@ impl Addable {
     }
 }
 
-/// Hidden parts of the open page, grouped for the + Add panel. Empty groups
-/// are left out, and the tabs and their extras come last.
-fn addable_parts(content: &LayoutContent, place: &Place) -> Vec<(&'static str, Vec<Addable>)> {
-    let mut areas = page_areas(place);
-    areas.rotate_left(2);
-    areas
+/// Hidden parts that belong in a zone of the open page, by heading. Empty
+/// groups are left out, and so is what the window has no room for.
+fn addable_parts(
+    content: &LayoutContent,
+    place: &Place,
+    zone: Zone,
+) -> Vec<(&'static str, Vec<Addable>)> {
+    page_areas(place)
         .into_iter()
+        .filter(|(_, area)| Zone::of(*area) == zone)
         .map(|(title, area)| {
             let parts = catalog()
                 .iter()
                 .filter(|part| part.area == area && !content.shows_for(area, part.id, &place.scope))
+                .filter(|part| area != Area::Bar || place.shape.has_room_for(part.id))
                 .map(Addable::Part)
                 .collect::<Vec<_>>();
             (title, parts)
@@ -219,9 +300,8 @@ fn addable_devices(setup: &PerformanceSetup, present: Vec<(DeviceRef, String)>) 
 
 /// What the keyboard is on: a control in the Customize bar, or a part.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Focus {
+pub(crate) enum Focus {
     Name,
-    Add,
     Side,
     Style,
     ListSide,
@@ -232,6 +312,8 @@ enum Focus {
     Delete,
     Done,
     Part(Area, &'static str),
+    /// The + at the end of a zone.
+    AddTo(Zone),
     /// A device on Performance, by its position among the shown ones.
     Device(usize),
 }
@@ -305,7 +387,6 @@ fn focus_order(set: &LayoutSet, place: &Place, can_undo: bool) -> Vec<Focus> {
     let on_performance = place.page == Some(Page::Performance);
     let controls = [
         Some(Focus::Name),
-        Some(Focus::Add),
         Some(Focus::Side),
         Some(Focus::Style),
         on_performance.then_some(Focus::ListSide),
@@ -319,16 +400,35 @@ fn focus_order(set: &LayoutSet, place: &Place, can_undo: bool) -> Vec<Focus> {
         (set.layouts().len() > 1).then_some(Focus::Delete),
         Some(Focus::Done),
     ];
-    let parts = part_order(&set.active().content, place)
-        .into_iter()
-        .map(|(area, id)| Focus::Part(area, id));
-    let devices = (0..place.devices).map(Focus::Device);
-    controls
-        .into_iter()
-        .flatten()
-        .chain(parts)
-        .chain(devices)
-        .collect()
+    let content = &set.active().content;
+    let parts = part_order(content, place);
+    let mut order: Vec<Focus> = controls.into_iter().flatten().collect();
+    for (_, area) in page_areas(place) {
+        let of_area = parts.iter().filter(|(other, _)| *other == area);
+        order.extend(of_area.map(|(area, id)| Focus::Part(*area, id)));
+        // The tabs and their extras share one +, after both.
+        if area != Area::Tabs && has_add_chip(content, place, Zone::of(area)) {
+            order.push(Focus::AddTo(Zone::of(area)));
+        }
+    }
+    order.extend((0..place.devices).map(Focus::Device));
+    if has_add_chip(content, place, Zone::Devices) {
+        order.push(Focus::AddTo(Zone::Devices));
+    }
+    order
+}
+
+/// Whether a zone is on screen and has something hidden to add.
+fn has_add_chip(content: &LayoutContent, place: &Place, zone: Zone) -> bool {
+    let section = match zone {
+        Zone::Devices => return place.more_devices,
+        Zone::Area(Area::Graphs(kind)) => Some((kind, "extra_graphs")),
+        Zone::Area(Area::Numbers(kind)) => Some((kind, "numbers")),
+        Zone::Area(_) => None,
+    };
+    let on_screen =
+        section.is_none_or(|(kind, id)| content.shows_for(Area::Sections(kind), id, &place.scope));
+    on_screen && !addable_parts(content, place, zone).is_empty()
 }
 
 /// Next or previous stop, wrapping around. Starts over when the current one is
@@ -382,11 +482,12 @@ pub(crate) struct CustomizeState {
     focus: Option<Focus>,
     /// Scroll to what the keyboard is on in the next frame.
     reveal: RevealRequest,
-    /// Highlighted row in the + Add panel, when it is used from the keyboard.
+    /// Highlighted row in the list of things to add, when it is used from the
+    /// keyboard.
     add_row: Option<usize>,
     name: Option<NameEdit>,
-    /// Where the + Add panel is open.
-    add_at: Option<Point<Pixels>>,
+    /// The open list of things to add.
+    add: Option<AddPanel>,
     /// Where the editable process menu is open.
     menu_at: Option<Point<Pixels>>,
     drop: Option<DropTarget>,
@@ -396,12 +497,24 @@ pub(crate) struct CustomizeState {
     only: Option<String>,
 }
 
-/// Right-click menu for a part outside Customize mode.
+/// Where each part was drawn in the current frame.
+pub(crate) type Spots = Rc<RefCell<Vec<(Focus, Bounds<Pixels>)>>>;
+
+/// List opened from the + of a zone. It adds at the end.
+#[derive(Clone, Copy)]
+struct AddPanel {
+    zone: Zone,
+    at: Point<Pixels>,
+}
+
+/// Right-click menu of a part, or of the space around the parts of a zone.
 #[derive(Clone, Copy)]
 pub(crate) struct PartMenu {
-    area: Area,
-    id: &'static str,
+    zone: Zone,
+    part: Option<(Area, &'static str)>,
     at: Point<Pixels>,
+    /// Where something added from this menu goes.
+    index: usize,
 }
 
 /// A part being dragged.
@@ -492,6 +605,7 @@ impl SpikeApp {
         let scope = open.as_ref().map_or(Scope::Shared, |device| {
             self.device_scope(&device.reference.id)
         });
+        let more_devices = on_performance && !self.addable_devices().is_empty();
         Place {
             page,
             shape: self.bar_shape,
@@ -502,6 +616,7 @@ impl SpikeApp {
             } else {
                 0
             },
+            more_devices,
         }
     }
 
@@ -558,30 +673,71 @@ impl SpikeApp {
         });
     }
 
-    /// Hidden parts and devices for the + Add panel.
-    fn addable(&self) -> Vec<(&'static str, Vec<Addable>)> {
-        let place = self.place();
-        let mut groups = addable_parts(&self.layouts.active().content, &place);
-        if place.page == Some(Page::Performance) {
-            let present = self
-                .present_devices()
-                .into_iter()
-                .map(|device| {
-                    let item = device.item;
-                    let title = if item.detail.is_empty() {
-                        item.title
-                    } else {
-                        format!("{} · {}", item.title, item.detail)
-                    };
-                    (device.reference, title)
-                })
-                .collect();
-            let devices = addable_devices(self.performance(), present);
-            if !devices.is_empty() {
-                groups.insert(0, ("Devices", devices));
-            }
+    fn addable_devices(&self) -> Vec<Addable> {
+        let present = self
+            .present_devices()
+            .into_iter()
+            .map(|device| {
+                let item = device.item;
+                let title = if item.detail.is_empty() {
+                    item.title
+                } else {
+                    format!("{} · {}", item.title, item.detail)
+                };
+                (device.reference, title)
+            })
+            .collect();
+        addable_devices(self.performance(), present)
+    }
+
+    /// What can be added to a zone, by heading.
+    fn addable(&self, zone: Zone) -> Vec<(&'static str, Vec<Addable>)> {
+        if zone == Zone::Devices {
+            let devices = self.addable_devices();
+            return if devices.is_empty() {
+                Vec::new()
+            } else {
+                vec![("Devices", devices)]
+            };
         }
-        groups
+        addable_parts(&self.layouts.active().content, &self.place(), zone)
+    }
+
+    /// Whether the + of a zone is shown.
+    fn shows_add_chip(&self, zone: Zone) -> bool {
+        self.customizing() && has_add_chip(&self.layouts.active().content, &self.place(), zone)
+    }
+
+    /// Room to leave after the last column for the + over the header.
+    pub(crate) fn add_chip_room(&self, zone: Zone) -> f32 {
+        if self.shows_add_chip(zone) {
+            ADD_CHIP_ROOM
+        } else {
+            0.0
+        }
+    }
+
+    /// Where a pointer falls among the parts of a zone.
+    pub(crate) fn index_at(&self, zone: Zone, at: Point<Pixels>) -> usize {
+        let spots = self.spots.borrow();
+        let find = |focus: Focus| {
+            let found = spots.iter().find(|(other, _)| *other == focus);
+            found.map(|(_, bounds)| *bounds)
+        };
+        let bounds: Vec<_> = match zone {
+            Zone::Devices => (0..self.shown_devices().len())
+                .map(|index| find(Focus::Device(index)))
+                .collect(),
+            Zone::Area(area) => self
+                .layouts
+                .active()
+                .content
+                .visible_for(area, &self.place().scope)
+                .iter()
+                .map(|part| find(Focus::Part(area, part.id)))
+                .collect(),
+        };
+        insert_index(&bounds, at)
     }
 
     fn remove_device(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -716,13 +872,14 @@ impl SpikeApp {
         self.part_menu = None;
         let scope = self.place().scope;
         let label = part(area, id).map_or("Part", |part| part.label);
-        self.quick_edit(label, cx, |layouts| layouts.hide_in(&scope, area, id));
+        let notice = format!("{label} hidden.");
+        self.quick_edit(&notice, cx, |layouts| layouts.hide_in(&scope, area, id));
     }
 
-    /// Hide something outside Customize mode, offering Undo in a notice.
+    /// Change the layout outside Customize mode, offering Undo in a notice.
     pub(crate) fn quick_edit(
         &mut self,
-        label: &str,
+        notice: &str,
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut LayoutSet) -> Result<(), LayoutError>,
     ) {
@@ -731,7 +888,7 @@ impl SpikeApp {
             Ok(()) => {
                 self.after_layout_change();
                 self.persist_preferences(cx);
-                self.show_notice(true, &format!("{label} hidden."), cx);
+                self.show_notice(true, notice, cx);
                 self.notice_undo = Some(QuickUndo::new(before, &self.layouts));
             }
             Err(error) => self.show_notice(false, &error.to_string(), cx),
@@ -760,11 +917,24 @@ impl SpikeApp {
         event: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
+        self.open_zone_menu(Zone::of(area), Some((area, id)), event.position, cx);
+    }
+
+    fn open_zone_menu(
+        &mut self,
+        zone: Zone,
+        part: Option<(Area, &'static str)>,
+        at: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_name(cx);
         self.close_popups();
+        self.part_scrolls.add_panel.set_offset(Point::default());
         self.part_menu = Some(PartMenu {
-            area,
-            id,
-            at: event.position,
+            zone,
+            part,
+            at,
+            index: self.index_at(zone, at),
         });
         cx.notify();
     }
@@ -772,31 +942,43 @@ impl SpikeApp {
     pub(crate) fn open_editable_menu(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
         self.commit_name(cx);
         if let Some(state) = &mut self.customize {
-            state.add_at = None;
+            state.add = None;
             state.menu_at = Some(at);
         }
         cx.notify();
     }
 
-    /// Open + Add at its first row, wherever it was scrolled to before.
-    fn open_add_panel(&mut self, at: Point<Pixels>) {
+    /// List what can be added to a zone, from its first row wherever it was
+    /// scrolled to before. An open process menu comes back afterwards.
+    fn open_add_panel(&mut self, zone: Zone, at: Point<Pixels>) {
         self.part_scrolls.add_panel.set_offset(Point::default());
         if let Some(state) = &mut self.customize {
-            state.menu_at = None;
-            state.add_at = Some(at);
+            state.add = Some(AddPanel { zone, at });
         }
     }
 
-    fn close_layer(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(state) = &mut self.customize else {
-            return false;
-        };
-        let was_open = state.add_at.take().is_some()
-            | state.menu_at.take().is_some()
-            | state.name.take().is_some();
-        state.add_row = None;
+    /// Close whatever is on top: a menu, the list of things to add, the
+    /// process menu under it, or the name being typed.
+    fn close_layer(&mut self, cx: &mut Context<Self>) {
         cx.notify();
-        was_open
+        let had_menu = self.popup_open();
+        self.part_menu = None;
+        self.bar_menu = None;
+        self.device_menu = None;
+        if had_menu {
+            return;
+        }
+        let Some(state) = &mut self.customize else {
+            return;
+        };
+        state.add_row = None;
+        if state.add.take().is_none() && state.menu_at.take().is_none() {
+            state.name = None;
+        }
+    }
+
+    fn popup_open(&self) -> bool {
+        self.part_menu.is_some() || self.bar_menu.is_some() || self.device_menu.is_some()
     }
 
     /// Every key press while customizing. Nothing here reaches the normal
@@ -808,8 +990,8 @@ impl SpikeApp {
         let modifiers = event.keystroke.modifiers;
         let context = KeyContext {
             editing_name: state.name.is_some(),
-            add_open: state.add_at.is_some(),
-            layer_open: state.add_at.is_some() || state.menu_at.is_some(),
+            add_open: state.add.is_some() && !self.popup_open(),
+            layer_open: state.add.is_some() || state.menu_at.is_some() || self.popup_open(),
         };
         let action = customize_key(
             event.keystroke.key.as_str(),
@@ -839,15 +1021,16 @@ impl SpikeApp {
             CustomizeKey::Activate => self.activate_focused(cx),
             CustomizeKey::Ignore => {}
         }
-        if let Some(state) = &self.customize {
-            state.reveal.set(matches!(
-                action,
-                CustomizeKey::Next
-                    | CustomizeKey::Previous
-                    | CustomizeKey::MoveBack
-                    | CustomizeKey::MoveForward
-                    | CustomizeKey::Remove
-            ));
+        let moved = matches!(
+            action,
+            CustomizeKey::Next
+                | CustomizeKey::Previous
+                | CustomizeKey::MoveBack
+                | CustomizeKey::MoveForward
+                | CustomizeKey::Remove
+        );
+        if let Some(state) = self.customize.as_ref().filter(|_| moved) {
+            state.reveal.set(true);
         }
         cx.notify();
     }
@@ -889,12 +1072,24 @@ impl SpikeApp {
         let next = step_focus(&order, state.focus, forward);
         state.focus = Some(next);
         // Menu items are only on screen while the process menu is open.
-        let on_menu = matches!(next, Focus::Part(area, _) if Some(area) == page_menu(place.page));
+        let menu = page_menu(place.page);
+        let on_menu = match next {
+            Focus::Part(area, _) | Focus::AddTo(Zone::Area(area)) => Some(area) == menu,
+            _ => false,
+        };
         state.menu_at = on_menu.then(|| state.menu_at.unwrap_or(point(px(420.0), px(220.0))));
     }
 
     fn step_add_row(&mut self, forward: bool) {
-        let count: usize = self.addable().iter().map(|(_, parts)| parts.len()).sum();
+        let Some(zone) = self
+            .customize
+            .as_ref()
+            .and_then(|state| Some(state.add?.zone))
+        else {
+            return;
+        };
+        let groups = self.addable(zone);
+        let count: usize = groups.iter().map(|(_, parts)| parts.len()).sum();
         let Some(state) = &mut self.customize else {
             return;
         };
@@ -983,16 +1178,16 @@ impl SpikeApp {
         let Some(state) = &mut self.customize else {
             return;
         };
-        if state.add_at.is_some() {
+        if let Some(panel) = state.add {
             let row = state.add_row;
             let chosen = row.and_then(|row| {
-                self.addable()
+                self.addable(panel.zone)
                     .into_iter()
                     .flat_map(|(_, parts)| parts)
                     .nth(row)
             });
             if let Some(chosen) = chosen {
-                self.add(chosen, cx);
+                self.add(chosen, None, cx);
             }
             return;
         }
@@ -1000,8 +1195,12 @@ impl SpikeApp {
             Some(Focus::Name) => {
                 state.name = Some(NameEdit::selected(&self.layouts.active().name));
             }
-            Some(Focus::Add) => {
-                self.open_add_panel(point(px(320.0), px(40.0)));
+            Some(focus @ Focus::AddTo(zone)) => {
+                let spots = self.spots.borrow();
+                let chip = spots.iter().find(|(other, _)| *other == focus);
+                let at = chip.map_or(point(px(320.0), px(40.0)), |(_, chip)| chip.bottom_left());
+                drop(spots);
+                self.open_add_panel(zone, at);
                 if let Some(state) = &mut self.customize {
                     state.add_row = Some(0);
                 }
@@ -1036,10 +1235,6 @@ impl SpikeApp {
         self.set_tab_bar(TabBar { style, ..bar }, cx);
     }
 
-    pub(crate) fn part_menu_open(&self) -> bool {
-        self.part_menu.is_some()
-    }
-
     fn reset_customized(&mut self, cx: &mut Context<Self>) {
         self.edit_layout(cx, |layouts| {
             layouts.reset_active();
@@ -1047,19 +1242,62 @@ impl SpikeApp {
         });
     }
 
-    fn add(&mut self, chosen: Addable, cx: &mut Context<Self>) {
+    /// Add something at a position of its zone, or at the end. An undo step
+    /// while customizing, and a notice with Undo otherwise.
+    fn add(&mut self, chosen: Addable, index: Option<usize>, cx: &mut Context<Self>) {
         let scope = self.place().scope;
-        self.edit_layout(cx, |layouts| {
-            match &chosen {
-                Addable::Part(part) => layouts.show_in(&scope, part.area, part.id),
-                Addable::Device(device, _) => layouts.show_device(device),
-                Addable::Kind(kind) => layouts.show_kind(*kind),
-            }
+        let present = self.present_refs();
+        self.close_popups();
+        let change = |layouts: &mut LayoutSet| {
+            put(layouts, &chosen, &scope, index, &present);
             Ok(())
-        });
-        if let (Addable::Part(part), Some(state)) = (&chosen, &mut self.customize) {
-            state.focus = Some(Focus::Part(part.area, part.id));
+        };
+        if !self.customizing() {
+            let notice = format!("{} added.", chosen.label());
+            self.quick_edit(&notice, cx, change);
+            return;
         }
+        self.edit_layout(cx, change);
+        let focus = match &chosen {
+            Addable::Part(part) => Some(Focus::Part(part.area, part.id)),
+            Addable::Device(device, _) => self
+                .shown_devices()
+                .iter()
+                .position(|shown| shown.reference.id == device.id)
+                .map(Focus::Device),
+            Addable::Kind(_) => None,
+        };
+        if let Some(state) = &mut self.customize {
+            state.add = None;
+            state.add_row = None;
+            state.focus = focus;
+            state.reveal.set(focus.is_some());
+        }
+    }
+}
+
+/// Show something hidden, at a position of its zone or at the end.
+fn put(
+    layouts: &mut LayoutSet,
+    chosen: &Addable,
+    scope: &Scope,
+    index: Option<usize>,
+    present: &[DeviceRef],
+) {
+    match chosen {
+        Addable::Part(part) => {
+            layouts.show_in(scope, part.area, part.id);
+            if let Some(index) = index {
+                layouts.move_part_in(scope, part.area, part.id, index);
+            }
+        }
+        Addable::Device(device, _) => {
+            layouts.show_device(device);
+            if let Some(index) = index {
+                layouts.move_device(&device.id, index, present);
+            }
+        }
+        Addable::Kind(kind) => layouts.show_kind(*kind),
     }
 }
 
@@ -1132,16 +1370,24 @@ fn focus_ring(state: &CustomizeState, focus: Focus, control: AnyElement) -> gpui
 /// The scrolling area a part or device is in, if it is in one.
 fn scroll_around(app: &SpikeApp, focus: Focus) -> Option<&ScrollHandle> {
     let scrolls = &app.part_scrolls;
-    match focus {
-        Focus::Device(_) if app.performance().view_all => Some(&scrolls.tiles),
-        Focus::Device(_) => Some(&scrolls.devices),
-        Focus::Part(Area::Tabs, _) => Some(&scrolls.tabs),
-        Focus::Part(Area::Columns, _) => Some(&app.process_h_scroll),
-        Focus::Part(Area::DetailsColumns, _) => Some(&app.details_h_scroll),
-        Focus::Part(Area::ServicesColumns, _) => Some(&app.services_h_scroll),
-        Focus::Part(Area::Sections(_) | Area::Graphs(_) | Area::Numbers(_), _) => {
-            Some(&scrolls.device_page)
+    let area = match focus {
+        Focus::Device(_) | Focus::AddTo(Zone::Devices) if app.performance().view_all => {
+            return Some(&scrolls.tiles);
         }
+        Focus::Device(_) | Focus::AddTo(Zone::Devices) => return Some(&scrolls.devices),
+        // The + of the columns stays put over the header.
+        Focus::AddTo(Zone::Area(Area::Columns | Area::DetailsColumns | Area::ServicesColumns)) => {
+            return None;
+        }
+        Focus::Part(area, _) | Focus::AddTo(Zone::Area(area)) => area,
+        _ => return None,
+    };
+    match area {
+        Area::Tabs => Some(&scrolls.tabs),
+        Area::Columns => Some(&app.process_h_scroll),
+        Area::DetailsColumns => Some(&app.details_h_scroll),
+        Area::ServicesColumns => Some(&app.services_h_scroll),
+        Area::Sections(_) | Area::Graphs(_) | Area::Numbers(_) => Some(&scrolls.device_page),
         _ => None,
     }
 }
@@ -1154,6 +1400,25 @@ fn keep_in_view(app: &SpikeApp, focus: Focus) -> Option<AnyElement> {
         return None;
     }
     Some(reveal_marker(&state.reveal, scroll_around(app, focus)?))
+}
+
+/// Remembers where a part is drawn, so a right-click can add right there. Its
+/// parent must be positioned.
+fn spot(app: &SpikeApp, focus: Focus) -> AnyElement {
+    let spots = app.spots.clone();
+    canvas(
+        move |bounds, _, _| spots.borrow_mut().push((focus, bounds)),
+        |_, (), _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+    .into_any_element()
+}
+
+pub(crate) fn part_spot(app: &SpikeApp, spec: &PartSpec) -> AnyElement {
+    spot(app, Focus::Part(spec.area, spec.id))
 }
 
 /// The same for a part whose block is larger than its editable strip.
@@ -1284,6 +1549,88 @@ pub(crate) fn editable(
                 .then(|| keep_in_view(app, Focus::Part(area, id)))
                 .flatten(),
         )
+        .child(part_spot(app, spec))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.open_part_menu(area, id, event, cx);
+            }),
+        )
+}
+
+/// The + at the end of a zone, while customizing and something is hidden.
+pub(crate) fn add_chip(
+    app: &SpikeApp,
+    zone: Zone,
+    cx: &mut Context<SpikeApp>,
+) -> Option<gpui::Stateful<gpui::Div>> {
+    if !app.shows_add_chip(zone) {
+        return None;
+    }
+    let focus = Focus::AddTo(zone);
+    let state = app.customize.as_ref()?;
+    let focused = state.focus == Some(focus);
+    let label = format!("Add to {}", zone.name());
+    // Out of the way once the list is open.
+    let tooltip = state.add.is_none().then(|| label.clone());
+    let mut chip = div()
+        .id(("add-chip", zone.key()))
+        .relative()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .h(px(26.0))
+        .min_w(px(28.0))
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(if focused { 0xdbeafe } else { 0x3f6f9f }))
+        .bg(rgb(0x2f6fb0))
+        .text_color(rgb(0xffffff))
+        .cursor_pointer()
+        .aria_label(label)
+        .hover(|s| s.bg(rgb(0x3b82c4)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.commit_name(cx);
+                this.open_add_panel(zone, event.position);
+                cx.notify();
+            }),
+        )
+        .child("+")
+        .children(keep_in_view(app, focus))
+        .child(spot(app, focus));
+    if let Some(tooltip) = tooltip {
+        chip = chip.tooltip(text_tooltip(tooltip));
+    }
+    Some(chip)
+}
+
+/// The + over the right end of a table header, which scrolls under it.
+pub(crate) fn header_add_chip(
+    app: &SpikeApp,
+    area: Area,
+    height: f32,
+    cx: &mut Context<SpikeApp>,
+) -> Option<AnyElement> {
+    let chip = add_chip(app, Zone::Area(area), cx)?;
+    Some(
+        div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(px(ADD_CHIP_ROOM))
+            .h(px(height - 1.0))
+            .bg(rgb(crate::HEADER_BG))
+            .child(chip)
+            .into_any_element(),
+    )
 }
 
 /// Bar above the page while customizing.
@@ -1350,20 +1697,6 @@ pub(crate) fn customize_bar(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> Optio
                 )
                 .child(name),
         )
-        .child(focus_ring(
-            state,
-            Focus::Add,
-            flat_action_button(
-                "customize-add",
-                "+ Add",
-                true,
-                cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                    this.commit_name(cx);
-                    this.open_add_panel(event.position);
-                    cx.notify();
-                }),
-            ),
-        ))
         .child(focus_ring(
             state,
             Focus::Side,
@@ -1514,8 +1847,8 @@ fn performance_controls(
     Some(row.into_any_element())
 }
 
-/// Popups that belong to customizing: + Add, the editable process menu, and
-/// the right-click menu for hiding a part.
+/// Popups that belong to customizing: things to add, the editable process
+/// menu, and the right-click menu of a part or zone.
 pub(crate) fn customize_popups(
     app: &SpikeApp,
     viewport: gpui::Size<Pixels>,
@@ -1525,8 +1858,8 @@ pub(crate) fn customize_popups(
         return Some(part_menu(app, menu, viewport, cx));
     }
     let state = app.customize.as_ref()?;
-    if let Some(at) = state.add_at {
-        return Some(add_panel(app, at, viewport, cx));
+    if let Some(panel) = state.add {
+        return Some(add_panel(app, panel, viewport, cx));
     }
     let at = state.menu_at?;
     Some(editable_menu(app, at, viewport, cx))
@@ -1550,13 +1883,7 @@ pub(crate) fn popup(
         .occlude()
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                this.part_menu = None;
-                this.bar_menu = None;
-                this.device_menu = None;
-                this.close_layer(cx);
-                cx.notify();
-            }),
+            cx.listener(|this, _, _, cx| this.close_layer(cx)),
         )
         .child(
             content
@@ -1598,18 +1925,34 @@ fn part_menu(
     viewport: gpui::Size<Pixels>,
     cx: &mut Context<SpikeApp>,
 ) -> AnyElement {
-    let PartMenu { area, id, at } = menu;
-    let label = part(area, id).map_or("", |part| part.label);
-    let hide = app.layouts.active().content.shows(area, id).then(|| {
-        popup_row("part-menu-hide")
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| this.quick_hide(area, id, cx)),
-            )
-            .child(format!("Hide {label}"))
-    });
-    let on_bar = matches!(area, Area::Tabs | Area::Bar);
-    let position = on_bar.then(|| {
+    let PartMenu {
+        zone,
+        part: clicked,
+        at,
+        index,
+    } = menu;
+    let customizing = app.customizing();
+    let scope = app.place().scope;
+    let content = &app.layouts.active().content;
+    let hide = clicked
+        .filter(|(area, id)| content.shows_for(*area, id, &scope))
+        .map(|(area, id)| {
+            let label = part(area, id).map_or("", |part| part.label);
+            popup_row("part-menu-hide")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        if this.customizing() {
+                            this.part_menu = None;
+                            this.remove_part(area, id, cx);
+                        } else {
+                            this.quick_hide(area, id, cx);
+                        }
+                    }),
+                )
+                .child(format!("Hide {label}"))
+        });
+    let position = (zone == Zone::Area(Area::Tabs)).then(|| {
         popup_row("part-menu-position")
             .on_mouse_down(
                 MouseButton::Left,
@@ -1622,12 +1965,47 @@ fn part_menu(
             )
             .child("Tabs position…")
     });
+    let customize = (!customizing).then(|| customize_row(cx));
+    let rows = [hide.is_some(), position.is_some(), customize.is_some()]
+        .into_iter()
+        .filter(|shown| *shown)
+        .count();
+    let own = rows as f32 * 30.0 + 10.0;
+    let room = viewport.height.as_f32() - own - 24.0;
+    let (list, list_height) = add_here(app, zone, index, hide.is_none(), room, cx);
     let content = div()
         .id("part-menu")
         .children(hide)
+        .children(list)
         .children(position)
-        .child(customize_row(cx));
-    popup(at, if on_bar { 100.0 } else { 70.0 }, viewport, content, cx)
+        .children(customize);
+    popup(at, own + list_height, viewport, content, cx)
+}
+
+/// "Add here" for a right-click menu, with its height, or nothing when all of
+/// the zone is shown. `first` when the menu has nothing above it.
+pub(crate) fn add_here(
+    app: &SpikeApp,
+    zone: Zone,
+    index: usize,
+    first: bool,
+    room: f32,
+    cx: &mut Context<SpikeApp>,
+) -> (Option<AnyElement>, f32) {
+    let groups = app.addable(zone);
+    if groups.is_empty() {
+        return (None, 0.0);
+    }
+    let (list, height) = add_list(app, groups, Some(index), None, room - 9.0, cx);
+    let line = || div().h(px(1.0)).w_full().flex_shrink_0().bg(rgb(0x3a3a3a));
+    let element = div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .children((!first).then(|| line().mt_1()))
+        .child(list)
+        .child(line().mb_1());
+    (Some(element.into_any_element()), height + 10.0)
 }
 
 /// The "Customize..." entry shared by every menu.
@@ -1644,41 +2022,54 @@ pub(crate) fn customize_row(cx: &mut Context<SpikeApp>) -> AnyElement {
 
 fn add_panel(
     app: &SpikeApp,
-    at: Point<Pixels>,
+    panel: AddPanel,
     viewport: gpui::Size<Pixels>,
     cx: &mut Context<SpikeApp>,
 ) -> AnyElement {
+    let highlighted = app.customize.as_ref().and_then(|state| state.add_row);
+    let room = viewport.height.as_f32() - 90.0;
+    let groups = app.addable(panel.zone);
+    let (list, height) = add_list(app, groups, None, highlighted, room, cx);
+    let content = div().id("customize-add-panel").child(list);
+    popup(panel.at, height + 10.0, viewport, content, cx)
+}
+
+/// Rows that add something at `index`, or at the end, and their height.
+fn add_list(
+    app: &SpikeApp,
+    groups: Vec<(&'static str, Vec<Addable>)>,
+    index: Option<usize>,
+    highlighted: Option<usize>,
+    room: f32,
+    cx: &mut Context<SpikeApp>,
+) -> (AnyElement, f32) {
     let state = app.customize.as_ref();
-    let highlighted = state.and_then(|state| state.add_row);
-    let mut row = 0;
     let new_parts = app.layouts.new_parts();
-    let groups = app.addable();
-    let rows: usize = groups.iter().map(|(_, parts)| parts.len() + 1).sum();
-    let height = (rows.max(1) as f32 * 30.0 + 10.0).min(viewport.height.as_f32() - 90.0);
-    let mut content = div()
-        .id("customize-add-panel")
-        .max_h(px(height))
+    let rows: usize = groups.iter().map(|(_, parts)| parts.len()).sum();
+    let height = (rows as f32 * 30.0 + groups.len() as f32 * 28.0).min(room.max(90.0));
+    let several = groups.len() > 1;
+    let mut list = div()
+        .id("add-list")
+        .flex()
+        .flex_col()
+        .h(px(height))
         .track_scroll(&app.part_scrolls.add_panel)
         .overflow_y_scroll();
-    if groups.is_empty() {
-        content = content.child(
-            div()
-                .px_3()
-                .py_1()
-                .text_color(rgb(DIM))
-                .child("Everything is already shown."),
-        );
-    }
+    let mut row = 0;
     for (title, parts) in groups {
-        content = content.child(
+        let heading = match index {
+            Some(_) if !several => "Add here".to_string(),
+            _ => format!("Add: {title}"),
+        };
+        list = list.child(
             div()
                 .flex_shrink_0()
+                .h(px(28.0))
                 .px_3()
                 .pt_2()
-                .pb_1()
                 .text_xs()
                 .text_color(rgb(MUTED))
-                .child(title),
+                .child(heading),
         );
         for choice in parts {
             let new = matches!(&choice, Addable::Part(spec) if new_parts.contains(spec));
@@ -1692,14 +2083,14 @@ fn add_panel(
                 Addable::Part(spec) => spec.about.to_string(),
                 Addable::Device(..) | Addable::Kind(_) => label.clone(),
             };
-            content = content.child(
+            list = list.child(
                 popup_row(("add-row", row))
                     .relative()
                     .bg(rgb(background))
                     .tooltip(text_tooltip(about))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| this.add(choice.clone(), cx)),
+                        cx.listener(move |this, _, _, cx| this.add(choice.clone(), index, cx)),
                     )
                     .child(div().min_w(px(0.0)).truncate().child(label))
                     .children(new.then(|| div().text_xs().text_color(rgb(0x4c9be8)).child("New")))
@@ -1712,7 +2103,7 @@ fn add_panel(
             row += 1;
         }
     }
-    popup(at, height, viewport, content, cx)
+    (list.into_any_element(), height)
 }
 
 fn editable_menu(
@@ -1723,7 +2114,9 @@ fn editable_menu(
 ) -> AnyElement {
     let area = page_menu(app.view.page()).unwrap_or(Area::Menu);
     let parts = app.layouts.active().content.visible(area);
-    let height = parts.len().max(1) as f32 * 32.0 + 40.0;
+    let chip = add_chip(app, Zone::Area(area), cx);
+    let rows = parts.len().max(1) + usize::from(chip.is_some());
+    let height = rows as f32 * 32.0 + 40.0;
     let mut content = div().id("customize-menu").px_1().gap(px(2.0)).child(
         div()
             .px_2()
@@ -1738,7 +2131,7 @@ fn editable_menu(
                 .px_2()
                 .py_1()
                 .text_color(rgb(DIM))
-                .child("Empty. Use + Add to bring items back."),
+                .child("Empty. Use + to bring items back."),
         );
     }
     for spec in parts {
@@ -1746,6 +2139,7 @@ fn editable_menu(
             editable(app, spec, Flow::Column, spec.label.into_any_element(), cx).h(px(30.0)),
         );
     }
+    content = content.children(chip);
     popup(at, height, viewport, content, cx)
 }
 
@@ -1854,20 +2248,53 @@ pub(crate) fn editable_device(
         .child(remove)
         .children(drop.map(|(_, after)| flow.drop_line(after)))
         .children(keep_in_view(app, Focus::Device(index)))
+        .child(device_spot(app, index))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.open_zone_menu(Zone::Devices, None, event.position, cx);
+            }),
+        )
 }
 
-/// Open the hide menu on right-click, outside Customize mode.
+pub(crate) fn device_spot(app: &SpikeApp, index: usize) -> AnyElement {
+    spot(app, Focus::Device(index))
+}
+
+/// Right-click menu of a part: hide it, or add something in its place.
 pub(crate) fn with_part_menu(
+    app: &SpikeApp,
     area: Area,
     id: &'static str,
     element: gpui::Div,
     cx: &mut Context<SpikeApp>,
 ) -> gpui::Div {
+    element
+        .relative()
+        .child(spot(app, Focus::Part(area, id)))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                // A part inside this one may have opened its own menu.
+                if !this.popup_open() {
+                    this.open_part_menu(area, id, event, cx);
+                }
+            }),
+        )
+}
+
+/// Right-click menu of the free space in a zone: add something there.
+pub(crate) fn with_zone_menu<E: InteractiveElement>(
+    element: E,
+    zone: Zone,
+    cx: &mut Context<SpikeApp>,
+) -> E {
     element.on_mouse_down(
         MouseButton::Right,
         cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-            if !this.customizing() {
-                this.open_part_menu(area, id, event, cx);
+            if !this.popup_open() {
+                this.open_zone_menu(zone, None, event.position, cx);
             }
         }),
     )
@@ -1876,6 +2303,7 @@ pub(crate) fn with_part_menu(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::size;
 
     #[test]
     fn no_command_reaches_the_worker_while_customizing() {
@@ -1945,15 +2373,19 @@ mod tests {
     }
 
     #[test]
-    fn add_lists_only_hidden_parts_by_area() {
+    fn only_hidden_parts_can_be_added() {
         let mut set = LayoutSet::built_ins();
         set.switch("simple");
-        let groups = addable_parts(&set.active().content, &place(Page::Processes));
-        let titles: Vec<&str> = groups.iter().map(|(title, _)| *title).collect();
-        // Simple hides no menu items, so that group is left out.
-        assert_eq!(titles, ["Toolbar", "Columns", "Tabs"]);
-        assert!(groups[1].1.iter().all(|choice| choice.label() != "CPU"));
-        assert_eq!(groups[2].1.len(), 2);
+        let offered = |area: Area| {
+            let place = place(Page::Processes);
+            addable_parts(&set.active().content, &place, Zone::Area(area))
+        };
+        // Simple hides no menu items.
+        assert!(offered(Area::Menu).is_empty());
+        let columns = offered(Area::Columns);
+        assert_eq!(columns[0].0, "Columns");
+        assert!(columns[0].1.iter().all(|choice| choice.label() != "CPU"));
+        assert_eq!(offered(Area::Tabs)[0].1.len(), 2);
     }
 
     fn press(key: &str, control: bool, shift: bool, context: KeyContext) -> CustomizeKey {
@@ -2018,6 +2450,7 @@ mod tests {
             kind: performance.then_some(DeviceKind::Disk),
             scope: Scope::Shared,
             devices: if performance { 5 } else { 0 },
+            more_devices: false,
         }
     }
 
@@ -2055,7 +2488,7 @@ mod tests {
                 scope,
                 ..place(Page::Performance)
             };
-            addable_parts(&set.active().content, &place).len()
+            addable_parts(&set.active().content, &place, Zone::Area(area)).len()
         };
         assert_eq!(offered(only), 1);
         assert_eq!(offered(Scope::Shared), 0);
@@ -2133,35 +2566,141 @@ mod tests {
     }
 
     #[test]
-    fn add_lists_only_the_open_page_and_tabs() {
+    fn each_zone_offers_only_what_belongs_there() {
         let mut set = LayoutSet::built_ins();
         set.hide(Area::DetailsColumns, "path").unwrap();
         set.hide(Area::ServicesToolbar, "stop").unwrap();
         set.hide(Area::Tabs, "services").unwrap();
-        let listed = |page: Page| -> Vec<(Area, &str)> {
-            addable_parts(&set.active().content, &place(page))
+        set.hide(Area::Bar, "logo").unwrap();
+        let content = &set.active().content;
+        let listed = |page: Page, area: Area| -> Vec<&str> {
+            addable_parts(content, &place(page), Zone::Area(area))
                 .into_iter()
                 .flat_map(|(_, parts)| parts)
                 .map(|choice| match choice {
-                    Addable::Part(part) => (part.area, part.id),
+                    Addable::Part(part) => part.id,
                     other => panic!("{other:?}"),
                 })
                 .collect()
         };
+        assert_eq!(listed(Page::Details, Area::DetailsColumns), ["path"]);
+        assert!(listed(Page::Details, Area::DetailsToolbar).is_empty());
+        assert_eq!(listed(Page::Services, Area::ServicesToolbar), ["stop"]);
+        assert_eq!(listed(Page::Services, Area::Tabs), ["services", "logo"]);
+        // Areas of another page are not on screen.
+        assert!(listed(Page::Processes, Area::DetailsColumns).is_empty());
+    }
+
+    #[test]
+    fn a_plus_follows_the_parts_of_each_zone_with_something_hidden() {
+        let mut set = LayoutSet::built_ins();
+        set.hide(Area::ServicesToolbar, "stop").unwrap();
+        set.hide(Area::Tabs, "details").unwrap();
+        let order = focus_order(&set, &place(Page::Services), false);
+        let position = |focus: Focus| order.iter().position(|other| *other == focus);
+        let toolbar = position(Focus::AddTo(Zone::Area(Area::ServicesToolbar))).unwrap();
         assert_eq!(
-            listed(Page::Details),
-            [(Area::DetailsColumns, "path"), (Area::Tabs, "services")]
+            order[toolbar - 1],
+            Focus::Part(Area::ServicesToolbar, "open")
         );
+        assert!(position(Focus::AddTo(Zone::Area(Area::Tabs))).is_some());
         assert_eq!(
-            listed(Page::Services),
-            [(Area::ServicesToolbar, "stop"), (Area::Tabs, "services")]
+            position(Focus::AddTo(Zone::Area(Area::ServicesColumns))),
+            None
         );
-        assert!(!listed(Page::Processes).contains(&(Area::DetailsColumns, "path")));
+    }
+
+    #[test]
+    fn no_plus_for_graphs_that_are_not_on_screen() {
+        let mut set = LayoutSet::built_ins();
+        let place = place(Page::Performance);
+        let zone = Zone::Area(Area::Graphs(DeviceKind::Disk));
+        set.hide(Area::Graphs(DeviceKind::Disk), "read").unwrap();
+        assert!(has_add_chip(&set.active().content, &place, zone));
+        set.hide(Area::Sections(DeviceKind::Disk), "extra_graphs")
+            .unwrap();
+        assert!(!has_add_chip(&set.active().content, &place, zone));
+        let more = Place {
+            more_devices: true,
+            ..place
+        };
+        assert_eq!(
+            focus_order(&set, &more, false).last(),
+            Some(&Focus::AddTo(Zone::Devices))
+        );
+    }
+
+    fn spot_at(x: f32, y: f32, width: f32, height: f32) -> Option<Bounds<Pixels>> {
+        Some(Bounds::new(
+            point(px(x), px(y)),
+            size(px(width), px(height)),
+        ))
+    }
+
+    #[test]
+    fn a_click_adds_between_the_parts_around_it() {
+        let at = |x: f32, y: f32| point(px(x), px(y));
+        let row = [
+            spot_at(100.0, 10.0, 50.0, 30.0),
+            spot_at(160.0, 10.0, 50.0, 30.0),
+            spot_at(400.0, 10.0, 50.0, 30.0),
+        ];
+        assert_eq!(insert_index(&row, at(90.0, 20.0)), 0);
+        // On a part: before or after it, by half.
+        assert_eq!(insert_index(&row, at(165.0, 20.0)), 1);
+        assert_eq!(insert_index(&row, at(205.0, 20.0)), 2);
+        // In the gap, and above or below the buttons.
+        assert_eq!(insert_index(&row, at(300.0, 2.0)), 2);
+        assert_eq!(insert_index(&row, at(300.0, 60.0)), 2);
+        assert_eq!(insert_index(&row, at(900.0, 20.0)), 3);
+        assert_eq!(insert_index(&[], at(1.0, 1.0)), 0);
+    }
+
+    #[test]
+    fn a_click_finds_its_place_in_stacks_and_wrapped_rows() {
+        let at = |x: f32, y: f32| point(px(x), px(y));
+        let stack = [
+            spot_at(0.0, 0.0, 200.0, 40.0),
+            spot_at(0.0, 50.0, 200.0, 40.0),
+        ];
+        assert_eq!(insert_index(&stack, at(190.0, 5.0)), 0);
+        assert_eq!(insert_index(&stack, at(10.0, 35.0)), 1);
+        assert_eq!(insert_index(&stack, at(10.0, 300.0)), 2);
+        let wrapped = [
+            spot_at(0.0, 0.0, 50.0, 30.0),
+            spot_at(60.0, 0.0, 50.0, 30.0),
+            spot_at(0.0, 40.0, 50.0, 30.0),
+        ];
+        assert_eq!(insert_index(&wrapped, at(200.0, 10.0)), 2);
+        assert_eq!(insert_index(&wrapped, at(5.0, 50.0)), 2);
+        assert_eq!(insert_index(&wrapped, at(200.0, 50.0)), 3);
+        // A part that is not drawn right now is skipped.
+        assert_eq!(insert_index(&[None, wrapped[0]], at(200.0, 10.0)), 2);
+    }
+
+    #[test]
+    fn something_added_lands_where_it_was_clicked() {
+        let mut set = LayoutSet::built_ins();
+        set.hide(Area::Toolbar, "search").unwrap();
+        let search = Addable::Part(part(Area::Toolbar, "search").unwrap());
+        let ids = |set: &LayoutSet| -> Vec<&str> {
+            let content = &set.active().content;
+            content
+                .visible(Area::Toolbar)
+                .iter()
+                .map(|p| p.id)
+                .collect()
+        };
+        let mut at_two = set.clone();
+        put(&mut at_two, &search, &Scope::Shared, Some(2), &[]);
+        assert_eq!(ids(&at_two)[2], "search");
+        put(&mut set, &search, &Scope::Shared, None, &[]);
+        assert_eq!(ids(&set).last(), Some(&"search"));
     }
 
     #[test]
     fn focus_wraps_and_survives_a_removed_part() {
-        let order = [Focus::Name, Focus::Add, Focus::Done];
+        let order = [Focus::Name, Focus::Side, Focus::Done];
         assert_eq!(step_focus(&order, None, true), Focus::Name);
         assert_eq!(step_focus(&order, None, false), Focus::Done);
         assert_eq!(step_focus(&order, Some(Focus::Done), true), Focus::Name);

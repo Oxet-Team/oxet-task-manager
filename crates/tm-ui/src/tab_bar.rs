@@ -1,12 +1,14 @@
 //! The tabs, on whichever side of the window the layout puts them.
 
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
+    StatefulInteractiveElement, Styled, div, px,
 };
 use tm_core::{Area, PartSpec, Side, TabBar, TabStyle, part};
 
-use crate::customize::{Flow, customize_row, editable, popup, popup_row, with_part_menu};
+use crate::customize::{
+    Flow, Zone, add_chip, customize_row, editable, popup, popup_row, with_part_menu, with_zone_menu,
+};
 use crate::layout_switcher::bar_switcher;
 use crate::process_parts::{shortcut_hints, tab_view};
 use crate::process_table::text_tooltip;
@@ -179,7 +181,14 @@ fn bar_part(
             .flex_shrink_0()
             .into_any_element()
     } else {
-        with_part_menu(spec.area, spec.id, div().flex_shrink_0().child(body), cx).into_any_element()
+        with_part_menu(
+            app,
+            spec.area,
+            spec.id,
+            div().flex_shrink_0().child(body),
+            cx,
+        )
+        .into_any_element()
     }
 }
 
@@ -255,11 +264,13 @@ pub(crate) fn render_tab_bar(
     cx: &mut Context<SpikeApp>,
 ) -> AnyElement {
     let content = &app.layouts.active().content;
-    let tabs: Vec<AnyElement> = content
+    let mut tabs: Vec<AnyElement> = content
         .visible(Area::Tabs)
         .into_iter()
         .filter_map(|tab| tab_item(app, shape, tab, cx))
         .collect();
+    let chip = add_chip(app, Zone::Area(Area::Tabs), cx);
+    tabs.extend(chip.map(IntoElement::into_any_element));
     let settings = bar_item(
         shape,
         "tm-nav-settings",
@@ -277,17 +288,8 @@ pub(crate) fn render_tab_bar(
         .flex()
         .flex_shrink_0()
         .bg(rgb(0x171717))
-        .border_color(rgb(0x343434))
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                // Right-clicking a part already opened that part's menu.
-                if !this.customizing() && !this.part_menu_open() {
-                    this.bar_menu = Some(event.position);
-                    cx.notify();
-                }
-            }),
-        );
+        .border_color(rgb(0x343434));
+    let bar = with_zone_menu(bar, Zone::Area(Area::Tabs), cx);
 
     if shape.side.is_vertical() {
         let tab_list = div()

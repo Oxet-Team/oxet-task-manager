@@ -8,13 +8,15 @@ use gpui::{
 };
 use tm_core::{AppCommand, Area, PartSpec, ServiceAction, ServiceSnapshot, ServiceState};
 
-use crate::data_table::{page_columns, page_header, page_toolbar, table_card};
+use crate::customize::{Zone, header_add_chip};
+use crate::data_table::{HEADER_HEIGHT, page_columns, page_header, page_toolbar, table_card};
 use crate::process_table::column_style;
 use crate::search_box::SearchField;
 use crate::theme::rgb;
+use crate::toolbar::{ButtonLook, ToolButton, part_icon, tool_button};
 use crate::{
     DIM, GREEN, MUTED, NETWORK_COLOR, RestrictUniformListScroll, SELECTED_BG, SpikeApp, TABLE_BG,
-    TEXT, detail_cell, flat_action_button,
+    TEXT, detail_cell,
 };
 
 pub(crate) fn service_value(id: &str, service: &ServiceSnapshot) -> String {
@@ -45,24 +47,30 @@ fn can_run(action: ServiceAction, service: Option<&ServiceSnapshot>) -> bool {
 }
 
 fn service_button(app: &SpikeApp, id: &'static str, cx: &mut Context<SpikeApp>) -> AnyElement {
+    let button = |element, label, enabled| ToolButton {
+        id: element,
+        icon: part_icon(Area::ServicesToolbar, id).unwrap_or_default(),
+        label,
+        enabled,
+        look: ButtonLook::Framed,
+    };
     let (element, label, action) = match id {
         "start" => ("service-start", "Start", ServiceAction::Start),
         "stop" => ("service-stop", "Stop", ServiceAction::Stop),
         "restart" => ("service-restart", "Restart", ServiceAction::Restart),
         "open" => {
-            return flat_action_button(
-                "service-open",
-                "Open Services",
-                true,
+            return tool_button(
+                app,
+                button("service-open", "Open Services", true),
                 cx.listener(|this, _, _, cx| this.send_command(AppCommand::OpenServices, cx)),
             );
         }
         _ => return div().into_any_element(),
     };
-    flat_action_button(
-        element,
-        label,
-        can_run(action, app.selected_service().as_ref()),
+    let enabled = can_run(action, app.selected_service().as_ref());
+    tool_button(
+        app,
+        button(element, label, enabled),
         cx.listener(move |this, _, window, cx| {
             if let Some(service) = this.selected_service() {
                 this.request_service_action(&service, action, window, cx);
@@ -74,25 +82,14 @@ fn service_button(app: &SpikeApp, id: &'static str, cx: &mut Context<SpikeApp>) 
 pub(crate) fn services_view(
     app: &SpikeApp,
     available: f32,
-    compact: bool,
     cx: &mut Context<SpikeApp>,
 ) -> AnyElement {
     let area = Area::ServicesColumns;
-    let toolbar = page_toolbar(
-        app,
-        "Services",
-        SearchField::Services,
-        compact,
-        service_button,
-        cx,
-    );
+    let toolbar = page_toolbar(app, "Services", SearchField::Services, service_button, cx);
     let services = app.filtered_services();
     let columns = page_columns(&app.layouts.active().content, area);
-    let table_width = columns
-        .iter()
-        .map(|(_, width)| width)
-        .sum::<f32>()
-        .max(available);
+    let columns_width: f32 = columns.iter().map(|(_, width)| width).sum();
+    let table_width = (columns_width + app.add_chip_room(Zone::Area(area))).max(available);
     let header = page_header(app, area, &columns, table_width, None, |_, _, _| {}, cx);
 
     let body = if services.is_empty() {
@@ -144,6 +141,7 @@ pub(crate) fn services_view(
             &app.services_h_scroll,
             header,
             body,
+            header_add_chip(app, area, HEADER_HEIGHT, cx),
         ))
         .into_any_element()
 }

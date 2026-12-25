@@ -11,7 +11,7 @@ use tm_core::{
     format_network_rate, format_percent, format_percent_header, one_line, part,
 };
 
-use crate::customize::{Flow, editable};
+use crate::customize::{Flow, Zone, editable, part_spot, with_zone_menu};
 use crate::data_table::{part_key, resize_handle};
 use crate::theme::{self, rgb};
 use crate::{
@@ -408,7 +408,7 @@ pub(crate) fn render_header(
             .child(resize_handle(Area::Columns, id, width, 48.0, cx));
         header = header.child(cell);
     }
-    header.into_any_element()
+    with_zone_menu(header, Zone::Area(Area::Columns), cx).into_any_element()
 }
 
 fn sortable_header(
@@ -423,6 +423,7 @@ fn sortable_header(
     let mut cell = div()
         .id(("header-cell", part_key(Area::Columns, id)))
         .relative()
+        .child(part_spot(app, column))
         .flex()
         .items_center()
         .h_full()

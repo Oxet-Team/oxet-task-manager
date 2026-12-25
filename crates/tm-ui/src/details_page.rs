@@ -10,7 +10,8 @@ use tm_core::{
     Area, DataNeeds, PartSpec, ProcessSnapshot, SavedSort, format_bytes, format_percent, one_line,
 };
 
-use crate::data_table::{page_columns, page_header, page_toolbar, table_card};
+use crate::customize::{Zone, header_add_chip};
+use crate::data_table::{HEADER_HEIGHT, page_columns, page_header, page_toolbar, table_card};
 use crate::process_table::{heat_hex, metric_cell};
 use crate::search_box::SearchField;
 use crate::theme::rgb;
@@ -87,7 +88,6 @@ impl SpikeApp {
 pub(crate) fn details_view(
     app: &SpikeApp,
     available: f32,
-    compact: bool,
     cx: &mut Context<SpikeApp>,
 ) -> AnyElement {
     let area = Area::DetailsColumns;
@@ -97,7 +97,6 @@ pub(crate) fn details_view(
         app,
         "Details",
         SearchField::Details,
-        compact,
         |_, _, _| {
             div()
                 .text_xs()
@@ -108,11 +107,8 @@ pub(crate) fn details_view(
         cx,
     );
     let columns = page_columns(&app.layouts.active().content, area);
-    let table_width = columns
-        .iter()
-        .map(|(_, width)| width)
-        .sum::<f32>()
-        .max(available);
+    let columns_width: f32 = columns.iter().map(|(_, width)| width).sum();
+    let table_width = (columns_width + app.add_chip_room(Zone::Area(area))).max(available);
     let (sorted, descending) = app.details_sort();
     let header = page_header(
         app,
@@ -186,6 +182,7 @@ pub(crate) fn details_view(
             &app.details_h_scroll,
             header,
             body,
+            header_add_chip(app, area, HEADER_HEIGHT, cx),
         ))
         .into_any_element()
 }

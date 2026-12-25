@@ -4,13 +4,15 @@
 use gpui::{AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Styled, div, px};
 use tm_core::{AppCommand, Area, LayoutContent, NetworkAccess};
 
-use crate::customize::{Flow, customize_row, editable, with_part_menu};
+use crate::customize::customize_row;
 use crate::layout_switcher::{page_title, title_switcher};
 use crate::search_box::{SearchField, search_box};
 use crate::theme::rgb;
+use crate::toolbar::{
+    ButtonLook, ToolButton, editable_toolbar, part_icon, tool_button, toolbar_row,
+};
 use crate::{
-    MenuSource, MenuState, ModalState, SpikeApp, TEXT, View, flat_action_button, menu_item,
-    menu_item_disabled, toolbar_button,
+    MenuSource, MenuState, ModalState, SpikeApp, TEXT, View, menu_item, menu_item_disabled,
 };
 
 const MENU_WIDTH: f32 = 230.0;
@@ -158,157 +160,62 @@ impl SpikeApp {
     }
 }
 
-pub(crate) fn render_toolbar(
-    app: &SpikeApp,
-    two_rows: bool,
-    cx: &mut Context<SpikeApp>,
-) -> AnyElement {
+pub(crate) fn render_toolbar(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> AnyElement {
     let title = page_title("Processes", title_switcher(app, cx));
     if app.customizing() {
         return editable_toolbar(app, Area::Toolbar, title, cx);
     }
-    let ids = toolbar_ids(&app.layouts.active().content, &app.toolbar_state());
-    let has_search = ids.contains(&"search");
-
-    if two_rows {
-        // Buttons wrap rather than run off the edge of a small window.
-        let mut buttons = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .flex_1()
-            .min_w(px(0.0))
-            .justify_end()
-            .items_center()
-            .gap_2();
-        for id in ids.into_iter().filter(|id| *id != "search") {
-            let part = toolbar_part(app, id, cx);
-            buttons = buttons.child(with_part_menu(Area::Toolbar, id, div().child(part), cx));
-        }
-        return div()
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .gap_3()
-            .px_4()
-            .py_3()
-            .bg(rgb(0x202020))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .child(title.flex_shrink_0())
-                    .child(buttons),
-            )
-            .children(has_search.then(|| {
-                let search = search_box(app, SearchField::Processes, cx).w_full();
-                with_part_menu(Area::Toolbar, "search", div().child(search), cx)
-            }))
-            .into_any_element();
-    }
-
-    let mut toolbar = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .h(px(64.0))
-        .px_5()
-        .flex_shrink_0()
-        .bg(rgb(0x202020))
-        .child(title);
-    if !has_search {
-        toolbar = toolbar.child(div().flex_1());
-    }
-    for id in ids {
-        toolbar = toolbar.child(if id == "search" {
-            let search = search_box(app, SearchField::Processes, cx).w(px(310.0));
-            div()
-                .flex()
-                .flex_1()
-                .justify_center()
-                .px_2()
-                .child(with_part_menu(Area::Toolbar, id, div().child(search), cx))
-                .into_any_element()
-        } else {
-            let part = toolbar_part(app, id, cx);
-            with_part_menu(Area::Toolbar, id, div().child(part), cx).into_any_element()
-        });
-    }
-    toolbar.into_any_element()
+    let parts = toolbar_ids(&app.layouts.active().content, &app.toolbar_state())
+        .into_iter()
+        .map(|id| (id, toolbar_part(app, id, cx)))
+        .collect();
+    toolbar_row(app, Area::Toolbar, title, parts, cx)
 }
 
-/// Every toolbar part of an area as a movable chip, in its real order.
-pub(crate) fn editable_toolbar(
-    app: &SpikeApp,
-    area: Area,
-    title: gpui::Div,
-    cx: &mut Context<SpikeApp>,
-) -> AnyElement {
-    let mut toolbar = div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap_2()
-        .min_h(px(64.0))
-        .px_5()
-        .py_2()
-        .flex_shrink_0()
-        .bg(rgb(0x202020))
-        .child(title)
-        .child(div().flex_1());
-    for spec in app.layouts.active().content.visible(area) {
-        let width = if spec.id == "search" { 220.0 } else { 0.0 };
-        toolbar = toolbar.child(
-            editable(app, spec, Flow::Row, spec.label.into_any_element(), cx)
-                .h(px(32.0))
-                .min_w(px(width)),
-        );
-    }
-    toolbar.into_any_element()
-}
-
-fn toolbar_part(app: &SpikeApp, id: &str, cx: &mut Context<SpikeApp>) -> AnyElement {
+fn toolbar_part(app: &SpikeApp, id: &'static str, cx: &mut Context<SpikeApp>) -> AnyElement {
     let has_selection = app.selected_row().is_some();
+    let icon = part_icon(Area::Toolbar, id).unwrap_or_default();
+    let plain = |id, label, enabled| ToolButton {
+        id,
+        icon,
+        label,
+        enabled,
+        look: ButtonLook::Plain,
+    };
     match id {
-        "run" => toolbar_button(
-            "tm-run",
-            "\u{E710}",
-            "Run new task",
-            true,
+        "search" => search_box(app, SearchField::Processes, cx)
+            .w_full()
+            .into_any_element(),
+        "run" => tool_button(
+            app,
+            plain("tm-run", "Run new task", true),
             cx.listener(|this, _, window, cx| this.open_run_dialog(window, cx)),
-        )
-        .into_any_element(),
-        "end" => toolbar_button(
-            "tm-end",
-            "\u{E733}",
-            "End task",
-            has_selection,
+        ),
+        "end" => tool_button(
+            app,
+            plain("tm-end", "End task", has_selection),
             cx.listener(|this, _, window, cx| this.request_end_selected(window, cx)),
-        )
-        .into_any_element(),
-        "efficiency" => toolbar_button(
-            "tm-eff",
-            "\u{F1E8}",
-            "Efficiency mode",
-            has_selection,
+        ),
+        "efficiency" => tool_button(
+            app,
+            plain("tm-eff", "Efficiency mode", has_selection),
             cx.listener(|this, _, _, cx| this.toggle_selected_efficiency(cx)),
-        )
-        .into_any_element(),
-        "pause" => toolbar_button(
-            "tm-pause",
-            if app.paused { "\u{E768}" } else { "\u{E769}" },
-            if app.paused { "Resume" } else { "Pause" },
-            true,
+        ),
+        "pause" => tool_button(
+            app,
+            ToolButton {
+                icon: if app.paused { "\u{E768}" } else { icon },
+                ..plain(
+                    "tm-pause",
+                    if app.paused { "Resume" } else { "Pause" },
+                    true,
+                )
+            },
             cx.listener(|this, _, _, cx| {
                 this.paused = !this.paused;
                 cx.notify();
             }),
-        )
-        .into_any_element(),
+        ),
         "network_activate" => {
             let access = app.network_access().0;
             let label = match access {
@@ -318,10 +225,12 @@ fn toolbar_part(app: &SpikeApp, id: &str, cx: &mut Context<SpikeApp>) -> AnyElem
                 NetworkAccess::Active => "Network data",
             };
             let open_activation_modal = access == NetworkAccess::NeedsSetup;
-            flat_action_button(
-                "tm-network-setup",
-                label,
-                true,
+            tool_button(
+                app,
+                ToolButton {
+                    look: ButtonLook::Framed,
+                    ..plain("tm-network-setup", label, true)
+                },
                 cx.listener(move |this, _, window, cx| {
                     if open_activation_modal {
                         this.modal = ModalState::NetworkActivation;
@@ -332,7 +241,6 @@ fn toolbar_part(app: &SpikeApp, id: &str, cx: &mut Context<SpikeApp>) -> AnyElem
                     }
                 }),
             )
-            .into_any_element()
         }
         _ => div().into_any_element(),
     }

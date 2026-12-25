@@ -14,6 +14,7 @@ mod search_box;
 mod services_page;
 mod tab_bar;
 mod theme;
+mod toolbar;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::size_of;
@@ -24,7 +25,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use customize::{
-    CommandGate, CustomizeState, GateError, PartMenu, QuickUndo, customize_bar, customize_popups,
+    CommandGate, CustomizeState, GateError, PartMenu, QuickUndo, Spots, Zone, customize_bar,
+    customize_popups, header_add_chip,
 };
 use details_page::details_view;
 use flume::{Receiver, Sender};
@@ -55,13 +57,14 @@ use services_page::services_view;
 use tab_bar::{BarShape, bar_menu, render_tab_bar};
 use theme::{rgb, rgba, set_light_theme};
 use tm_core::{
-    ActionResult, AppCommand, DataNeeds, DiskDeviceSnapshot, EndPrompt, GpuDeviceSnapshot,
+    ActionResult, AppCommand, Area, DataNeeds, DiskDeviceSnapshot, EndPrompt, GpuDeviceSnapshot,
     LayoutSet, NetworkAccess, NetworkDeviceSnapshot, Page, ProcessCategory, ProcessKey,
     ProcessSnapshot, ProcessTarget, SavedSort, ServiceAction, ServiceSnapshot, Side, Snapshot,
     SystemSnapshot, TabBar, TaskManagerIntegration, build_process_groups, end_task_prompt,
     filter_processes, format_bytes, format_disk_rate, format_gpu_percent, format_network_rate,
     format_percent, format_percent_header, process_tree,
 };
+use toolbar::icons_only;
 
 trait RestrictUniformListScroll {
     fn restrict_scroll_to_axis(self) -> Self;
@@ -1053,6 +1056,9 @@ struct SpikeApp {
     details_h_scroll: ScrollHandle,
     services_h_scroll: ScrollHandle,
     part_scrolls: PartScrolls,
+    spots: Spots,
+    /// Toolbar buttons show only their icon.
+    icon_toolbar: bool,
     resizing: Option<ResizeDrag>,
     icons: HashMap<Option<String>, Option<Arc<RenderImage>>>,
     preferences: UiPrefs,
@@ -1247,6 +1253,8 @@ impl SpikeApp {
             details_h_scroll: ScrollHandle::new(),
             services_h_scroll: ScrollHandle::new(),
             part_scrolls: PartScrolls::default(),
+            spots: Spots::default(),
+            icon_toolbar: false,
             resizing: None,
             icons: HashMap::new(),
             preferences,
@@ -2447,13 +2455,13 @@ impl Render for SpikeApp {
         self.bar_shape = shape;
         let page_width = shape.page_width(window_width);
         let compact = shape.small_page(window_width);
+        self.icon_toolbar = icons_only(page_width, self.switcher == SwitcherPosition::Title);
+        self.spots.borrow_mut().clear();
         let available = (page_width - 32.0).max(320.0);
-        let widths = column_widths(&self.layouts.active().content, available);
-        let table_width = widths
-            .iter()
-            .map(|(_, width)| width)
-            .sum::<f32>()
-            .max(available);
+        let chip_room = self.add_chip_room(Zone::Area(Area::Columns));
+        let widths = column_widths(&self.layouts.active().content, available - chip_room);
+        let columns_width: f32 = widths.iter().map(|(_, width)| width).sum();
+        let table_width = (columns_width + chip_room).max(available);
         let lead = lead_column(&self.layouts.active().content);
         let collected = self.collected();
 
@@ -2469,13 +2477,7 @@ impl Render for SpikeApp {
         let query_empty = self.query.is_empty();
         let list_scroll = self.list_scroll.clone();
 
-        // One row needs room for the title, search, and every button.
-        let one_row = if self.switcher == SwitcherPosition::Title {
-            1304.0
-        } else {
-            1124.0
-        };
-        let toolbar = render_toolbar(self, page_width < one_row, cx);
+        let toolbar = render_toolbar(self, cx);
 
         let mut table_inner = div()
             .flex()
@@ -2628,7 +2630,8 @@ impl Render for SpikeApp {
                     .overflow_x_scroll()
                     .restrict_scroll_to_axis()
                     .child(table_inner),
-            );
+            )
+            .children(header_add_chip(self, Area::Columns, 48.0, cx));
 
         let tab_bar = render_tab_bar(self, shape, cx);
         let main_panel: AnyElement = match self.view {
@@ -2650,8 +2653,8 @@ impl Render for SpikeApp {
                 )
                 .into_any_element(),
             View::Performance => performance_view(self, compact, cx),
-            View::Details => details_view(self, available, compact, cx),
-            View::Services => services_view(self, available, compact, cx),
+            View::Details => details_view(self, available, cx),
+            View::Services => services_view(self, available, cx),
             View::Settings => settings_view(self, compact, cx),
         };
 
@@ -2732,9 +2735,9 @@ impl Render for SpikeApp {
                     .flex_row()
                     .items_center()
                     .gap_3()
-                    .child(notice)
+                    .child(div().min_w(px(0.0)).child(notice))
                     .children(can_undo.then(|| {
-                        flat_action_button(
+                        div().flex_shrink_0().child(flat_action_button(
                             "notice-undo",
                             "Undo",
                             true,
@@ -2742,7 +2745,7 @@ impl Render for SpikeApp {
                                 cx.stop_propagation();
                                 this.undo_quick_hide(cx);
                             }),
-                        )
+                        ))
                     })),
             );
         }
