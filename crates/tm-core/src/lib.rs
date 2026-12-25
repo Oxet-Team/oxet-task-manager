@@ -2,23 +2,29 @@
 //! Task Manager.
 
 mod command;
+mod end_prompt;
 mod format;
 mod group;
+mod layout;
 mod model;
+mod parts;
 mod query;
 mod tracker;
 
 pub use command::{ActionResult, AppCommand, ProcessTarget, ServiceAction};
+pub use end_prompt::{EndPrompt, end_task_prompt};
 pub use format::{
     format_bytes, format_disk_rate, format_gpu_percent, format_network_rate, format_percent,
     format_percent_header,
 };
 pub use group::{ProcessCategory, ProcessGroup, build_process_groups};
+pub use layout::{EditHistory, Layout, LayoutContent, LayoutError, LayoutSet, SavedSort};
 pub use model::{
     CpuDeviceSnapshot, CpuTimes, DevicesSnapshot, DiskDeviceSnapshot, GpuDeviceSnapshot,
     IntegrationStatus, NetworkAccess, NetworkDeviceSnapshot, ProcessDetails, ProcessKey,
     ProcessReading, ProcessSnapshot, ServiceSnapshot, ServiceState, Snapshot, SystemReading,
-    SystemSnapshot, TaskManagerIntegration,
+    SystemSnapshot, TaskManagerIntegration, clean_description, one_line,
 };
+pub use parts::{Area, BuiltIn, CATALOG_REVISION, DataNeeds, PartSpec, catalog, part};
 pub use query::{ProcessSort, ProcessSortColumn, SortDirection, filter_processes, sort_processes};
 pub use tracker::RateTracker;

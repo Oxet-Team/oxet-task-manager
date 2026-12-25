@@ -1,5 +1,9 @@
 //! Framework-free domain types shared by the collector and the UI.
 
+use std::borrow::Cow;
+
+use crate::parts::DataNeeds;
+
 /// Stable identity for a process across samples.
 ///
 /// A PID alone is not enough: Windows reuses PIDs, so CPU deltas and process
@@ -249,6 +253,9 @@ pub struct SystemReading {
 pub struct ProcessReading {
     pub key: ProcessKey,
     pub name: String,
+    /// Software name from the version resource. Programs choose it themselves,
+    /// so it is never used to identify or classify a process.
+    pub description: Option<String>,
     pub parent_pid: u32,
     /// Full executable path, when the process can be opened.
     pub executable_path: Option<String>,
@@ -264,10 +271,11 @@ pub struct ProcessReading {
     /// Whether Windows has placed the process in Efficiency Mode (EcoQoS).
     pub efficiency_mode: bool,
     pub cpu_time_100ns: u64,
-    /// Full working set (includes shared pages).
-    pub working_set_bytes: u64,
+    /// Full working set (includes shared pages). `None` when Windows denies
+    /// access.
+    pub working_set_bytes: Option<u64>,
     /// Private working set: what Windows Task Manager displays as Memory.
-    pub private_working_set_bytes: u64,
+    pub private_working_set_bytes: Option<u64>,
     pub private_bytes: u64,
     /// Cumulative bytes read from and written to storage.
     pub disk_bytes_total: u64,
@@ -317,6 +325,9 @@ impl SystemSnapshot {
 pub struct ProcessSnapshot {
     pub key: ProcessKey,
     pub name: String,
+    /// Software name from the version resource. Programs choose it themselves,
+    /// so it is never used to identify or classify a process.
+    pub description: Option<String>,
     pub parent_pid: u32,
     pub executable_path: Option<String>,
     pub is_windows_image: bool,
@@ -327,10 +338,11 @@ pub struct ProcessSnapshot {
     /// CPU time used during the last interval, normalized across all logical
     /// processors (`0.0..=100.0`).
     pub cpu_percent: f32,
-    /// Full working set (includes shared pages).
-    pub working_set_bytes: u64,
+    /// Full working set (includes shared pages). `None` when Windows denies
+    /// access.
+    pub working_set_bytes: Option<u64>,
     /// Private working set: the value Task Manager's Memory column shows.
-    pub private_working_set_bytes: u64,
+    pub private_working_set_bytes: Option<u64>,
     pub private_bytes: u64,
     /// Bytes read plus written per second over the last interval.
     pub disk_bytes_per_sec: f64,
@@ -342,10 +354,66 @@ pub struct ProcessSnapshot {
     pub details: ProcessDetails,
 }
 
+impl ProcessSnapshot {
+    /// Software name when there is one, otherwise the process name.
+    pub fn display_name(&self) -> Cow<'_, str> {
+        match &self.description {
+            Some(description) => Cow::Borrowed(description),
+            None => one_line(&self.name),
+        }
+    }
+}
+
+const MAX_DESCRIPTION_CHARS: usize = 120;
+
+/// Characters that change the direction of the text around them.
+fn is_direction_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Text that stays on one line and cannot reorder or break the text around
+/// it. Runs of breaks and control characters become one space.
+pub fn one_line(raw: &str) -> Cow<'_, str> {
+    if !raw.chars().any(|c| c.is_control() || is_direction_mark(c)) {
+        return Cow::Borrowed(raw);
+    }
+    let mut line = String::with_capacity(raw.len());
+    for c in raw.chars().filter(|c| !is_direction_mark(*c)) {
+        if !c.is_control() {
+            line.push(c);
+        } else if !line.ends_with(' ') {
+            line.push(' ');
+        }
+    }
+    Cow::Owned(line)
+}
+
+/// Turn a version-resource description into one short line. `None` when
+/// nothing in it can be seen.
+pub fn clean_description(raw: &str) -> Option<String> {
+    let is_invisible = |c: char| {
+        c.is_whitespace()
+            || matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}')
+    };
+    let line = one_line(raw)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let short: String = line.chars().take(MAX_DESCRIPTION_CHARS).collect();
+    let short = short.trim_end();
+    (!short.chars().all(is_invisible)).then(|| short.to_string())
+}
+
 /// A complete sample produced by [`crate::RateTracker`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Snapshot {
     pub sequence: u64,
+    /// Optional data this sample contains. Anything else was not collected,
+    /// which is different from being unavailable.
+    pub collected: DataNeeds,
     pub system: SystemSnapshot,
     pub processes: Vec<ProcessSnapshot>,
 }
@@ -355,4 +423,45 @@ fn percent(part: u64, whole: u64) -> f32 {
         return 0.0;
     }
     ((part.min(whole) as f64 / whole as f64) * 100.0) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn descriptions_become_one_safe_line() {
+        assert_eq!(
+            clean_description("Web\r\n Browser\t").as_deref(),
+            Some("Web Browser")
+        );
+        assert_eq!(
+            clean_description("a\u{202E}exe.txt").as_deref(),
+            Some("aexe.txt")
+        );
+        assert_eq!(
+            clean_description(&"x".repeat(500)).unwrap().chars().count(),
+            120
+        );
+        assert_eq!(clean_description(" \u{200F}\n"), None);
+    }
+
+    #[test]
+    fn invisible_descriptions_are_ignored() {
+        assert_eq!(clean_description("\u{200B}\u{2060}"), None);
+        assert_eq!(clean_description("a\u{061C}b").as_deref(), Some("ab"));
+    }
+
+    #[test]
+    fn one_line_keeps_the_text_but_not_its_breaks() {
+        assert_eq!(
+            one_line("python -c \"import os\r\nprint(1)\""),
+            "python -c \"import os print(1)\""
+        );
+        // Plain text is not copied.
+        assert!(matches!(
+            one_line("notepad.exe  a"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
 }

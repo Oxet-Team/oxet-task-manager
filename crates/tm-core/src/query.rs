@@ -10,21 +10,70 @@ pub enum ProcessSortColumn {
     Status,
     Publisher,
     CpuPercent,
-    Memory,
+    Ram,
     Disk,
     Network,
     Gpu,
+    ProcessName,
+    Pid,
+    CommandLine,
+    RamFull,
 }
 
 impl ProcessSortColumn {
     /// Direction used when switching to this column.
     pub fn default_direction(self) -> SortDirection {
         match self {
-            Self::Name | Self::Status | Self::Publisher => SortDirection::Ascending,
-            Self::CpuPercent | Self::Memory | Self::Disk | Self::Network | Self::Gpu => {
-                SortDirection::Descending
-            }
+            Self::Name
+            | Self::Status
+            | Self::Publisher
+            | Self::ProcessName
+            | Self::Pid
+            | Self::CommandLine => SortDirection::Ascending,
+            Self::CpuPercent
+            | Self::Ram
+            | Self::RamFull
+            | Self::Disk
+            | Self::Network
+            | Self::Gpu => SortDirection::Descending,
         }
+    }
+
+    const ALL: [Self; 12] = [
+        Self::Name,
+        Self::Status,
+        Self::Publisher,
+        Self::CpuPercent,
+        Self::Ram,
+        Self::Disk,
+        Self::Network,
+        Self::Gpu,
+        Self::ProcessName,
+        Self::Pid,
+        Self::CommandLine,
+        Self::RamFull,
+    ];
+
+    /// Column part ID used in layouts.
+    pub fn part_id(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Status => "status",
+            Self::Publisher => "publisher",
+            Self::CpuPercent => "cpu",
+            Self::Ram => "ram",
+            Self::Disk => "disk",
+            Self::Network => "network",
+            Self::Gpu => "gpu",
+            Self::ProcessName => "process_name",
+            Self::Pid => "pid",
+            Self::CommandLine => "command_line",
+            Self::RamFull => "ram_full",
+        }
+    }
+
+    pub fn from_part_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|column| column.part_id() == id)
     }
 }
 
@@ -81,16 +130,23 @@ impl ProcessSort {
 pub fn sort_processes(processes: &mut [ProcessSnapshot], sort: ProcessSort) {
     processes.sort_by(|a, b| {
         let primary = match sort.column {
-            ProcessSortColumn::Name => compare_names(&a.name, &b.name),
+            ProcessSortColumn::Name => compare_names(&a.display_name(), &b.display_name()),
+            ProcessSortColumn::ProcessName => compare_names(&a.name, &b.name),
+            ProcessSortColumn::Pid => a.key.pid.cmp(&b.key.pid),
+            ProcessSortColumn::CommandLine => compare_optional_names(
+                a.details.command_line.as_deref().unwrap_or(""),
+                b.details.command_line.as_deref().unwrap_or(""),
+            ),
             ProcessSortColumn::Status => a.efficiency_mode.cmp(&b.efficiency_mode),
             ProcessSortColumn::Publisher => compare_optional_names(
                 a.publisher.as_deref().unwrap_or(""),
                 b.publisher.as_deref().unwrap_or(""),
             ),
             ProcessSortColumn::CpuPercent => a.cpu_percent.total_cmp(&b.cpu_percent),
-            ProcessSortColumn::Memory => a
+            ProcessSortColumn::Ram => a
                 .private_working_set_bytes
                 .cmp(&b.private_working_set_bytes),
+            ProcessSortColumn::RamFull => a.working_set_bytes.cmp(&b.working_set_bytes),
             ProcessSortColumn::Disk => a.disk_bytes_per_sec.total_cmp(&b.disk_bytes_per_sec),
             ProcessSortColumn::Network => {
                 compare_optional_rates(a.network_megabits_per_sec, b.network_megabits_per_sec)
@@ -109,8 +165,8 @@ pub fn sort_processes(processes: &mut [ProcessSnapshot], sort: ProcessSort) {
     });
 }
 
-/// Returns owned rows matching a case-insensitive name substring, publisher
-/// substring, or a PID substring. An empty query matches everything.
+/// Returns owned rows matching a case-insensitive software name, process name,
+/// publisher, or PID substring. An empty query matches everything.
 pub fn filter_processes(processes: &[ProcessSnapshot], query: &str) -> Vec<ProcessSnapshot> {
     let query = query.trim().to_lowercase();
     if query.is_empty() {
@@ -125,6 +181,7 @@ pub fn filter_processes(processes: &[ProcessSnapshot], query: &str) -> Vec<Proce
                 .as_deref()
                 .is_some_and(|publisher| publisher.to_lowercase().contains(&query));
             process.name.to_lowercase().contains(&query)
+                || process.display_name().to_lowercase().contains(&query)
                 || publisher_matches
                 || process.key.pid.to_string().contains(&query)
         })
@@ -165,6 +222,7 @@ mod tests {
                 start_time_100ns: pid as u64,
             },
             name: name.to_string(),
+            description: None,
             parent_pid: 0,
             executable_path: None,
             is_windows_image: false,
@@ -173,8 +231,8 @@ mod tests {
             publisher: Some(format!("Publisher {pid}")),
             efficiency_mode: false,
             cpu_percent: cpu,
-            working_set_bytes: memory,
-            private_working_set_bytes: memory,
+            working_set_bytes: Some(memory),
+            private_working_set_bytes: Some(memory),
             private_bytes: memory / 2,
             disk_bytes_per_sec: 0.0,
             network_megabits_per_sec: None,
@@ -236,12 +294,12 @@ mod tests {
         sort_processes(
             &mut processes,
             ProcessSort {
-                column: ProcessSortColumn::Memory,
+                column: ProcessSortColumn::Ram,
                 direction: SortDirection::Descending,
             },
         );
-        assert_eq!(processes[0].working_set_bytes, 500);
-        assert_eq!(processes[3].working_set_bytes, 100);
+        assert_eq!(processes[0].working_set_bytes, Some(500));
+        assert_eq!(processes[3].working_set_bytes, Some(100));
 
         processes[0].gpu_percent = Some(4.0);
         processes[1].gpu_percent = Some(12.0);
@@ -289,5 +347,55 @@ mod tests {
         assert!(by_pid.iter().any(|process| process.key.pid == 20));
 
         assert_eq!(filter_processes(&processes, "   ").len(), processes.len());
+    }
+
+    #[test]
+    fn search_finds_software_and_process_names() {
+        let mut processes = sample();
+        processes[0].name = "wb.exe".to_string();
+        processes[0].description = Some("Web Browser".to_string());
+        assert_eq!(filter_processes(&processes, "web br").len(), 1);
+        assert_eq!(filter_processes(&processes, "wb.exe").len(), 1);
+    }
+
+    #[test]
+    fn missing_ram_sorts_below_zero() {
+        let mut processes = sample();
+        processes.truncate(3);
+        processes[0].working_set_bytes = None;
+        processes[1].working_set_bytes = Some(0);
+        processes[2].working_set_bytes = Some(5);
+        sort_processes(
+            &mut processes,
+            ProcessSort {
+                column: ProcessSortColumn::RamFull,
+                direction: SortDirection::Descending,
+            },
+        );
+        let values: Vec<Option<u64>> = processes.iter().map(|p| p.working_set_bytes).collect();
+        assert_eq!(values, [Some(5), Some(0), None]);
+    }
+
+    #[test]
+    fn name_sorts_by_what_is_shown() {
+        let mut processes = sample();
+        processes[0].description = Some("Aardvark".to_string());
+        let sort = ProcessSort {
+            column: ProcessSortColumn::Name,
+            direction: SortDirection::Ascending,
+        };
+        sort_processes(&mut processes, sort);
+        assert_eq!(processes[0].name, "explorer.exe");
+    }
+
+    #[test]
+    fn sort_columns_round_trip_through_part_ids() {
+        for part in crate::parts::catalog() {
+            if part.area == crate::parts::Area::Columns {
+                let column = ProcessSortColumn::from_part_id(part.id).expect(part.id);
+                assert_eq!(column.part_id(), part.id);
+            }
+        }
+        assert_eq!(ProcessSortColumn::from_part_id("unknown"), None);
     }
 }

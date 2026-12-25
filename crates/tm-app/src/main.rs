@@ -2,11 +2,13 @@
 
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use tm_core::{ActionResult, AppCommand, ProcessSort, RateTracker, Snapshot, sort_processes};
+use tm_core::{
+    ActionResult, AppCommand, DataNeeds, ProcessSort, RateTracker, Snapshot, sort_processes,
+};
 
 const DEFAULT_SAMPLE_INTERVAL_MS: u64 = 1000;
 
@@ -198,13 +200,16 @@ fn run_gui() -> ExitCode {
     let (command_sender, command_receiver) = flume::unbounded::<AppCommand>();
     let (result_sender, result_receiver) = flume::unbounded::<ActionResult>();
     let refresh_interval = Arc::new(AtomicU64::new(DEFAULT_SAMPLE_INTERVAL_MS));
+    // The sampler only collects what the active layout shows.
+    let data_needs = Arc::new(AtomicU32::new(tm_ui::initial_needs().bits()));
     let shutdown = Arc::new(AtomicBool::new(false));
     let sampler_interval = refresh_interval.clone();
+    let sampler_needs = data_needs.clone();
     let sampler_shutdown = shutdown.clone();
 
     let sampler = match thread::Builder::new()
         .name("tm-sampler".into())
-        .spawn(move || sampler_loop(sender, sampler_interval, sampler_shutdown))
+        .spawn(move || sampler_loop(sender, sampler_interval, sampler_needs, sampler_shutdown))
     {
         Ok(handle) => handle,
         Err(error) => {
@@ -225,7 +230,13 @@ fn run_gui() -> ExitCode {
         }
     };
 
-    tm_ui::run(receiver, command_sender, result_receiver, refresh_interval);
+    tm_ui::run(
+        receiver,
+        command_sender,
+        result_receiver,
+        refresh_interval,
+        data_needs,
+    );
     shutdown.store(true, Ordering::Release);
 
     let _ = sampler.join();
@@ -261,10 +272,12 @@ fn action_loop(
 fn sampler_loop(
     sender: flume::Sender<Snapshot>,
     refresh_interval: Arc<AtomicU64>,
+    data_needs: Arc<AtomicU32>,
     shutdown: Arc<AtomicBool>,
 ) {
     let mut tracker = RateTracker::new();
-    let mut collector = tm_win::WindowsCollector::new();
+    let requested = || DataNeeds::from_bits(data_needs.load(Ordering::Relaxed));
+    let mut collector = tm_win::WindowsCollector::new(requested());
     let mut last_sample_at: Option<std::time::Instant> = None;
 
     while !shutdown.load(Ordering::Acquire) {
@@ -273,11 +286,15 @@ fn sampler_loop(
             .map(|previous| sample_at.duration_since(previous).as_secs_f64())
             .unwrap_or(0.0);
 
-        match collector.collect() {
+        match collector.collect(requested()) {
             Ok(collection) => {
                 last_sample_at = Some(sample_at);
-                let snapshot =
-                    tracker.ingest(collection.system, collection.processes, elapsed_seconds);
+                let snapshot = tracker.ingest(
+                    collection.system,
+                    collection.processes,
+                    elapsed_seconds,
+                    collection.collected,
+                );
                 if sender.send(snapshot).is_err() {
                     break;
                 }
@@ -307,16 +324,25 @@ fn dump_snapshot() -> Result<(), String> {
     };
 
     let mut tracker = RateTracker::new();
-    let mut collector = tm_win::WindowsCollector::new();
+    let mut collector = tm_win::WindowsCollector::new(DataNeeds::ALL);
 
-    let first = collector.collect().map_err(|error| error.to_string())?;
-    let _baseline = tracker.ingest(first.system, first.processes, 0.0);
+    let first = collector
+        .collect(DataNeeds::ALL)
+        .map_err(|error| error.to_string())?;
+    let _baseline = tracker.ingest(first.system, first.processes, 0.0, first.collected);
 
     let interval = Duration::from_millis(750);
     thread::sleep(interval);
 
-    let second = collector.collect().map_err(|error| error.to_string())?;
-    let snapshot = tracker.ingest(second.system, second.processes, interval.as_secs_f64());
+    let second = collector
+        .collect(DataNeeds::ALL)
+        .map_err(|error| error.to_string())?;
+    let snapshot = tracker.ingest(
+        second.system,
+        second.processes,
+        interval.as_secs_f64(),
+        second.collected,
+    );
 
     let mut processes = snapshot.processes;
     sort_processes(&mut processes, ProcessSort::default());
@@ -324,7 +350,7 @@ fn dump_snapshot() -> Result<(), String> {
 
     println!("Oxet Task Manager — collector check");
     println!(
-        "{} CPU | {} Memory | {} Disk | {} Network | {} GPU",
+        "{} CPU | {} RAM | {} Disk | {} Network | {} GPU",
         format_percent_header(Some(system.cpu_percent)),
         format_percent_header(Some(system.memory_used_percent())),
         format_percent_header(system.disk_busy_percent),
@@ -332,7 +358,7 @@ fn dump_snapshot() -> Result<(), String> {
         format_percent_header(system.gpu_percent),
     );
     println!(
-        "CPU: {}% across {} logical processors | Memory: {} used of {} ({}%) | Commit: {} of {}",
+        "CPU: {}% across {} logical processors | RAM: {} used of {} ({}%) | Commit: {} of {}",
         format_percent(system.cpu_percent),
         system.logical_processor_count,
         format_bytes(system.physical_used_bytes),
@@ -349,12 +375,12 @@ fn dump_snapshot() -> Result<(), String> {
 
     println!(
         "{:<30} {:<22} {:<16} {:>7} {:>11} {:>11} {:>11} {:>8}",
-        "Name", "Publisher", "Status", "CPU %", "Memory", "Disk", "Network", "GPU"
+        "Name", "Publisher", "Status", "CPU %", "RAM", "Disk", "Network", "GPU"
     );
     for process in processes.iter().take(20) {
         println!(
             "{:<30} {:<22} {:<16} {:>7} {:>11} {:>11} {:>11} {:>8}",
-            truncate_for_terminal(&process.name, 30),
+            truncate_for_terminal(&process.display_name(), 30),
             truncate_for_terminal(process.publisher.as_deref().unwrap_or("—"), 22),
             if process.efficiency_mode {
                 "Efficiency mode"
@@ -362,7 +388,9 @@ fn dump_snapshot() -> Result<(), String> {
                 ""
             },
             format_percent(process.cpu_percent),
-            format_bytes(process.private_working_set_bytes),
+            process
+                .private_working_set_bytes
+                .map_or_else(|| "—".to_string(), format_bytes),
             format_disk_rate(process.disk_bytes_per_sec),
             format_network_rate(process.network_megabits_per_sec),
             format_gpu_percent(process.gpu_percent),

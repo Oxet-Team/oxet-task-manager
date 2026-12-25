@@ -185,8 +185,8 @@ fn aggregate_group(root: &ProcessSnapshot, members: &[ProcessSnapshot]) -> Proce
     let mut aggregate = root.clone();
     aggregate.parent_pid = 0;
     aggregate.cpu_percent = 0.0;
-    aggregate.working_set_bytes = 0;
-    aggregate.private_working_set_bytes = 0;
+    aggregate.working_set_bytes = None;
+    aggregate.private_working_set_bytes = None;
     aggregate.private_bytes = 0;
     aggregate.disk_bytes_per_sec = 0.0;
 
@@ -197,12 +197,12 @@ fn aggregate_group(root: &ProcessSnapshot, members: &[ProcessSnapshot]) -> Proce
 
     for member in members {
         aggregate.cpu_percent += member.cpu_percent;
-        aggregate.working_set_bytes = aggregate
-            .working_set_bytes
-            .saturating_add(member.working_set_bytes);
-        aggregate.private_working_set_bytes = aggregate
-            .private_working_set_bytes
-            .saturating_add(member.private_working_set_bytes);
+        aggregate.working_set_bytes =
+            add_known(aggregate.working_set_bytes, member.working_set_bytes);
+        aggregate.private_working_set_bytes = add_known(
+            aggregate.private_working_set_bytes,
+            member.private_working_set_bytes,
+        );
         aggregate.private_bytes = aggregate.private_bytes.saturating_add(member.private_bytes);
         aggregate.disk_bytes_per_sec += member.disk_bytes_per_sec;
         if let Some(network) = member.network_megabits_per_sec {
@@ -225,6 +225,14 @@ fn aggregate_group(root: &ProcessSnapshot, members: &[ProcessSnapshot]) -> Proce
     aggregate
 }
 
+/// Sum that stays unknown only while every value is unknown.
+fn add_known(total: Option<u64>, value: Option<u64>) -> Option<u64> {
+    match (total, value) {
+        (Some(total), Some(value)) => Some(total.saturating_add(value)),
+        (known, None) | (None, known) => known,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,11 +245,12 @@ mod tests {
                 start_time_100ns: pid as u64,
             },
             name: name.to_string(),
+            description: None,
             publisher: Some("Example".to_string()),
             efficiency_mode: false,
             cpu_percent: 0.0,
-            working_set_bytes: 0,
-            private_working_set_bytes: 0,
+            working_set_bytes: None,
+            private_working_set_bytes: None,
             private_bytes: 0,
             disk_bytes_per_sec: 0.0,
             network_megabits_per_sec: None,
@@ -271,7 +280,7 @@ mod tests {
         firefox_root.cpu_percent = 4.0;
         let mut firefox_child = process(201, 200, "firefox.exe");
         firefox_child.cpu_percent = 2.0;
-        firefox_child.working_set_bytes = 500;
+        firefox_child.working_set_bytes = Some(500);
         firefox_child.gpu_percent = Some(3.0);
         let mut helper_child = process(202, 200, "plugin-container.exe");
         helper_child.cpu_percent = 1.0;
@@ -294,7 +303,7 @@ mod tests {
         assert!(!firefox.members.iter().any(|member| member.key.pid == 202));
         assert_eq!(firefox.category, ProcessCategory::Apps);
         assert!((firefox.aggregate.cpu_percent - 6.0).abs() < 1e-4);
-        assert_eq!(firefox.aggregate.working_set_bytes, 500);
+        assert_eq!(firefox.aggregate.working_set_bytes, Some(500));
         assert_eq!(firefox.aggregate.gpu_percent, Some(3.0));
 
         // DiscordSystemHelper/Discord_clips-style helper launched by an app but
@@ -391,5 +400,31 @@ mod tests {
         assert_eq!(groups[0].root.pid, 3);
         assert_eq!(groups[1].root.pid, 1);
         assert!(groups[1].aggregate.efficiency_mode);
+    }
+
+    #[test]
+    fn group_ram_ignores_unavailable_members() {
+        let mut a = process(1, 0, "a.exe");
+        a.private_working_set_bytes = Some(100);
+        let b = process(2, 1, "a.exe");
+        let groups = build_process_groups(&[a, b.clone()], sort_by_cpu());
+        assert_eq!(groups[0].aggregate.private_working_set_bytes, Some(100));
+
+        let c = process(3, 2, "a.exe");
+        let groups = build_process_groups(&[b, c], sort_by_cpu());
+        assert_eq!(groups[0].aggregate.private_working_set_bytes, None);
+    }
+
+    #[test]
+    fn a_false_description_does_not_change_grouping() {
+        let mut fake = process(1, 0, "fake.exe");
+        fake.description = Some("Windows Explorer".to_string());
+        let mut real = process(2, 1, "explorer.exe");
+        real.description = Some("Windows Explorer".to_string());
+        real.is_windows_image = true;
+        let groups = build_process_groups(&[fake, real], sort_by_cpu());
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].category, ProcessCategory::Background);
+        assert_eq!(groups[1].category, ProcessCategory::Windows);
     }
 }

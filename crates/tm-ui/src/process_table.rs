@@ -1,0 +1,732 @@
+//! Processes table drawn from whichever columns the active layout shows.
+
+use gpui::{
+    AnyElement, AnyView, App, AppContext, Context, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, Pixels, Render, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, Window, div, img, px,
+};
+use tm_core::{
+    Area, DataNeeds, LayoutContent, PartSpec, ProcessSnapshot, ProcessSort, ProcessSortColumn,
+    SavedSort, SortDirection, SystemSnapshot, format_bytes, format_disk_rate, format_gpu_percent,
+    format_network_rate, format_percent, format_percent_header, one_line, part,
+};
+
+use crate::customize::{Flow, editable};
+use crate::theme::{self, rgb};
+use crate::{
+    DIM, FlatProcess, GREEN, HEADER_BG, HEAT_BASE, HEAT_TOP, MUTED, SpikeApp, TEXT, blend_hex,
+};
+
+const MAX_WIDTH: f32 = 1400.0;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ColumnStyle {
+    pub min: f32,
+    pub default: f32,
+    /// Right-aligned, heat-colored, with a system total in the header.
+    pub metric: bool,
+}
+
+pub(crate) fn column_style(id: &str) -> ColumnStyle {
+    let (min, default, metric) = match id {
+        "name" => (100.0, 420.0, false),
+        "status" => (96.0, 124.0, false),
+        "publisher" => (120.0, 170.0, false),
+        "cpu" => (68.0, 76.0, true),
+        "ram" | "disk" | "network" => (76.0, 88.0, true),
+        "gpu" => (60.0, 66.0, true),
+        "pid" => (60.0, 72.0, false),
+        "command_line" => (120.0, 360.0, false),
+        "ram_full" => (84.0, 96.0, true),
+        _ => (100.0, 160.0, false),
+    };
+    ColumnStyle {
+        min,
+        default,
+        metric,
+    }
+}
+
+/// Visible columns with their widths. Name takes the spare width while it
+/// grows automatically.
+pub(crate) fn column_widths(content: &LayoutContent, available: f32) -> Vec<(&'static str, f32)> {
+    let mut widths: Vec<(&'static str, f32)> = content
+        .visible(Area::Columns)
+        .iter()
+        .map(|column| {
+            let style = column_style(column.id);
+            let saved = content.widths.get(column.id).copied();
+            let width = saved
+                .filter(|width| width.is_finite())
+                .unwrap_or(style.default);
+            (column.id, width.clamp(style.min, MAX_WIDTH))
+        })
+        .collect();
+    if content.name_auto_grow {
+        let others: f32 = widths
+            .iter()
+            .filter(|(id, _)| *id != "name")
+            .map(|(_, width)| width)
+            .sum();
+        if let Some((_, width)) = widths.iter_mut().find(|(id, _)| *id == "name") {
+            *width = (available - others).max(column_style("name").min);
+        }
+    }
+    widths
+}
+
+/// The column that carries the icon, indent, and expand arrow.
+pub(crate) fn lead_column(content: &LayoutContent) -> &'static str {
+    ["name", "process_name", "pid"]
+        .into_iter()
+        .find(|id| content.shows(Area::Columns, id))
+        .unwrap_or("name")
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum CellValue {
+    Text(String),
+    /// Not collected yet.
+    Waiting,
+    /// Collected, but Windows has no value. Holds the placeholder.
+    Missing(&'static str),
+}
+
+impl CellValue {
+    fn from_option(value: Option<String>, placeholder: &'static str) -> Self {
+        value.map_or(Self::Missing(placeholder), Self::Text)
+    }
+
+    fn into_text(self) -> (String, bool) {
+        match self {
+            Self::Text(text) => (text, true),
+            Self::Waiting => ("…".to_string(), false),
+            Self::Missing(placeholder) => (placeholder.to_string(), false),
+        }
+    }
+}
+
+pub(crate) fn cell_value(id: &str, process: &ProcessSnapshot, collected: DataNeeds) -> CellValue {
+    let needs = part(Area::Columns, id).map_or(DataNeeds::NONE, |part| part.needs);
+    if !collected.contains(needs) {
+        return CellValue::Waiting;
+    }
+    match id {
+        "name" => CellValue::Text(process.display_name().to_string()),
+        "status" => CellValue::Text(
+            if process.efficiency_mode {
+                "Efficiency mode"
+            } else {
+                ""
+            }
+            .to_string(),
+        ),
+        "publisher" => CellValue::from_option(process.publisher.clone(), "—"),
+        "pid" => CellValue::Text(process.key.pid.to_string()),
+        "process_name" => CellValue::Text(one_line(&process.name).into_owned()),
+        "command_line" => CellValue::from_option(
+            process
+                .details
+                .command_line
+                .as_deref()
+                .map(|line| one_line(line).into_owned()),
+            "-",
+        ),
+        "cpu" => CellValue::Text(format!("{}%", format_percent(process.cpu_percent))),
+        "ram" => CellValue::from_option(process.private_working_set_bytes.map(format_bytes), "—"),
+        "ram_full" => CellValue::from_option(process.working_set_bytes.map(format_bytes), "-"),
+        "disk" => CellValue::Text(format_disk_rate(process.disk_bytes_per_sec)),
+        "network" => CellValue::from_option(
+            process
+                .network_megabits_per_sec
+                .map(|rate| format_network_rate(Some(rate))),
+            "—",
+        ),
+        "gpu" => CellValue::from_option(
+            process
+                .gpu_percent
+                .map(|percent| format_gpu_percent(Some(percent))),
+            "—",
+        ),
+        _ => CellValue::Missing("-"),
+    }
+}
+
+/// How strongly a metric cell is colored, `0.0..=1.0`.
+fn heat(id: &str, process: &ProcessSnapshot, total_ram: u64) -> f32 {
+    let ram = |bytes: Option<u64>| {
+        if total_ram == 0 {
+            0.0
+        } else {
+            ((bytes.unwrap_or(0) as f64 / total_ram as f64) * 4.0).clamp(0.0, 1.0) as f32
+        }
+    };
+    let raw = match id {
+        "cpu" => (process.cpu_percent / 100.0).clamp(0.0, 1.0),
+        "ram" => ram(process.private_working_set_bytes),
+        "ram_full" => ram(process.working_set_bytes),
+        "disk" => ((process.disk_bytes_per_sec / 1_000_000.0) / 50.0)
+            .sqrt()
+            .clamp(0.0, 1.0) as f32,
+        "network" => (process.network_megabits_per_sec.unwrap_or(0.0) / 100.0)
+            .sqrt()
+            .clamp(0.0, 1.0) as f32,
+        "gpu" => (process.gpu_percent.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
+        _ => 0.0,
+    };
+    if raw <= 0.0005 {
+        0.0
+    } else {
+        0.18 + 0.82 * raw.sqrt()
+    }
+}
+
+pub(crate) fn heat_hex(id: &str, process: &ProcessSnapshot, total_ram: u64) -> u32 {
+    let t = heat(id, process, total_ram);
+    if theme::is_light() {
+        blend_hex(0xe8f1fb, 0xb6d7fa, t)
+    } else {
+        blend_hex(HEAT_BASE, HEAT_TOP, t)
+    }
+}
+
+/// System total shown above a metric column's name.
+fn header_percent(id: &str, system: Option<&SystemSnapshot>) -> String {
+    format_percent_header(system.and_then(|system| match id {
+        "cpu" => Some(system.cpu_percent),
+        "ram" | "ram_full" => Some(system.memory_used_percent()),
+        "disk" => system.disk_busy_percent,
+        "network" => system.network_percent,
+        "gpu" => system.gpu_percent,
+        _ => None,
+    }))
+}
+
+pub(crate) fn process_sort(content: &LayoutContent) -> ProcessSort {
+    ProcessSort {
+        column: ProcessSortColumn::from_part_id(&content.sort.column)
+            .unwrap_or(ProcessSortColumn::CpuPercent),
+        direction: if content.sort.descending {
+            SortDirection::Descending
+        } else {
+            SortDirection::Ascending
+        },
+    }
+}
+
+/// Small text box shown on hover.
+struct TextTooltip(SharedString);
+
+impl Render for TextTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(600.0))
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(0x3a3a3a))
+            .bg(rgb(0x2b2b2b))
+            .text_color(rgb(TEXT))
+            .text_sm()
+            .child(self.0.clone())
+    }
+}
+
+pub(crate) fn text_tooltip(
+    text: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_, cx| cx.new(|_| TextTooltip(text.clone())).into()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ResizeDrag {
+    column: &'static str,
+    start_x: Pixels,
+    start_width: f32,
+}
+
+impl SpikeApp {
+    pub(crate) fn apply_resize_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = self.resizing else { return };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.finish_resize(cx);
+            return;
+        }
+        let delta = (event.position.x - drag.start_x).as_f32();
+        let width = (drag.start_width + delta).clamp(column_style(drag.column).min, MAX_WIDTH);
+        if self.layouts.active().content.widths.get(drag.column) != Some(&width) {
+            self.layouts.set_width(drag.column, width);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn finish_resize(&mut self, cx: &mut Context<Self>) {
+        if self.resizing.take().is_some() {
+            self.persist_preferences(cx);
+            cx.notify();
+        }
+    }
+
+    fn start_resize(
+        &mut self,
+        column: &'static str,
+        width: f32,
+        event: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        self.record_resize();
+        if column == "name" {
+            self.layouts.set_name_auto_grow(false);
+            self.layouts.set_width(column, width);
+        }
+        self.notice_undo = None;
+        self.resizing = Some(ResizeDrag {
+            column,
+            start_x: event.position.x,
+            start_width: width,
+        });
+        cx.notify();
+    }
+
+    fn toggle_sort(&mut self, column: ProcessSortColumn, cx: &mut Context<Self>) {
+        let sort = process_sort(&self.layouts.active().content).toggled(column);
+        self.update_layouts(cx, |layouts| {
+            layouts.set_sort(SavedSort {
+                column: sort.column.part_id().to_string(),
+                descending: sort.direction == SortDirection::Descending,
+            });
+        });
+    }
+}
+
+pub(crate) fn render_header(
+    app: &SpikeApp,
+    widths: &[(&'static str, f32)],
+    cx: &mut Context<SpikeApp>,
+) -> AnyElement {
+    let sort = process_sort(&app.layouts.active().content);
+    let mut header = div()
+        .id("table-header")
+        .flex()
+        .flex_row()
+        .items_stretch()
+        .h(px(48.0))
+        .flex_shrink_0()
+        .bg(rgb(HEADER_BG))
+        .border_b_1()
+        .border_color(rgb(0x343434))
+        .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
+            this.apply_resize_drag(event, cx);
+        }));
+    for &(id, width) in widths {
+        let Some(column) = part(Area::Columns, id) else {
+            continue;
+        };
+        let Some(sort_column) = ProcessSortColumn::from_part_id(id) else {
+            continue;
+        };
+        let arrow = match sort.direction {
+            _ if sort.column != sort_column => "",
+            SortDirection::Ascending => " ↑",
+            SortDirection::Descending => " ↓",
+        };
+        let label = format!("{}{arrow}", column.label);
+        let mut cell = if app.customizing() {
+            editable(app, column, Flow::Row, column.label.into_any_element(), cx)
+                .h_full()
+                .w(px(width))
+                .flex_shrink_0()
+                .text_xs()
+        } else {
+            sortable_header(app, column, sort_column, label, width, cx)
+        };
+        cell = cell
+            .child(
+                div()
+                    .absolute()
+                    .right_0()
+                    .top_1()
+                    .bottom_1()
+                    .w(px(1.0))
+                    .bg(rgb(0x343434)),
+            )
+            .child(
+                div()
+                    .id(("col-resize", column_key(id)))
+                    .absolute()
+                    .right(px(-5.0))
+                    .top_0()
+                    .h(px(48.0))
+                    .w(px(10.0))
+                    .cursor_col_resize()
+                    .hover(|s| s.bg(rgb(0x4a4a4a)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                            cx.stop_propagation();
+                            this.start_resize(id, width, event, cx);
+                        }),
+                    ),
+            );
+        header = header.child(cell);
+    }
+    header.into_any_element()
+}
+
+fn sortable_header(
+    app: &SpikeApp,
+    column: &'static PartSpec,
+    sort_column: ProcessSortColumn,
+    label: String,
+    width: f32,
+    cx: &mut Context<SpikeApp>,
+) -> gpui::Stateful<gpui::Div> {
+    let id = column.id;
+    let mut cell = div()
+        .id(("header-cell", column_key(id)))
+        .relative()
+        .flex()
+        .items_center()
+        .h_full()
+        .w(px(width))
+        .flex_shrink_0()
+        .px_2()
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(0x2d2d2d)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                this.toggle_sort(sort_column, cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                this.open_part_menu(Area::Columns, id, event, cx);
+            }),
+        );
+    if column_style(id).metric {
+        cell = cell
+            .flex_col()
+            .items_end()
+            .justify_center()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(TEXT))
+                    .child(header_percent(
+                        id,
+                        app.snapshot.as_ref().map(|snapshot| &snapshot.system),
+                    )),
+            )
+            .child(div().text_xs().text_color(rgb(MUTED)).child(label));
+    } else {
+        cell = cell
+            .justify_start()
+            .text_xs()
+            .text_color(rgb(MUTED))
+            .child(label);
+    }
+    cell
+}
+
+/// Stable number for element IDs, independent of the column's position.
+fn column_key(id: &str) -> usize {
+    tm_core::catalog()
+        .iter()
+        .position(|part| part.area == Area::Columns && part.id == id)
+        .unwrap_or(usize::MAX)
+}
+
+pub(crate) struct CellContext {
+    pub collected: DataNeeds,
+    pub total_ram: u64,
+    pub lead: &'static str,
+    pub selected: bool,
+}
+
+pub(crate) fn render_cell(
+    id: &'static str,
+    data: &FlatProcess,
+    width: f32,
+    context: &CellContext,
+) -> AnyElement {
+    let process = &data.process;
+    let (text, known) = cell_value(id, process, context.collected).into_text();
+    if column_style(id).metric {
+        let cell = metric_cell(text, width, heat_hex(id, process, context.total_ram));
+        if id == "ram_full" && data.is_root && data.group_size > 1 {
+            return cell
+                .id(("cell-ram-full", process.key.pid as usize))
+                .tooltip(text_tooltip(
+                    "Approximate: shared memory can be counted more than once.",
+                ))
+                .into_any_element();
+        }
+        return cell.into_any_element();
+    }
+
+    let color = match id {
+        _ if !known => DIM,
+        "name" if data.is_root => TEXT,
+        _ if context.selected => TEXT,
+        "status" => GREEN,
+        _ => MUTED,
+    };
+    let tooltip = match id {
+        "name" => Some(format!(
+            "{} (PID {})",
+            one_line(&process.name),
+            process.key.pid
+        )),
+        "command_line" if known => process.details.command_line.clone(),
+        _ => None,
+    };
+    let cell = if id == context.lead {
+        lead_cell(data, text, width, color)
+    } else {
+        text_cell(&text, width, color)
+    };
+    match tooltip {
+        Some(tooltip) => cell
+            .id((
+                if id == "name" {
+                    "cell-name"
+                } else {
+                    "cell-command"
+                },
+                process.key.pid as usize,
+            ))
+            .tooltip(text_tooltip(tooltip))
+            .into_any_element(),
+        None => cell.into_any_element(),
+    }
+}
+
+/// Expand arrow, icon, and text.
+fn lead_cell(data: &FlatProcess, text: String, width: f32, color: u32) -> gpui::Div {
+    let indent = if data.is_root { 0.0 } else { 16.0 };
+    let mut arrow = div()
+        .w(px(16.0))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_color(rgb(MUTED));
+    if data.is_root && data.has_children {
+        arrow = arrow.child(if data.expanded { "▾" } else { "▸" });
+    }
+    let icon: AnyElement = match data.icon.clone() {
+        Some(icon) => img(icon)
+            .w(px(16.0))
+            .h(px(16.0))
+            .flex_shrink_0()
+            .object_fit(ObjectFit::Contain)
+            .into_any_element(),
+        None => div()
+            .w(px(16.0))
+            .h(px(16.0))
+            .flex_shrink_0()
+            .rounded_sm()
+            .bg(rgb(0x343a40))
+            .into_any_element(),
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .w(px(width))
+        .flex_shrink_0()
+        .h_full()
+        .pl(px(12.0 + indent))
+        .pr(px(6.0))
+        .child(arrow)
+        .child(icon)
+        .child(
+            div()
+                .ml(px(8.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_color(rgb(color))
+                .child(text),
+        )
+}
+
+fn text_cell(text: &str, width: f32, color: u32) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .w(px(width))
+        .flex_shrink_0()
+        .h_full()
+        .px_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_color(rgb(color))
+                .child(text.to_string()),
+        )
+}
+
+pub(crate) fn metric_cell(text: String, width: f32, bg: u32) -> gpui::Div {
+    let color = if matches!(text.as_str(), "—" | "-" | "…") {
+        DIM
+    } else {
+        TEXT
+    };
+    div()
+        .flex()
+        .justify_end()
+        .items_center()
+        .w(px(width))
+        .flex_shrink_0()
+        .h(px(26.0))
+        .px_1()
+        .bg(rgb(bg))
+        .text_color(rgb(color))
+        .child(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tm_core::{BuiltIn, ProcessKey, ProcessSort, build_process_groups, catalog};
+
+    fn process(pid: u32, parent_pid: u32) -> ProcessSnapshot {
+        ProcessSnapshot {
+            key: ProcessKey {
+                pid,
+                start_time_100ns: u64::from(pid),
+            },
+            name: "browser.exe".to_string(),
+            description: Some("Web Browser".to_string()),
+            parent_pid,
+            executable_path: None,
+            is_windows_image: false,
+            has_window: false,
+            app_id: None,
+            publisher: None,
+            efficiency_mode: false,
+            cpu_percent: 0.0,
+            working_set_bytes: None,
+            private_working_set_bytes: None,
+            private_bytes: 0,
+            disk_bytes_per_sec: 0.0,
+            network_megabits_per_sec: None,
+            gpu_percent: None,
+            details: Default::default(),
+        }
+    }
+
+    fn width(widths: &[(&str, f32)], id: &str) -> f32 {
+        widths.iter().find(|(column, _)| *column == id).unwrap().1
+    }
+
+    #[test]
+    fn name_fills_spare_width_only_when_shown_and_growing() {
+        let mut content = LayoutContent::built_in(BuiltIn::Simple);
+        // CPU 76 + RAM 88 leaves 836.
+        assert_eq!(width(&column_widths(&content, 1000.0), "name"), 836.0);
+        // Never narrower than its minimum.
+        assert_eq!(width(&column_widths(&content, 200.0), "name"), 100.0);
+        content.name_auto_grow = false;
+        assert_eq!(width(&column_widths(&content, 1000.0), "name"), 420.0);
+        content.name_auto_grow = true;
+        content.columns = vec!["pid".to_string(), "cpu".to_string()];
+        assert_eq!(
+            column_widths(&content, 1000.0),
+            [("pid", 72.0), ("cpu", 76.0)]
+        );
+    }
+
+    #[test]
+    fn unusable_saved_widths_are_corrected() {
+        let mut content = LayoutContent::built_in(BuiltIn::Simple);
+        content.widths.insert("cpu".to_string(), 5.0);
+        content.widths.insert("ram".to_string(), f32::NAN);
+        let widths = column_widths(&content, 1000.0);
+        assert_eq!(width(&widths, "cpu"), 68.0);
+        assert_eq!(width(&widths, "ram"), 88.0);
+        content.widths.insert("cpu".to_string(), 9_000.0);
+        assert_eq!(width(&column_widths(&content, 1000.0), "cpu"), 1400.0);
+    }
+
+    #[test]
+    fn data_that_is_not_collected_is_never_a_number() {
+        let mut process = process(1, 0);
+        for id in ["ram", "gpu", "network", "command_line"] {
+            assert_eq!(
+                cell_value(id, &process, DataNeeds::NONE),
+                CellValue::Waiting,
+                "{id}"
+            );
+            assert!(
+                matches!(
+                    cell_value(id, &process, DataNeeds::ALL),
+                    CellValue::Missing(_)
+                ),
+                "{id}"
+            );
+        }
+        process.private_working_set_bytes = Some(0);
+        assert!(matches!(
+            cell_value("ram", &process, DataNeeds::ALL),
+            CellValue::Text(_)
+        ));
+    }
+
+    #[test]
+    fn every_catalog_column_has_a_value_and_style() {
+        for part in catalog().iter().filter(|part| part.area == Area::Columns) {
+            let style = column_style(part.id);
+            assert!(style.default >= style.min, "{}", part.id);
+            cell_value(part.id, &process(1, 0), DataNeeds::ALL);
+        }
+    }
+
+    #[test]
+    fn names_show_the_software_and_the_process() {
+        let mut process = process(7, 0);
+        let text = |id: &str, process: &ProcessSnapshot| cell_value(id, process, DataNeeds::ALL);
+        assert_eq!(
+            text("name", &process),
+            CellValue::Text("Web Browser".to_string())
+        );
+        assert_eq!(
+            text("process_name", &process),
+            CellValue::Text("browser.exe".to_string())
+        );
+        process.description = None;
+        assert_eq!(
+            text("name", &process),
+            CellValue::Text("browser.exe".to_string())
+        );
+    }
+
+    #[test]
+    fn group_rows_show_their_main_process() {
+        let groups =
+            build_process_groups(&[process(41, 40), process(40, 0)], ProcessSort::default());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            cell_value("pid", &groups[0].aggregate, DataNeeds::ALL),
+            CellValue::Text("40".to_string())
+        );
+    }
+
+    #[test]
+    fn a_multi_line_command_line_stays_in_its_row() {
+        let mut process = process(7, 0);
+        process.details.command_line = Some("python -c \"a\nb\"".to_string());
+        assert_eq!(
+            cell_value("command_line", &process, DataNeeds::ALL),
+            CellValue::Text("python -c \"a b\"".to_string())
+        );
+    }
+}

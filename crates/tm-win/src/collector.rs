@@ -5,7 +5,8 @@ use std::slice;
 use std::time::{Duration, Instant};
 
 use tm_core::{
-    CpuTimes, IntegrationStatus, ProcessDetails, ProcessKey, ProcessReading, SystemReading,
+    CpuTimes, DataNeeds, IntegrationStatus, ProcessDetails, ProcessKey, ProcessReading,
+    SystemReading, clean_description,
 };
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, UNICODE_STRING};
@@ -52,7 +53,13 @@ struct StaticProcessDetails {
     user_name: Option<String>,
     architecture: Option<String>,
     platform: Option<String>,
-    command_line: Option<String>,
+}
+
+/// Strings from an executable's version resource.
+#[derive(Debug, Clone, Default)]
+struct VersionInfo {
+    publisher: Option<String>,
+    description: Option<String>,
 }
 
 /// One complete raw collection from Windows.
@@ -60,6 +67,9 @@ struct StaticProcessDetails {
 pub struct Collection {
     pub system: SystemReading,
     pub processes: Vec<ProcessReading>,
+    /// Optional data in this collection. A counter that was just switched on
+    /// is left out until it has real values.
+    pub collected: DataNeeds,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -81,29 +91,30 @@ pub struct WindowsCollector {
     network_totals: HashMap<ProcessKey, u64>,
     windows_dir: Option<String>,
     path_by_key: HashMap<ProcessKey, Option<String>>,
-    publisher_by_key: HashMap<ProcessKey, Option<String>>,
-    publisher_by_path: HashMap<String, Option<String>>,
+    version_info_by_key: HashMap<ProcessKey, VersionInfo>,
+    version_info_by_path: HashMap<String, VersionInfo>,
     static_details_by_key: HashMap<ProcessKey, StaticProcessDetails>,
+    command_line_by_key: HashMap<ProcessKey, Option<String>>,
+    /// What the last collection asked for.
+    needs: DataNeeds,
     integration: IntegrationStatus,
     integration_refreshed: Option<Instant>,
 }
 
 impl Default for WindowsCollector {
     fn default() -> Self {
-        Self::new()
+        Self::new(DataNeeds::ALL)
     }
 }
 
 impl WindowsCollector {
-    pub fn new() -> Self {
-        let network = NetworkMonitor::start();
-        if network.is_none() {
-            log::info!(
-                "per-process network accounting is unavailable; starting a real-time ETW session requires elevation"
-            );
-        }
+    pub fn new(needs: DataNeeds) -> Self {
+        let network = needs
+            .contains(DataNeeds::PROCESS_NETWORK)
+            .then(start_network)
+            .flatten();
         Self {
-            pdh: PdhSampler::new(),
+            pdh: PdhSampler::new(needs),
             devices: DeviceCatalog::new(),
             services: ServiceCatalog::new(),
             network,
@@ -112,9 +123,11 @@ impl WindowsCollector {
                 .ok()
                 .map(|root| root.to_ascii_lowercase()),
             path_by_key: HashMap::new(),
-            publisher_by_key: HashMap::new(),
-            publisher_by_path: HashMap::new(),
+            version_info_by_key: HashMap::new(),
+            version_info_by_path: HashMap::new(),
             static_details_by_key: HashMap::new(),
+            command_line_by_key: HashMap::new(),
+            needs,
             integration: IntegrationStatus::default(),
             integration_refreshed: None,
         }
@@ -124,16 +137,29 @@ impl WindowsCollector {
     ///
     /// Processes that cannot be opened (protected or elevated processes) are
     /// still listed, with zero counters and no publisher.
-    pub fn collect(&mut self) -> Result<Collection, CollectError> {
+    ///
+    /// Data outside `needs` is not collected at all, and is left empty rather
+    /// than zero.
+    pub fn collect(&mut self, needs: DataNeeds) -> Result<Collection, CollectError> {
+        self.apply_needs(needs);
         let pdh_sample = self
             .pdh
             .as_mut()
             .map(PdhSampler::sample)
             .unwrap_or_default();
+        // Counters need a sample or two before they have values. Without PDH
+        // they never will, which counts as unavailable instead of waiting.
+        const PDH_DATA: DataNeeds = DataNeeds::GPU.union(DataNeeds::PRIVATE_RAM);
+        let collected = match &self.pdh {
+            Some(pdh) => needs.without(PDH_DATA.without(pdh.ready())),
+            None => needs,
+        };
         self.devices.refresh_if_needed();
         let mut system = collect_system(&pdh_sample)?;
         system.devices = self.devices.snapshot(&pdh_sample);
-        system.services = self.services.snapshot();
+        if needs.contains(DataNeeds::SERVICES) {
+            system.services = self.services.snapshot();
+        }
         let refresh_integration = self
             .integration_refreshed
             .map(|last| last.elapsed() >= Duration::from_secs(2))
@@ -147,14 +173,37 @@ impl WindowsCollector {
             .network
             .as_ref()
             .and_then(NetworkMonitor::take_window_bytes);
-        let processes = self.collect_processes(&pdh_sample, network_window.as_ref())?;
-        Ok(Collection { system, processes })
+        let processes = self.collect_processes(&pdh_sample, network_window.as_ref(), collected)?;
+        Ok(Collection {
+            system,
+            processes,
+            collected,
+        })
+    }
+
+    /// Start or stop data sources when the layout's needs change.
+    fn apply_needs(&mut self, needs: DataNeeds) {
+        if needs == self.needs {
+            return;
+        }
+        let wants_network = needs.contains(DataNeeds::PROCESS_NETWORK);
+        if wants_network != self.needs.contains(DataNeeds::PROCESS_NETWORK) {
+            // Dropping the monitor stops its ETW session.
+            self.network = wants_network.then(start_network).flatten();
+            self.network_totals.clear();
+            self.integration_refreshed = None;
+        }
+        if let Some(pdh) = &mut self.pdh {
+            pdh.set_needs(needs);
+        }
+        self.needs = needs;
     }
 
     fn collect_processes(
         &mut self,
         pdh: &PdhSample,
         network_window: Option<&HashMap<u32, u64>>,
+        collected: DataNeeds,
     ) -> Result<Vec<ProcessReading>, CollectError> {
         // SAFETY: `TH32CS_SNAPPROCESS` with process ID 0 requests a snapshot of
         // all processes. The returned handle is owned by `OwnedHandle`.
@@ -170,7 +219,11 @@ impl WindowsCollector {
         unsafe { Process32FirstW(snapshot.0, &mut entry as *mut PROCESSENTRY32W)? };
 
         let window_pids = collect_window_pids();
-        let thread_counts = collect_thread_counts();
+        let thread_counts = if collected.contains(DataNeeds::DETAILS) {
+            collect_thread_counts()
+        } else {
+            HashMap::new()
+        };
         let mut processes = Vec::with_capacity(256);
         let mut seen_keys = HashSet::with_capacity(256);
 
@@ -179,7 +232,15 @@ impl WindowsCollector {
             let parent_pid = entry.th32ParentProcessID;
             let name = utf16_nul_terminated(&entry.szExeFile);
             let has_window = window_pids.contains(&pid);
-            let reading = self.read_process(pid, parent_pid, name, has_window, pdh, &thread_counts);
+            let reading = self.read_process(
+                pid,
+                parent_pid,
+                name,
+                has_window,
+                pdh,
+                &thread_counts,
+                collected,
+            );
             seen_keys.insert(reading.key);
             processes.push(reading);
 
@@ -189,10 +250,12 @@ impl WindowsCollector {
             }
         }
 
-        self.publisher_by_key
+        self.version_info_by_key
             .retain(|key, _| seen_keys.contains(key));
         self.path_by_key.retain(|key, _| seen_keys.contains(key));
         self.static_details_by_key
+            .retain(|key, _| seen_keys.contains(key));
+        self.command_line_by_key
             .retain(|key, _| seen_keys.contains(key));
         self.network_totals.retain(|key, _| seen_keys.contains(key));
 
@@ -208,6 +271,7 @@ impl WindowsCollector {
         Ok(processes)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn read_process(
         &mut self,
         pid: u32,
@@ -216,6 +280,7 @@ impl WindowsCollector {
         has_window: bool,
         pdh: &PdhSample,
         thread_counts: &HashMap<u32, u32>,
+        collected: DataNeeds,
     ) -> ProcessReading {
         let opened = open_process(pid);
         let counters = opened
@@ -239,17 +304,23 @@ impl WindowsCollector {
             }
         };
 
-        let publisher = match self.publisher_by_key.get(&key) {
+        let VersionInfo {
+            publisher,
+            description,
+        } = match self.version_info_by_key.get(&key) {
             Some(cached) => cached.clone(),
             None => {
-                let publisher = executable_path.as_deref().and_then(|path| {
-                    self.publisher_by_path
-                        .entry(path.to_string())
-                        .or_insert_with(|| publisher_for_path(path))
-                        .clone()
-                });
-                self.publisher_by_key.insert(key, publisher.clone());
-                publisher
+                let info = executable_path
+                    .as_deref()
+                    .map(|path| {
+                        self.version_info_by_path
+                            .entry(path.to_string())
+                            .or_insert_with(|| version_info_for_path(path))
+                            .clone()
+                    })
+                    .unwrap_or_default();
+                self.version_info_by_key.insert(key, info.clone());
+                info
             }
         };
 
@@ -258,22 +329,47 @@ impl WindowsCollector {
             .is_some_and(|path| is_windows_path(path, self.windows_dir.as_deref()))
             || is_known_windows_process(&name);
 
-        let static_details = match self.static_details_by_key.get(&key) {
-            Some(details) => details.clone(),
-            None => {
-                let details = opened
-                    .as_ref()
-                    .map(|handle| query_static_process_details(handle.0))
-                    .unwrap_or_default();
-                self.static_details_by_key.insert(key, details.clone());
-                details
-            }
+        // Cached separately, so switching one on later still fills in
+        // processes that were already running.
+        let wants_details = collected.contains(DataNeeds::DETAILS);
+        let static_details = if wants_details {
+            self.static_details_by_key
+                .entry(key)
+                .or_insert_with(|| {
+                    opened
+                        .as_ref()
+                        .map(|handle| query_static_process_details(handle.0))
+                        .unwrap_or_default()
+                })
+                .clone()
+        } else {
+            StaticProcessDetails::default()
         };
-        let handle_count = opened
-            .as_ref()
+        let command_line = if collected.contains(DataNeeds::COMMAND_LINE) {
+            self.command_line_by_key
+                .entry(key)
+                .or_insert_with(|| {
+                    opened
+                        .as_ref()
+                        .and_then(|handle| query_command_line(handle.0))
+                })
+                .clone()
+        } else {
+            None
+        };
+        let details_handle = opened.as_ref().filter(|_| wants_details);
+        let handle_count = details_handle
             .and_then(|handle| query_handle_count(handle.0))
             .unwrap_or(0);
-        let priority = opened.as_ref().and_then(|handle| query_priority(handle.0));
+        let priority = details_handle.and_then(|handle| query_priority(handle.0));
+        let private_working_set_bytes = if collected.contains(DataNeeds::PRIVATE_RAM) {
+            pdh.private_working_set_by_pid
+                .get(&pid)
+                .copied()
+                .or(counters.working_set_bytes)
+        } else {
+            None
+        };
         let details = ProcessDetails {
             suspended: false,
             user_name: static_details.user_name,
@@ -286,12 +382,13 @@ impl WindowsCollector {
             nonpaged_pool_bytes: counters.nonpaged_pool_bytes,
             thread_count: thread_counts.get(&pid).copied().unwrap_or(0),
             handle_count,
-            command_line: static_details.command_line,
+            command_line,
         };
 
         ProcessReading {
             key,
             name,
+            description,
             parent_pid,
             executable_path,
             is_windows_image,
@@ -303,18 +400,27 @@ impl WindowsCollector {
             efficiency_mode: counters.efficiency_mode,
             cpu_time_100ns: counters.cpu_time_100ns,
             working_set_bytes: counters.working_set_bytes,
-            private_working_set_bytes: pdh
-                .private_working_set_by_pid
-                .get(&pid)
-                .copied()
-                .unwrap_or(counters.working_set_bytes),
+            private_working_set_bytes,
             private_bytes: counters.private_bytes,
             disk_bytes_total: counters.disk_bytes_total,
             network_bytes_total: None,
-            gpu_percent: pdh.gpu_percent_by_pid.get(&pid).copied(),
+            gpu_percent: collected
+                .contains(DataNeeds::GPU)
+                .then(|| pdh.gpu_percent_by_pid.get(&pid).copied())
+                .flatten(),
             details,
         }
     }
+}
+
+fn start_network() -> Option<NetworkMonitor> {
+    let network = NetworkMonitor::start();
+    if network.is_none() {
+        log::info!(
+            "per-process network accounting is unavailable; starting a real-time ETW session requires elevation"
+        );
+    }
+    network
 }
 
 fn collect_thread_counts() -> HashMap<u32, u32> {
@@ -345,7 +451,6 @@ fn query_static_process_details(handle: HANDLE) -> StaticProcessDetails {
         user_name: query_process_user(handle),
         architecture,
         platform,
-        command_line: query_command_line(handle),
     }
 }
 
@@ -709,7 +814,7 @@ fn open_process(pid: u32) -> Option<OwnedHandle> {
 struct ProcessCounters {
     creation_time_100ns: u64,
     cpu_time_100ns: u64,
-    working_set_bytes: u64,
+    working_set_bytes: Option<u64>,
     private_bytes: u64,
     paged_pool_bytes: u64,
     nonpaged_pool_bytes: u64,
@@ -768,11 +873,7 @@ fn query_process_counters(handle: HANDLE) -> ProcessCounters {
         } else {
             0
         },
-        working_set_bytes: if memory_ok {
-            counters.WorkingSetSize as u64
-        } else {
-            0
-        },
+        working_set_bytes: memory_ok.then_some(counters.WorkingSetSize as u64),
         private_bytes: if memory_ok {
             counters.PrivateUsage as u64
         } else {
@@ -839,7 +940,23 @@ fn query_full_image_path(handle: HANDLE) -> Option<String> {
     Some(String::from_utf16_lossy(&buffer[..len]))
 }
 
-fn publisher_for_path(path: &str) -> Option<String> {
+fn version_info_for_path(path: &str) -> VersionInfo {
+    let Some(block) = version_block(path) else {
+        return VersionInfo::default();
+    };
+    let translations = version_translations(&block);
+    let find = |field: &str| {
+        translations.iter().find_map(|&(language, code_page)| {
+            query_version_string(&block, language, code_page, field)
+        })
+    };
+    VersionInfo {
+        publisher: find("CompanyName"),
+        description: find("FileDescription").and_then(|raw| clean_description(&raw)),
+    }
+}
+
+fn version_block(path: &str) -> Option<Vec<u8>> {
     let wide_path = wide_string(path);
     // SAFETY: The path is nul-terminated UTF-16. A zero size means there is no
     // version resource or the file cannot be read.
@@ -859,7 +976,12 @@ fn publisher_for_path(path: &str) -> Option<String> {
         )
     }
     .ok()?;
+    Some(block)
+}
 
+/// Language and code page pairs to try, best first.
+fn version_translations(block: &[u8]) -> Vec<(u16, u16)> {
+    let mut translations = Vec::new();
     let translations_query = wide_string(r"\VarFileInfo\Translation");
     let mut translations_ptr = std::ptr::null_mut();
     let mut translations_len = 0u32;
@@ -884,22 +1006,28 @@ fn publisher_for_path(path: &str) -> Option<String> {
                 translations_len as usize / 2,
             )
         };
-        for pair in pairs.as_chunks::<2>().0 {
-            if let Some(publisher) = query_company_name(&block, pair[0], pair[1]) {
-                return Some(publisher);
-            }
-        }
+        translations.extend(
+            pairs
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| (pair[0], pair[1])),
+        );
     }
 
     // Some resources omit the translation table; try common English entries.
-    [(0x0409u16, 0x04b0u16), (0x0409, 0x04e4), (0x0409, 0x0000)]
-        .into_iter()
-        .find_map(|(language, code_page)| query_company_name(&block, language, code_page))
+    translations.extend([(0x0409, 0x04b0), (0x0409, 0x04e4), (0x0409, 0x0000)]);
+    translations
 }
 
-fn query_company_name(block: &[u8], language: u16, code_page: u16) -> Option<String> {
+fn query_version_string(
+    block: &[u8],
+    language: u16,
+    code_page: u16,
+    field: &str,
+) -> Option<String> {
     let query = wide_string(&format!(
-        "\\StringFileInfo\\{language:04x}{code_page:04x}\\CompanyName"
+        "\\StringFileInfo\\{language:04x}{code_page:04x}\\{field}"
     ));
     let mut value_ptr = std::ptr::null_mut();
     let mut value_len = 0u32;
@@ -922,11 +1050,11 @@ fn query_company_name(block: &[u8], language: u16, code_page: u16) -> Option<Str
     // SAFETY: For string values, `value_len` is the number of UTF-16 code
     // units in the returned buffer.
     let units = unsafe { slice::from_raw_parts(value_ptr as *const u16, value_len as usize) };
-    let publisher = String::from_utf16_lossy(units)
+    let value = String::from_utf16_lossy(units)
         .trim_matches('\0')
         .trim()
         .to_string();
-    (!publisher.is_empty()).then_some(publisher)
+    (!value.is_empty()).then_some(value)
 }
 
 struct OwnedHandle(HANDLE);
@@ -987,8 +1115,10 @@ mod tests {
     fn collection_finds_the_current_process_and_positive_memory_totals() {
         // SAFETY: `GetCurrentProcessId` has no preconditions.
         let current_pid = unsafe { GetCurrentProcessId() };
-        let mut collector = WindowsCollector::new();
-        let collection = collector.collect().expect("collection should succeed");
+        let mut collector = WindowsCollector::new(DataNeeds::ALL);
+        let collection = collector
+            .collect(DataNeeds::ALL)
+            .expect("collection should succeed");
 
         assert!(collection.system.physical_total_bytes > 0);
         assert!(collection.system.commit_limit_bytes > 0);
@@ -1001,7 +1131,7 @@ mod tests {
             .find(|process| process.key.pid == current_pid)
             .expect("current process should be present");
         assert!(current.name.to_ascii_lowercase().ends_with(".exe"));
-        assert!(current.working_set_bytes > 0);
+        assert!(current.working_set_bytes.is_some_and(|bytes| bytes > 0));
         assert!(current.details.thread_count > 0);
         assert!(current.details.handle_count > 0);
         assert!(current.details.architecture.is_some());
@@ -1028,16 +1158,77 @@ mod tests {
     }
 
     #[test]
-    fn publisher_lookup_reads_a_system_executable_when_present() {
+    fn version_info_reads_a_system_file_when_present() {
         let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
         let candidate = std::path::PathBuf::from(system_root)
             .join("System32")
             .join("kernel32.dll");
         if candidate.is_file() {
-            let publisher = publisher_for_path(&candidate.to_string_lossy());
-            if let Some(publisher) = publisher {
-                assert!(!publisher.trim().is_empty());
+            let info = version_info_for_path(&candidate.to_string_lossy());
+            for value in [info.publisher, info.description] {
+                assert!(!value.expect("kernel32 has version info").trim().is_empty());
             }
         }
+    }
+
+    fn own_process(collection: &Collection) -> &ProcessReading {
+        // SAFETY: `GetCurrentProcessId` has no preconditions.
+        let pid = unsafe { GetCurrentProcessId() };
+        collection
+            .processes
+            .iter()
+            .find(|process| process.key.pid == pid)
+            .expect("current process should be present")
+    }
+
+    #[test]
+    fn skipped_data_is_absent_not_zero() {
+        let mut collector = WindowsCollector::new(DataNeeds::NONE);
+        let collection = collector.collect(DataNeeds::NONE).unwrap();
+        assert_eq!(collection.collected, DataNeeds::NONE);
+        assert!(collection.system.services.is_empty());
+        assert_eq!(collection.system.gpu_percent, None);
+        let own = own_process(&collection);
+        assert_eq!(own.private_working_set_bytes, None);
+        assert_eq!(own.gpu_percent, None);
+        assert_eq!(own.network_bytes_total, None);
+        assert_eq!(own.details.user_name, None);
+        assert_eq!(own.details.priority, None);
+        assert_eq!(own.details.command_line, None);
+        // Always collected.
+        assert!(own.working_set_bytes.is_some_and(|bytes| bytes > 0));
+        assert!(own.cpu_time_100ns > 0);
+        assert!(own.executable_path.is_some());
+    }
+
+    #[test]
+    fn data_returns_for_processes_already_running() {
+        let mut collector = WindowsCollector::new(DataNeeds::NONE);
+        collector.collect(DataNeeds::NONE).unwrap();
+        for _ in 0..2 {
+            collector.collect(DataNeeds::ALL).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let collection = collector.collect(DataNeeds::ALL).unwrap();
+        assert_eq!(collection.collected, DataNeeds::ALL);
+        assert!(!collection.system.services.is_empty());
+        let own = own_process(&collection);
+        assert!(own.details.command_line.is_some());
+        assert!(own.details.architecture.is_some());
+        assert!(own.details.thread_count > 0);
+        assert!(own.private_working_set_bytes.is_some());
+    }
+
+    #[test]
+    fn rates_are_not_reported_before_they_are_ready() {
+        let mut collector = WindowsCollector::new(DataNeeds::NONE);
+        collector.collect(DataNeeds::NONE).unwrap();
+        let first = collector.collect(DataNeeds::ALL).unwrap();
+        assert!(!first.collected.contains(DataNeeds::GPU));
+        assert!(first.collected.contains(DataNeeds::DETAILS));
+        // Turning something off again takes effect at once.
+        let off = collector.collect(DataNeeds::DETAILS).unwrap();
+        assert_eq!(off.collected, DataNeeds::DETAILS);
+        assert_eq!(own_process(&off).private_working_set_bytes, None);
     }
 }
