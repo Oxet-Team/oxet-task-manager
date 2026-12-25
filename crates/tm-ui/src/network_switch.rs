@@ -34,6 +34,15 @@ pub(crate) fn network_switch(
     }
 }
 
+/// Whether to count network use. Until someone chooses, it is on wherever
+/// Windows allows it without asking.
+pub(crate) fn network_wanted(chosen: Option<bool>, access: NetworkAccess) -> bool {
+    chosen.unwrap_or(matches!(
+        access,
+        NetworkAccess::Ready | NetworkAccess::Active
+    ))
+}
+
 /// Data to collect: what the layout shows, without network use while its
 /// switch is off.
 pub(crate) fn wanted_data(needs: DataNeeds, network_wanted: bool) -> DataNeeds {
@@ -45,13 +54,17 @@ pub(crate) fn wanted_data(needs: DataNeeds, network_wanted: bool) -> DataNeeds {
 }
 
 impl SpikeApp {
+    pub(crate) fn network_tracking(&self) -> bool {
+        network_wanted(self.network_use, self.network_at_start)
+    }
+
     pub(crate) fn network_switch(&self) -> NetworkSwitch {
         let Some(snapshot) = &self.snapshot else {
             return NetworkSwitch::Starting;
         };
         let integration = &snapshot.system.integration;
         network_switch(
-            self.network_tracking,
+            self.network_tracking(),
             integration.network_access,
             integration.network_error_code,
         )
@@ -73,7 +86,7 @@ impl SpikeApp {
     }
 
     fn set_network_tracking(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.network_tracking = on;
+        self.network_use = Some(on);
         self.request_data();
         self.persist_preferences(cx);
         cx.notify();
@@ -182,6 +195,20 @@ mod tests {
             network_switch(true, Ready, Some(5)),
             NetworkSwitch::Failed(5)
         );
+    }
+
+    #[test]
+    fn it_works_without_a_click_when_windows_already_allows_it() {
+        use NetworkAccess::{Active, NeedsSetup, Ready};
+        // Running as administrator, or the installer set up the helper.
+        assert!(network_wanted(None, Ready));
+        assert!(network_wanted(None, Active));
+        // Windows would have to ask first, so wait for a click.
+        assert!(!network_wanted(None, NeedsSetup));
+        assert!(!network_wanted(None, NetworkAccess::Unavailable));
+        // A choice always counts.
+        assert!(!network_wanted(Some(false), Ready));
+        assert!(network_wanted(Some(true), NeedsSetup));
     }
 
     #[test]

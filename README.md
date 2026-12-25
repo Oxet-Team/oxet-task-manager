@@ -56,7 +56,7 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
 - **Run new task:** custom dark dialog with optional UAC elevation (`runas`) and Enter/Escape handling.
 - **Efficiency mode toggle:** uses `SetProcessInformation(ProcessPowerThrottling)`; group rows apply it to every process in the group. Action results appear in auto-hiding toasts.
 - Collectors:
-  - Toolhelp + per-process handles for CPU, memory, I/O, and image path
+  - One system-wide process list (`NtQuerySystemInformation`) for CPU, memory, I/O, threads and handles, and per-process handles for the image path
   - `GetProcessInformation(ProcessPowerThrottling)` for Efficiency Mode
   - Executable version resources (`CompanyName`) for Publisher, cached per process/path
   - PDH counters for system disk, network link utilization, overall GPU, and per-PID GPU
@@ -68,7 +68,7 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
 
 Windows only gives administrators the system TCP/IP trace that shows network use per process. Oxet uses a small service for it, so you approve it once and Oxet itself stays a normal app. The Network **header** percentage always works.
 
-Turn it on with **Network: activate** in the Processes toolbar, or in **Settings > Integration > Network use per app**. The setting is off by default and is remembered. The installer sets up the service. The portable version asks for an administrator once, the first time you turn it on.
+Turn it on with **Network: activate** in the Processes toolbar, or in **Settings > Integration > Network use per app**. The installer sets up the service. The portable version asks for an administrator once, the first time you turn it on. If the service is set up, or Oxet runs as administrator, it is on from the start. You can turn it off at any time, and your choice is remembered.
 
 The service (`OxetNetworkHelper`) only counts bytes per process. It starts when Oxet needs it, stops 10 seconds after Oxet closes or stops showing Network, and is removed when you uninstall Oxet or choose **Remove helper**. While it runs, any signed-in user of the PC can read those counts. See [ADR 0004](docs/adr/0004-network-helper.md).
 
@@ -165,7 +165,7 @@ These are our own clearly stated definitions, not exact Windows Task Manager par
 - **Efficiency mode:** `ProcessPowerThrottling` state has `PROCESS_POWER_THROTTLING_EXECUTION_SPEED`; blank otherwise.
 - **Publisher:** `CompanyName` from the executable's version resource; `—` when unavailable or access is denied.
 
-Processes that cannot be opened are still listed, with zero counters and no publisher. CPU sampling currently opens each process on every refresh (default once per second); bulk collection via `NtQuerySystemInformation` is a planned optimization.
+CPU, RAM, disk, threads and handles come from one list Windows keeps for every process, so they are also right for protected processes and those of other users. Processes that cannot be opened have no path, publisher or command line.
 
 ## Initial resource targets
 

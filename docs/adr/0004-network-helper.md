@@ -12,7 +12,7 @@ A separate program, `oxet-network-helper.exe`, runs as a Windows service named `
 
 - **Set up once.** The installer registers the service, because it already runs as administrator. The portable version asks for one approval when the toggle is first turned on.
 - **Only while needed.** The service starts on demand. Oxet connects when the toggle is on and the layout shows Network. The service stops 10 seconds after the last connection closes, also when Oxet crashes.
-- **The toggle is a saved setting.** Off by default. While it is off, the service is never started.
+- **The toggle is a saved setting.** Until someone uses it, it is on when Windows already allows it: the service is set up, or Oxet runs as administrator. Otherwise it is off. While it is off, the service is never started.
 - **Removed on uninstall,** and from Settings.
 
 ## Safety

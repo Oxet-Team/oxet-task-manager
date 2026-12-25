@@ -50,7 +50,7 @@ use layout_switcher::{
     SwitcherMenu, layouts_settings, page_title, render_switcher_menu, reset_dialog, switcher_tabs,
     title_switcher,
 };
-use network_switch::{network_settings, wanted_data};
+use network_switch::{network_settings, network_wanted, wanted_data};
 use performance_page::{DeviceMenu, device_menu, performance_view};
 use process_parts::{render_menu, render_toolbar, shortcut_view, view_after_layout_change};
 use process_table::{
@@ -66,11 +66,11 @@ use tab_bar::{BarShape, bar_menu, render_tab_bar};
 use theme::{rgb, rgba, set_light_theme};
 use tm_core::{
     ActionResult, AppCommand, Area, DataNeeds, DiskDeviceSnapshot, EndPrompt, GpuDeviceSnapshot,
-    LayoutSet, NetworkDeviceSnapshot, Page, ProcessCategory, ProcessKey, ProcessSnapshot,
-    ProcessTarget, SavedSort, ServiceAction, ServiceSnapshot, Side, Snapshot, SystemSnapshot,
-    TabBar, TaskManagerIntegration, build_process_groups, end_task_prompt, filter_processes,
-    format_bytes, format_disk_rate, format_gpu_percent, format_network_rate, format_percent,
-    format_percent_header, process_tree,
+    LayoutSet, NetworkAccess, NetworkDeviceSnapshot, Page, ProcessCategory, ProcessKey,
+    ProcessSnapshot, ProcessTarget, SavedSort, ServiceAction, ServiceSnapshot, Side, Snapshot,
+    SystemSnapshot, TabBar, TaskManagerIntegration, build_process_groups, end_task_prompt,
+    filter_processes, format_bytes, format_disk_rate, format_gpu_percent, format_network_rate,
+    format_percent, format_percent_header, process_tree,
 };
 use toolbar::icons_only;
 
@@ -829,9 +829,9 @@ struct UiPrefs {
     restore_last_page: bool,
     #[serde(default = "default_refresh_ms")]
     refresh_ms: u64,
-    /// Network use per app is switched on.
-    #[serde(default)]
-    network_tracking: bool,
+    /// Network use per app, once someone switched it on or off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    network_use: Option<bool>,
     #[serde(default)]
     details_sort_column: usize,
     #[serde(default)]
@@ -893,7 +893,7 @@ impl Default for UiPrefs {
             confirm_end_task: true,
             restore_last_page: true,
             refresh_ms: default_refresh_ms(),
-            network_tracking: false,
+            network_use: None,
             details_sort_column: 0,
             details_sort_descending: false,
             active_layout: default_active_layout(),
@@ -1083,7 +1083,11 @@ struct SpikeApp {
     confirm_end_task: bool,
     restore_last_page: bool,
     refresh_ms: u64,
-    network_tracking: bool,
+    /// Network use per app, once someone switched it on or off.
+    network_use: Option<bool>,
+    /// What Windows allowed when Oxet started. Kept, so the switch does not
+    /// flip by itself later.
+    network_at_start: NetworkAccess,
     refresh_interval: Arc<AtomicU64>,
     /// Tells the sampler which optional data the layout shows.
     data_needs: Arc<AtomicU32>,
@@ -1195,7 +1199,7 @@ impl SpikeApp {
         let theme_mode = ThemeMode::from_pref(&preferences.theme);
         let confirm_end_task = preferences.confirm_end_task;
         let restore_last_page = preferences.restore_last_page;
-        let network_tracking = preferences.network_tracking;
+        let network_use = preferences.network_use;
         let refresh_ms = preferences.refresh_ms;
         refresh_interval.store(refresh_ms, Ordering::Relaxed);
         let mut layout_store = LayoutStore::new(LayoutStore::default_dir());
@@ -1283,7 +1287,8 @@ impl SpikeApp {
             confirm_end_task,
             restore_last_page,
             refresh_ms,
-            network_tracking,
+            network_use,
+            network_at_start: NetworkAccess::NeedsSetup,
             refresh_interval,
             data_needs,
             details_query: String::new(),
@@ -1332,7 +1337,7 @@ impl SpikeApp {
         preferences.confirm_end_task = self.confirm_end_task;
         preferences.restore_last_page = self.restore_last_page;
         preferences.refresh_ms = self.refresh_ms;
-        preferences.network_tracking = self.network_tracking;
+        preferences.network_use = self.network_use;
         preferences.active_layout = self.layouts.active().id.clone();
         preferences.layout_order = self
             .layouts
@@ -1402,7 +1407,7 @@ impl SpikeApp {
             .snapshot
             .as_ref()
             .map_or(DataNeeds::NONE, |snapshot| snapshot.collected);
-        if self.network_tracking {
+        if self.network_tracking() {
             collected
         } else {
             // Switched off, so there is nothing to wait for.
@@ -1413,7 +1418,7 @@ impl SpikeApp {
     /// Tell the sampler what to collect from now on.
     fn request_data(&self) {
         let needs = self.layouts.active().content.needs();
-        let needs = wanted_data(needs, self.network_tracking);
+        let needs = wanted_data(needs, self.network_tracking());
         self.data_needs.store(needs.bits(), Ordering::Relaxed);
     }
 
@@ -1484,6 +1489,10 @@ impl SpikeApp {
     }
 
     fn apply_snapshot(&mut self, snapshot: Snapshot) {
+        if self.snapshot.is_none() {
+            self.network_at_start = snapshot.system.integration.network_access;
+            self.request_data();
+        }
         self.history.record(&snapshot.system, snapshot.collected);
         self.processes.clear();
         self.processes.extend(snapshot.processes.iter().cloned());
@@ -1660,7 +1669,7 @@ impl SpikeApp {
         self.confirm_end_task = true;
         self.restore_last_page = true;
         self.refresh_ms = 1000;
-        self.network_tracking = false;
+        self.network_use = None;
         self.refresh_interval.store(1000, Ordering::Relaxed);
         self.layouts.reset_built_ins();
         self.switcher = SwitcherPosition::default();
@@ -4606,7 +4615,8 @@ pub fn initial_needs() -> DataNeeds {
         .set;
     wanted_data(
         layouts.active().content.needs(),
-        preferences.network_tracking,
+        // Whether Windows allows it is only known after the first sample.
+        network_wanted(preferences.network_use, NetworkAccess::NeedsSetup),
     )
 }
 

@@ -7,12 +7,17 @@ use std::collections::{HashMap, HashSet};
 
 use crate::model::{ProcessKey, ProcessSnapshot};
 
+/// The idle process and the kernel. All of Windows runs below them.
+const KERNEL_PIDS: [u32; 2] = [0, 4];
+
 /// Whether `parent` really started `child`. Unknown start times count as no,
-/// because ending an unrelated program is worse than leaving one out.
+/// because ending an unrelated program is worse than leaving one out. So does
+/// the kernel as a parent, because ending its tree would end Windows.
 pub fn is_child_of(child: &ProcessSnapshot, parent: &ProcessSnapshot) -> bool {
     let (child_started, parent_started) = (child.key.start_time_100ns, parent.key.start_time_100ns);
     child.parent_pid == parent.key.pid
         && child.key.pid != parent.key.pid
+        && !KERNEL_PIDS.contains(&parent.key.pid)
         && child_started != 0
         && parent_started != 0
         && parent_started <= child_started
@@ -132,6 +137,20 @@ mod tests {
             tree_pids(&processes, &[key(10, 500), key(20, 600)]),
             [10, 20, 30]
         );
+    }
+
+    #[test]
+    fn the_kernel_has_no_tree() {
+        // Windows itself runs below it, so ending its tree would end Windows.
+        let processes = [
+            process(0, 1, 0),
+            process(4, 1, 0),
+            process(600, 5, 4),
+            process(700, 6, 600),
+        ];
+        assert_eq!(tree_pids(&processes, &[key(0, 1)]), [0]);
+        assert_eq!(tree_pids(&processes, &[key(4, 1)]), [4]);
+        assert_eq!(tree_pids(&processes, &[key(600, 5)]), [600, 700]);
     }
 
     #[test]

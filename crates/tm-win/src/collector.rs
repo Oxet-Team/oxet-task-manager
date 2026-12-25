@@ -17,23 +17,15 @@ use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-    TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-};
-use windows::Win32::System::ProcessStatus::{
-    GetPerformanceInfo, GetProcessMemoryInfo, PERFORMANCE_INFORMATION, PROCESS_MEMORY_COUNTERS,
-    PROCESS_MEMORY_COUNTERS_EX,
-};
+use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows::Win32::System::SystemInformation::{
     GetSystemInfo, GlobalMemoryStatusEx, IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_AMD64,
     IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386, IMAGE_FILE_MACHINE_UNKNOWN, MEMORYSTATUSEX,
     SYSTEM_INFO,
 };
 use windows::Win32::System::Threading::{
-    GetPriorityClass, GetProcessHandleCount, GetProcessInformation, GetProcessIoCounters,
-    GetProcessTimes, GetSystemTimes, IO_COUNTERS, IsWow64Process2, OpenProcess, OpenProcessToken,
-    PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    GetPriorityClass, GetProcessInformation, GetSystemTimes, IsWow64Process2, OpenProcess,
+    OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
     PROCESS_QUERY_LIMITED_INFORMATION, ProcessPowerThrottling, QueryFullProcessImageNameW,
 };
@@ -46,6 +38,7 @@ use windows::core::{BOOL, PCWSTR, PWSTR};
 use crate::devices::DeviceCatalog;
 use crate::network::NetworkMonitor;
 use crate::pdh::{PdhSample, PdhSampler};
+use crate::process_list::{self, ListedProcess};
 use crate::services::ServiceCatalog;
 
 #[derive(Debug, Clone, Default)]
@@ -134,8 +127,8 @@ impl WindowsCollector {
 
     /// Collect system-wide and per-process counters.
     ///
-    /// Processes that cannot be opened (protected or elevated processes) are
-    /// still listed, with zero counters and no publisher.
+    /// Processes that cannot be opened (protected or elevated processes) still
+    /// have all their numbers, but no path, publisher or command line.
     ///
     /// Data outside `needs` is not collected at all, and is left empty rather
     /// than zero.
@@ -206,49 +199,15 @@ impl WindowsCollector {
         network_window: Option<&HashMap<u32, u64>>,
         collected: DataNeeds,
     ) -> Result<Vec<ProcessReading>, CollectError> {
-        // SAFETY: `TH32CS_SNAPPROCESS` with process ID 0 requests a snapshot of
-        // all processes. The returned handle is owned by `OwnedHandle`.
-        let snapshot =
-            OwnedHandle::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)? });
-
-        let mut entry = PROCESSENTRY32W {
-            dwSize: size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-
-        // SAFETY: The snapshot handle is valid and `entry.dwSize` is initialized.
-        unsafe { Process32FirstW(snapshot.0, &mut entry as *mut PROCESSENTRY32W)? };
-
+        let listed = process_list::read()?;
         let window_pids = collect_window_pids();
-        let thread_counts = if collected.contains(DataNeeds::DETAILS) {
-            collect_thread_counts()
-        } else {
-            HashMap::new()
-        };
-        let mut processes = Vec::with_capacity(256);
-        let mut seen_keys = HashSet::with_capacity(256);
-
-        loop {
-            let pid = entry.th32ProcessID;
-            let parent_pid = entry.th32ParentProcessID;
-            let name = utf16_nul_terminated(&entry.szExeFile);
-            let has_window = window_pids.contains(&pid);
-            let reading = self.read_process(
-                pid,
-                parent_pid,
-                name,
-                has_window,
-                pdh,
-                &thread_counts,
-                collected,
-            );
+        let mut processes = Vec::with_capacity(listed.len());
+        let mut seen_keys = HashSet::with_capacity(listed.len());
+        for process in listed {
+            let has_window = window_pids.contains(&process.pid);
+            let reading = self.read_process(process, has_window, pdh, collected);
             seen_keys.insert(reading.key);
             processes.push(reading);
-
-            // SAFETY: The snapshot handle and entry buffer remain valid.
-            if unsafe { Process32NextW(snapshot.0, &mut entry as *mut PROCESSENTRY32W) }.is_err() {
-                break;
-            }
         }
 
         self.version_info_by_key
@@ -272,26 +231,19 @@ impl WindowsCollector {
         Ok(processes)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn read_process(
         &mut self,
-        pid: u32,
-        parent_pid: u32,
-        name: String,
+        listed: ListedProcess,
         has_window: bool,
         pdh: &PdhSample,
-        thread_counts: &HashMap<u32, u32>,
         collected: DataNeeds,
     ) -> ProcessReading {
+        let pid = listed.pid;
+        let name = listed.name;
         let opened = open_process(pid);
-        let counters = opened
-            .as_ref()
-            .map(|handle| query_process_counters(handle.0))
-            .unwrap_or_default();
-
         let key = ProcessKey {
             pid,
-            start_time_100ns: counters.creation_time_100ns,
+            start_time_100ns: listed.start_time_100ns,
         };
 
         let executable_path = match self.path_by_key.get(&key) {
@@ -358,13 +310,12 @@ impl WindowsCollector {
         } else {
             None
         };
-        let details_handle = opened.as_ref().filter(|_| wants_details);
-        let handle_count = details_handle
-            .and_then(|handle| query_handle_count(handle.0))
-            .unwrap_or(0);
-        let priority = details_handle.and_then(|handle| query_priority(handle.0));
+        let priority = opened
+            .as_ref()
+            .filter(|_| wants_details)
+            .and_then(|handle| query_priority(handle.0));
         let private_working_set_bytes = if collected.contains(DataNeeds::PRIVATE_RAM) {
-            private_ram(pid, pdh, counters.working_set_bytes)
+            private_ram(pid, pdh, listed.private_working_set_bytes)
         } else {
             None
         };
@@ -374,12 +325,12 @@ impl WindowsCollector {
             architecture: static_details.architecture,
             platform: static_details.platform,
             priority,
-            cpu_time_100ns: counters.cpu_time_100ns,
-            commit_bytes: counters.private_bytes,
-            paged_pool_bytes: counters.paged_pool_bytes,
-            nonpaged_pool_bytes: counters.nonpaged_pool_bytes,
-            thread_count: thread_counts.get(&pid).copied().unwrap_or(0),
-            handle_count,
+            cpu_time_100ns: listed.cpu_time_100ns,
+            commit_bytes: listed.private_bytes,
+            paged_pool_bytes: listed.paged_pool_bytes,
+            nonpaged_pool_bytes: listed.nonpaged_pool_bytes,
+            thread_count: listed.thread_count,
+            handle_count: listed.handle_count,
             command_line,
         };
 
@@ -387,7 +338,7 @@ impl WindowsCollector {
             key,
             name,
             description,
-            parent_pid,
+            parent_pid: listed.parent_pid,
             executable_path,
             is_windows_image,
             has_window,
@@ -395,12 +346,14 @@ impl WindowsCollector {
                 .as_ref()
                 .and_then(|handle| query_app_user_model_id(handle.0)),
             publisher,
-            efficiency_mode: counters.efficiency_mode,
-            cpu_time_100ns: counters.cpu_time_100ns,
-            working_set_bytes: counters.working_set_bytes,
+            efficiency_mode: opened
+                .as_ref()
+                .is_some_and(|handle| is_efficiency_mode(handle.0)),
+            cpu_time_100ns: listed.cpu_time_100ns,
+            working_set_bytes: listed.working_set_bytes,
             private_working_set_bytes,
-            private_bytes: counters.private_bytes,
-            disk_bytes_total: counters.disk_bytes_total,
+            private_bytes: listed.private_bytes,
+            disk_bytes_total: listed.disk_bytes_total,
             network_bytes_total: None,
             gpu_percent: collected
                 .contains(DataNeeds::GPU)
@@ -411,35 +364,13 @@ impl WindowsCollector {
     }
 }
 
-/// Private RAM of a process, or its full RAM when Windows has no counter.
-fn private_ram(pid: u32, pdh: &PdhSample, full: Option<u64>) -> Option<u64> {
+/// Private RAM of a process, from the process list when there is no counter.
+fn private_ram(pid: u32, pdh: &PdhSample, listed: Option<u64>) -> Option<u64> {
     if pid == 0 {
         // The idle process uses none. Windows lists the total under PID 0 too.
         return None;
     }
-    pdh.private_working_set_by_pid.get(&pid).copied().or(full)
-}
-
-fn collect_thread_counts() -> HashMap<u32, u32> {
-    let mut counts = HashMap::new();
-    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }) else {
-        return counts;
-    };
-    let snapshot = OwnedHandle::new(snapshot);
-    let mut entry = THREADENTRY32 {
-        dwSize: size_of::<THREADENTRY32>() as u32,
-        ..Default::default()
-    };
-    if unsafe { Thread32First(snapshot.0, &mut entry) }.is_err() {
-        return counts;
-    }
-    loop {
-        *counts.entry(entry.th32OwnerProcessID).or_insert(0) += 1;
-        if unsafe { Thread32Next(snapshot.0, &mut entry) }.is_err() {
-            break;
-        }
-    }
-    counts
+    pdh.private_working_set_by_pid.get(&pid).copied().or(listed)
 }
 
 fn query_static_process_details(handle: HANDLE) -> StaticProcessDetails {
@@ -613,13 +544,6 @@ fn query_command_line(handle: HANDLE) -> Option<String> {
         return None;
     }
     None
-}
-
-fn query_handle_count(handle: HANDLE) -> Option<u32> {
-    let mut count = 0u32;
-    // SAFETY: `count` is writable and the handle has query access.
-    unsafe { GetProcessHandleCount(handle, &mut count) }.ok()?;
-    Some(count)
 }
 
 fn query_priority(handle: HANDLE) -> Option<String> {
@@ -807,94 +731,6 @@ fn open_process(pid: u32) -> Option<OwnedHandle> {
         .map(OwnedHandle::new)
 }
 
-#[derive(Debug, Default)]
-struct ProcessCounters {
-    creation_time_100ns: u64,
-    cpu_time_100ns: u64,
-    working_set_bytes: Option<u64>,
-    private_bytes: u64,
-    paged_pool_bytes: u64,
-    nonpaged_pool_bytes: u64,
-    disk_bytes_total: u64,
-    efficiency_mode: bool,
-}
-
-fn query_process_counters(handle: HANDLE) -> ProcessCounters {
-    let mut creation = FILETIME::default();
-    let mut exit = FILETIME::default();
-    let mut kernel = FILETIME::default();
-    let mut user = FILETIME::default();
-
-    // SAFETY: The process handle has query access and all FILETIME pointers
-    // refer to valid, writable stack values.
-    let times_ok = unsafe {
-        GetProcessTimes(
-            handle,
-            &mut creation as *mut FILETIME,
-            &mut exit as *mut FILETIME,
-            &mut kernel as *mut FILETIME,
-            &mut user as *mut FILETIME,
-        )
-    }
-    .is_ok();
-
-    let mut counters = PROCESS_MEMORY_COUNTERS_EX {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
-        ..Default::default()
-    };
-
-    // SAFETY: `PROCESS_MEMORY_COUNTERS_EX` begins with the
-    // `PROCESS_MEMORY_COUNTERS` layout, `cb` is set to the extended size, and
-    // the pointer is valid for the duration of the call.
-    let memory_ok = unsafe {
-        GetProcessMemoryInfo(
-            handle,
-            &mut counters as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS,
-            size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
-        )
-    }
-    .is_ok();
-
-    let mut io = IO_COUNTERS::default();
-    // SAFETY: `io` is valid, writable memory for the duration of the call.
-    let io_ok = unsafe { GetProcessIoCounters(handle, &mut io as *mut IO_COUNTERS) }.is_ok();
-
-    ProcessCounters {
-        creation_time_100ns: if times_ok {
-            filetime_to_u64(creation)
-        } else {
-            0
-        },
-        cpu_time_100ns: if times_ok {
-            filetime_to_u64(kernel).saturating_add(filetime_to_u64(user))
-        } else {
-            0
-        },
-        working_set_bytes: memory_ok.then_some(counters.WorkingSetSize as u64),
-        private_bytes: if memory_ok {
-            counters.PrivateUsage as u64
-        } else {
-            0
-        },
-        paged_pool_bytes: if memory_ok {
-            counters.QuotaPagedPoolUsage as u64
-        } else {
-            0
-        },
-        nonpaged_pool_bytes: if memory_ok {
-            counters.QuotaNonPagedPoolUsage as u64
-        } else {
-            0
-        },
-        disk_bytes_total: if io_ok {
-            io.ReadTransferCount.saturating_add(io.WriteTransferCount)
-        } else {
-            0
-        },
-        efficiency_mode: is_efficiency_mode(handle),
-    }
-}
-
 fn is_efficiency_mode(handle: HANDLE) -> bool {
     let mut state = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
@@ -1075,14 +911,6 @@ fn filetime_to_u64(value: FILETIME) -> u64 {
     ((value.dwHighDateTime as u64) << 32) | value.dwLowDateTime as u64
 }
 
-fn utf16_nul_terminated(buffer: &[u16]) -> String {
-    let len = buffer
-        .iter()
-        .position(|&unit| unit == 0)
-        .unwrap_or(buffer.len());
-    String::from_utf16_lossy(&buffer[..len])
-}
-
 fn wide_string(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -1090,7 +918,9 @@ fn wide_string(value: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentProcessId, GetProcessTimes,
+    };
 
     #[test]
     fn filetime_combines_high_and_low_parts() {
@@ -1099,13 +929,6 @@ mod tests {
             dwHighDateTime: 0x0123_4567,
         };
         assert_eq!(filetime_to_u64(value), 0x0123_4567_89AB_CDEF);
-    }
-
-    #[test]
-    fn utf16_name_stops_at_first_nul() {
-        let raw = [b'a' as u16, b'b' as u16, 0, b'c' as u16];
-        assert_eq!(utf16_nul_terminated(&raw), "ab");
-        assert_eq!(utf16_nul_terminated(&[b'x' as u16]), "x");
     }
 
     #[test]
@@ -1134,6 +957,61 @@ mod tests {
         assert!(current.details.architecture.is_some());
         assert!(current.details.command_line.is_some());
         assert!(!collection.system.services.is_empty());
+    }
+
+    #[test]
+    fn processes_that_cannot_be_opened_still_have_their_numbers() {
+        let mut collector = WindowsCollector::new(DataNeeds::ALL);
+        for _ in 0..2 {
+            collector.collect(DataNeeds::ALL).unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let processes = collector.collect(DataNeeds::ALL).unwrap().processes;
+        // The kernel refuses to be opened, even by an administrator.
+        assert!(open_process(4).is_none());
+        let kernel = processes.iter().find(|p| p.key.pid == 4).unwrap();
+        assert_eq!(kernel.name, "System");
+        assert!(kernel.key.start_time_100ns > 0);
+        assert!(kernel.cpu_time_100ns > 0);
+        assert!(kernel.disk_bytes_total > 0);
+        assert!(kernel.details.handle_count > 0);
+        assert!(kernel.details.thread_count > 0);
+        for process in processes.iter().filter(|p| p.key.pid != 0) {
+            assert!(process.working_set_bytes.is_some(), "{}", process.name);
+            assert!(process.private_working_set_bytes.is_some());
+            assert!(process.key.start_time_100ns > 0, "{}", process.name);
+        }
+    }
+
+    #[test]
+    fn the_idle_process_is_not_busy() {
+        // Windows counts the unused CPU time as its work.
+        let mut collector = WindowsCollector::new(DataNeeds::NONE);
+        let processes = collector.collect(DataNeeds::NONE).unwrap().processes;
+        let idle = processes.iter().find(|p| p.key.pid == 0).unwrap();
+        assert_eq!(idle.name, "[System Process]");
+        assert_eq!(idle.cpu_time_100ns, 0);
+        assert_eq!(idle.working_set_bytes, None);
+    }
+
+    #[test]
+    fn the_start_time_is_the_one_checked_before_ending_a_process() {
+        let mut collector = WindowsCollector::new(DataNeeds::NONE);
+        let collection = collector.collect(DataNeeds::NONE).unwrap();
+        let [mut creation, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+        // SAFETY: The pseudo handle is always valid, and so are the pointers.
+        unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        }
+        .unwrap();
+        let own = own_process(&collection);
+        assert_eq!(own.key.start_time_100ns, filetime_to_u64(creation));
     }
 
     #[test]
