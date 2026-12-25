@@ -22,3 +22,12 @@ Measured 2026-12-26 with the released v0.2.0 and a release build of commit `5218
 
 - The small fixes made after `521869e`. None of them adds work while the app is idle.
 - Running as administrator, other hardware, and refresh intervals other than 1s.
+
+## Later: one process list for everything
+
+CPU, RAM, disk, threads and handles now come from one list that Windows keeps, instead of a request per process. Median of three rounds, 30 seconds after the start, 40 seconds each, on the same PC:
+
+| Layout | CPU of one core before | after | Private RAM before | after |
+|---|---|---|---|---|
+| Full | 8.42% | 3.84% | 27.7 MB | 28.0 MB |
+| Gaming | 3.92% | 3.65% | 24.4 MB | 24.8 MB |
