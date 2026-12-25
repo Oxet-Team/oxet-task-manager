@@ -159,7 +159,7 @@ These are our own clearly stated definitions, not exact Windows Task Manager par
 
 - **CPU:** per-process CPU time delta divided by total system CPU capacity delta across all logical processors; header is system busy percentage.
 - **RAM:** private working set from PDH (`\Process(*)\Working Set - Private` mapped by `ID Process`), matching Windows Task Manager's Memory column. The header is `(physical total - available) / physical total`. Full working set and private commit remain available in `Copy details`. If PDH cannot supply a process's private working set, it falls back to `GetProcessMemoryInfo` working set.
-- **Disk:** per-process bytes read plus written per second (`GetProcessIoCounters` deltas). Header is `\PhysicalDisk(_Total)\% Disk Time` via PDH, capped at 100%.
+- **Disk:** per-process bytes read plus written per second (deltas from the process list). Header is `\PhysicalDisk(_Total)\% Disk Time` via PDH, capped at 100%.
 - **Network:** per-process TCP/UDP payload bytes from ETW system TCP/IP events, read by the network helper, excluding loopback, converted to Mbps. Header is the busiest adapter's link utilization from PDH (`Bytes Total/sec` vs `Current Bandwidth`).
 - **GPU:** per-process sum of `\GPU Engine(*)\Utilization Percentage` across engines for its PID, capped at 100%. Header is the busiest engine's summed utilization, capped at 100%. Missing counters show `—`.
 - **Efficiency mode:** `ProcessPowerThrottling` state has `PROCESS_POWER_THROTTLING_EXECUTION_SPEED`; blank otherwise.
