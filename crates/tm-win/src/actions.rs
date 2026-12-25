@@ -15,6 +15,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::BOOL;
 
+use crate::integration::process_is_elevated;
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const ERROR_ACCESS_DENIED_WIN32: u32 = 5;
 
@@ -628,7 +630,20 @@ fn open_for_action(
         })
 }
 
+/// Windows reuses process IDs, so the start time must match as well.
 fn validate_identity(handle: HANDLE, target: &ProcessTarget) -> Result<(), String> {
+    if target.key.start_time_100ns == 0 {
+        let hint = if process_is_elevated() {
+            ""
+        } else {
+            " Try running Oxet Task Manager as administrator."
+        };
+        return Err(format!(
+            "Windows did not say when {} (PID {}) started, so Oxet cannot be sure it is still the same process.{hint}",
+            target.name, target.key.pid
+        ));
+    }
+
     let mut creation = FILETIME::default();
     let mut exit = FILETIME::default();
     let mut kernel = FILETIME::default();
@@ -655,7 +670,7 @@ fn validate_identity(handle: HANDLE, target: &ProcessTarget) -> Result<(), Strin
     })?;
 
     let actual_creation = ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64;
-    if target.key.start_time_100ns != 0 && actual_creation != target.key.start_time_100ns {
+    if actual_creation != target.key.start_time_100ns {
         return Err(format!(
             "{} (PID {}) has exited or changed; refresh and try again.",
             target.name, target.key.pid
@@ -726,6 +741,30 @@ mod tests {
             ended_message(&[browser, other.clone(), other]),
             "Ended browser.exe and 2 more processes."
         );
+    }
+
+    #[test]
+    fn a_process_without_a_known_start_time_is_not_ended() {
+        // `pause` waits for input that never arrives on the open pipe.
+        let mut child = Command::new("cmd.exe")
+            .args(["/c", "pause"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("cmd.exe should start");
+        let result = execute(AppCommand::EndTask {
+            targets: vec![target(child.id(), 0, "cmd.exe")],
+        });
+        // An ended process needs a moment before it reports as exited.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let still_running = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        child.wait().unwrap();
+
+        assert!(!result.ok, "{}", result.message);
+        assert!(result.message.contains("start"), "{}", result.message);
+        assert!(still_running);
     }
 
     #[test]

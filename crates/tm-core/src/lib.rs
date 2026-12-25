@@ -10,6 +10,7 @@ mod model;
 mod parts;
 mod query;
 mod tracker;
+mod tree;
 
 pub use command::{ActionResult, AppCommand, ProcessTarget, ServiceAction};
 pub use end_prompt::{EndPrompt, end_task_prompt};
@@ -28,3 +29,4 @@ pub use model::{
 pub use parts::{Area, BuiltIn, CATALOG_REVISION, DataNeeds, PartSpec, catalog, part};
 pub use query::{ProcessSort, ProcessSortColumn, SortDirection, filter_processes, sort_processes};
 pub use tracker::RateTracker;
+pub use tree::{is_child_of, process_tree};

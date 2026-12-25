@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use crate::model::{ProcessKey, ProcessSnapshot};
 use crate::query::{ProcessSort, sort_processes};
+use crate::tree::is_child_of;
 
 /// Top-level sections shown in the process table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -159,10 +160,7 @@ fn same_name_root<'a>(
         if parent.key == process.key {
             break;
         }
-        if parent.key.start_time_100ns > 0
-            && current.key.start_time_100ns > 0
-            && parent.key.start_time_100ns > current.key.start_time_100ns
-        {
+        if !is_child_of(current, parent) {
             break;
         }
         current = parent;
@@ -269,6 +267,20 @@ mod tests {
             column: ProcessSortColumn::CpuPercent,
             direction: SortDirection::Descending,
         }
+    }
+
+    #[test]
+    fn helpers_with_an_unknown_start_time_stay_separate() {
+        let mut parent = process(200, 0, "browser.exe");
+        let mut child = process(201, 200, "browser.exe");
+        child.key.start_time_100ns = 0;
+        let groups = build_process_groups(&[parent.clone(), child.clone()], sort_by_cpu());
+        assert_eq!(groups.len(), 2);
+
+        child.key.start_time_100ns = 201;
+        parent.key.start_time_100ns = 0;
+        let groups = build_process_groups(&[parent, child], sort_by_cpu());
+        assert_eq!(groups.len(), 2);
     }
 
     #[test]

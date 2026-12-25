@@ -50,7 +50,7 @@ use tm_core::{
     ProcessTarget, ServiceAction, ServiceSnapshot, ServiceState, Snapshot, SystemSnapshot,
     TaskManagerIntegration, build_process_groups, end_task_prompt, filter_processes, format_bytes,
     format_disk_rate, format_gpu_percent, format_network_rate, format_percent,
-    format_percent_header, one_line,
+    format_percent_header, one_line, process_tree,
 };
 
 trait RestrictUniformListScroll {
@@ -1046,6 +1046,17 @@ struct SpikeApp {
     notice_undo: Option<QuickUndo>,
 }
 
+fn process_targets(processes: &[&ProcessSnapshot]) -> Vec<ProcessTarget> {
+    processes
+        .iter()
+        .map(|process| ProcessTarget {
+            key: process.key,
+            name: process.name.clone(),
+            efficiency_mode: process.efficiency_mode,
+        })
+        .collect()
+}
+
 impl SpikeApp {
     fn new(
         snapshots: Receiver<Snapshot>,
@@ -1551,37 +1562,15 @@ impl SpikeApp {
         let Some(snapshot) = &self.snapshot else {
             return data.targets.clone();
         };
-        let mut included: HashSet<ProcessKey> =
-            data.targets.iter().map(|target| target.key).collect();
-        let mut parent_pids: HashSet<u32> =
-            data.targets.iter().map(|target| target.key.pid).collect();
-        loop {
-            let mut added = false;
-            for process in &snapshot.processes {
-                if parent_pids.contains(&process.parent_pid) && included.insert(process.key) {
-                    parent_pids.insert(process.key.pid);
-                    added = true;
-                }
-            }
-            if !added {
-                break;
-            }
-        }
-        let mut processes: Vec<&ProcessSnapshot> = snapshot
-            .processes
-            .iter()
-            .filter(|process| included.contains(&process.key))
-            .collect();
         // The end-task message names the first target.
-        processes.sort_by_key(|process| process.key != data.process.key);
-        processes
-            .into_iter()
-            .map(|process| ProcessTarget {
-                key: process.key,
-                name: process.name.clone(),
-                efficiency_mode: process.efficiency_mode,
-            })
-            .collect()
+        let mut roots = vec![data.process.key];
+        roots.extend(
+            data.targets
+                .iter()
+                .map(|target| target.key)
+                .filter(|key| *key != data.process.key),
+        );
+        process_targets(&process_tree(&snapshot.processes, &roots))
     }
 
     fn toggle_details_sort(&mut self, column: DetailsColumn, cx: &mut Context<Self>) {
@@ -2074,34 +2063,13 @@ impl SpikeApp {
     }
 
     fn tree_targets_for_process(&self, process: &ProcessSnapshot) -> Vec<ProcessTarget> {
-        let mut targets = vec![ProcessTarget {
-            key: process.key,
-            name: process.name.clone(),
-            efficiency_mode: process.efficiency_mode,
-        }];
-        let Some(snapshot) = &self.snapshot else {
-            return targets;
-        };
-        let mut included: HashSet<ProcessKey> = HashSet::from([process.key]);
-        let mut parent_pids: HashSet<u32> = HashSet::from([process.key.pid]);
-        loop {
-            let mut added = false;
-            for candidate in &snapshot.processes {
-                if parent_pids.contains(&candidate.parent_pid) && included.insert(candidate.key) {
-                    parent_pids.insert(candidate.key.pid);
-                    targets.push(ProcessTarget {
-                        key: candidate.key,
-                        name: candidate.name.clone(),
-                        efficiency_mode: candidate.efficiency_mode,
-                    });
-                    added = true;
-                }
-            }
-            if !added {
-                break;
-            }
-        }
-        targets
+        let tree = self
+            .snapshot
+            .as_ref()
+            .map(|snapshot| process_tree(&snapshot.processes, &[process.key]))
+            .filter(|tree| !tree.is_empty())
+            .unwrap_or_else(|| vec![process]);
+        process_targets(&tree)
     }
 
     fn open_details_menu(

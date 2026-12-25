@@ -43,7 +43,7 @@ pub fn network_access_status() -> NetworkAccess {
     NetworkAccess::NeedsSetup
 }
 
-fn process_is_elevated() -> bool {
+pub(crate) fn process_is_elevated() -> bool {
     let mut token = HANDLE::default();
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
         return false;
