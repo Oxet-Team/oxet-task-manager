@@ -15,15 +15,18 @@ pub(crate) enum SearchField {
     Processes,
     Details,
     Services,
+    /// The list of hidden parts in Settings, which is not a page of its own.
+    HiddenParts,
 }
 
 impl SearchField {
-    /// Toolbar that holds the search box.
-    pub(crate) fn area(self) -> Area {
+    /// Toolbar that holds the search box, if a layout can hide it.
+    pub(crate) fn area(self) -> Option<Area> {
         match self {
-            Self::Processes => Area::Toolbar,
-            Self::Details => Area::DetailsToolbar,
-            Self::Services => Area::ServicesToolbar,
+            Self::Processes => Some(Area::Toolbar),
+            Self::Details => Some(Area::DetailsToolbar),
+            Self::Services => Some(Area::ServicesToolbar),
+            Self::HiddenParts => None,
         }
     }
 
@@ -41,6 +44,7 @@ impl SearchField {
             Self::Processes => ("tm-search", "tm-search-clear"),
             Self::Details => ("details-search", "details-search-clear"),
             Self::Services => ("services-search", "services-search-clear"),
+            Self::HiddenParts => ("hidden-search", "hidden-search-clear"),
         }
     }
 
@@ -49,28 +53,28 @@ impl SearchField {
             Self::Processes => "Type a name, publisher, or PID to search",
             Self::Details => "Type a name, PID, user, path, or command line to search",
             Self::Services => "Type a name, PID, description, status, or group to search",
+            Self::HiddenParts => "Type to find a hidden part",
         }
     }
 }
 
 /// A search box the layout hides goes away again once it is empty.
 pub(crate) fn search_keeps_focus(content: &LayoutContent, field: SearchField, query: &str) -> bool {
-    !query.is_empty() || content.shows(field.area(), "search")
+    let shown = field
+        .area()
+        .is_some_and(|area| content.shows(area, "search"));
+    !query.is_empty() || shown
 }
 
 /// Toolbar parts to draw on Details and Services. An active search and Resume
 /// always show, so nobody is stuck with an invisible filter or frozen numbers.
 pub(crate) fn page_toolbar_ids(
     content: &LayoutContent,
-    field: SearchField,
+    area: Area,
     searching: bool,
     paused: bool,
 ) -> Vec<&'static str> {
-    let mut ids: Vec<&'static str> = content
-        .visible(field.area())
-        .iter()
-        .map(|part| part.id)
-        .collect();
+    let mut ids: Vec<&'static str> = content.visible(area).iter().map(|part| part.id).collect();
     if searching && !ids.contains(&"search") {
         ids.insert(0, "search");
     }
@@ -86,6 +90,7 @@ impl SpikeApp {
             SearchField::Processes => (&self.query, self.query_focused),
             SearchField::Details => (&self.details_query, self.details_query_focused),
             SearchField::Services => (&self.services_query, self.services_query_focused),
+            SearchField::HiddenParts => (&self.hidden_query, self.hidden_query_focused),
         }
     }
 
@@ -99,6 +104,7 @@ impl SpikeApp {
             SearchField::Processes => self.query_focused = focused,
             SearchField::Details => self.details_query_focused = focused,
             SearchField::Services => self.services_query_focused = focused,
+            SearchField::HiddenParts => self.hidden_query_focused = focused,
         }
     }
 
@@ -110,6 +116,7 @@ impl SpikeApp {
             }
             SearchField::Details => self.details_query.clear(),
             SearchField::Services => self.services_query.clear(),
+            SearchField::HiddenParts => self.hidden_query.clear(),
         }
     }
 
@@ -204,8 +211,8 @@ mod tests {
             let mut set = LayoutSet::built_ins();
             set.hide(area, "search").unwrap();
             let content = &set.active().content;
-            assert!(!page_toolbar_ids(content, field, false, false).contains(&"search"));
-            assert_eq!(page_toolbar_ids(content, field, true, false)[0], "search");
+            assert!(!page_toolbar_ids(content, area, false, false).contains(&"search"));
+            assert_eq!(page_toolbar_ids(content, area, true, false)[0], "search");
             assert!(search_keeps_focus(content, field, "x"));
             assert!(!search_keeps_focus(content, field, ""));
         }
@@ -214,10 +221,10 @@ mod tests {
     #[test]
     fn resume_shows_on_every_page_while_paused() {
         let content = LayoutContent::built_in(BuiltIn::Full);
-        for field in [SearchField::Details, SearchField::Services] {
-            assert!(!page_toolbar_ids(&content, field, false, false).contains(&"pause"));
+        for area in [Area::DetailsToolbar, Area::ServicesToolbar] {
+            assert!(!page_toolbar_ids(&content, area, false, false).contains(&"pause"));
             assert_eq!(
-                page_toolbar_ids(&content, field, false, true).last(),
+                page_toolbar_ids(&content, area, false, true).last(),
                 Some(&"pause")
             );
         }

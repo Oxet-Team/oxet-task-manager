@@ -255,6 +255,33 @@ impl LayoutContent {
         part(area, id).is_some() && self.parts(area).iter().any(|shown| shown == id)
     }
 
+    /// Everything this layout hides, in catalog order: first what is hidden
+    /// for all, then what single devices hide on their own.
+    pub fn hidden_parts(&self) -> Vec<HiddenPart> {
+        let hidden_in = |scope: &Scope, area: Area| -> Vec<HiddenPart> {
+            catalog()
+                .iter()
+                .filter(|part| part.area == area && !self.shows_for(area, part.id, scope))
+                .map(|part| HiddenPart {
+                    part,
+                    scope: scope.clone(),
+                })
+                .collect()
+        };
+        let shared = Area::ALL
+            .into_iter()
+            .flat_map(|area| hidden_in(&Scope::Shared, area));
+        let own = self.performance.own.iter().flat_map(|(id, setup)| {
+            let scope = Scope::Device(id.clone());
+            setup
+                .lists
+                .keys()
+                .flat_map(|area| hidden_in(&scope, *area))
+                .collect::<Vec<_>>()
+        });
+        shared.chain(own).collect()
+    }
+
     /// Data this layout can put on screen. A tab counts even when it is not
     /// the open one, so its graphs keep their history.
     pub fn needs(&self) -> DataNeeds {
@@ -374,6 +401,13 @@ impl Layout {
             original: None,
         }
     }
+}
+
+/// A part someone hid, and whether that is for one device only.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HiddenPart {
+    pub part: &'static PartSpec,
+    pub scope: Scope,
 }
 
 /// Why an edit was refused. `Display` gives the text shown to the user.
@@ -654,6 +688,24 @@ impl LayoutSet {
         if ids != before {
             *layout.content.list_mut(area, scope) = ids;
             layout.edited = true;
+        }
+    }
+
+    /// Bring a hidden part back to where it can be seen: its page's tab and,
+    /// for a small graph or a number, the section around it come back too.
+    pub fn add_back(&mut self, hidden: &HiddenPart) {
+        let HiddenPart { part, scope } = hidden;
+        self.show_in(scope, part.area, part.id);
+        let section = match part.area {
+            Area::Graphs(kind) => Some((kind, "extra_graphs")),
+            Area::Numbers(kind) => Some((kind, "numbers")),
+            _ => None,
+        };
+        if let Some((kind, id)) = section {
+            self.show_in(scope, Area::Sections(kind), id);
+        }
+        if let Some(page) = part.area.page() {
+            self.show(Area::Tabs, page.tab());
         }
     }
 
@@ -1463,6 +1515,63 @@ mod tests {
                 .iter()
                 .all(|name| name.chars().count() <= MAX_NAME_CHARS)
         );
+    }
+
+    #[test]
+    fn adding_back_a_part_brings_its_page_back() {
+        let number = Area::Numbers(DeviceKind::Disk);
+        let mut set = LayoutSet::built_ins();
+        set.hide(number, "model").unwrap();
+        set.hide(Area::Sections(DeviceKind::Disk), "numbers")
+            .unwrap();
+        set.hide(Area::Tabs, "performance").unwrap();
+        let hidden = set.active().content.hidden_parts();
+        let model = hidden
+            .iter()
+            .find(|hidden| hidden.part.area == number)
+            .unwrap();
+        set.add_back(model);
+        let content = &set.active().content;
+        assert!(content.shows(number, "model"));
+        assert!(content.shows(Area::Sections(DeviceKind::Disk), "numbers"));
+        assert!(content.shows(Area::Tabs, "performance"));
+    }
+
+    #[test]
+    fn every_hidden_part_is_listed_and_comes_back_in_every_layout() {
+        for which in BuiltIn::ALL {
+            let mut set = LayoutSet::built_ins();
+            set.switch(which.id());
+            for part in catalog() {
+                // The few that must stay are refused.
+                let _ = set.hide(part.area, part.id);
+            }
+            set.hide_in(&only("disk:A"), Area::Graphs(DeviceKind::Disk), "read")
+                .unwrap();
+            for hidden in set.active().content.hidden_parts() {
+                set.add_back(&hidden);
+                assert!(
+                    set.active()
+                        .content
+                        .shows_for(hidden.part.area, hidden.part.id, &hidden.scope),
+                    "{hidden:?}"
+                );
+            }
+            assert!(set.active().content.hidden_parts().is_empty(), "{which:?}");
+        }
+    }
+
+    #[test]
+    fn what_one_device_hides_is_listed_for_that_device() {
+        let mut set = LayoutSet::built_ins();
+        let before = set.active().content.hidden_parts().len();
+        let scope = only("disk:A");
+        set.hide_in(&scope, Area::Numbers(DeviceKind::Disk), "model")
+            .unwrap();
+        let hidden = set.active().content.hidden_parts();
+        assert_eq!(hidden.len(), before + 1);
+        assert_eq!(hidden.last().unwrap().scope, scope);
+        assert_eq!(hidden.last().unwrap().part.id, "model");
     }
 
     #[test]

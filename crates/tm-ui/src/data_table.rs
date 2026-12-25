@@ -152,13 +152,13 @@ pub(crate) fn page_toolbar(
     draw: impl Fn(&SpikeApp, &'static str, &mut Context<SpikeApp>) -> AnyElement,
     cx: &mut Context<SpikeApp>,
 ) -> AnyElement {
-    let area = field.area();
+    let area = field.area().unwrap_or(Area::Toolbar);
     let title = page_title(title, title_switcher(app, cx));
     if app.customizing() {
         return editable_toolbar(app, area, title, cx);
     }
     let content = &app.layouts.active().content;
-    let ids = page_toolbar_ids(content, field, app.searching(field), app.paused);
+    let ids = page_toolbar_ids(content, area, app.searching(field), app.paused);
     let has_search = ids.contains(&"search");
     let mut parts = div()
         .flex()

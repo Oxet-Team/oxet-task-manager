@@ -3,6 +3,7 @@
 mod customize;
 mod data_table;
 mod details_page;
+mod hidden_parts;
 mod layout_store;
 mod layout_switcher;
 mod performance_page;
@@ -35,6 +36,7 @@ use gpui::{
     canvas, div, point, px, size, uniform_list,
 };
 use gpui_platform::application;
+use hidden_parts::hidden_parts_settings;
 use layout_store::{LayoutStore, LegacyTable, SharedSettings, SwitcherPosition, write_safely};
 use layout_switcher::{
     SwitcherMenu, layouts_settings, page_title, render_switcher_menu, reset_dialog, switcher_tabs,
@@ -1029,6 +1031,10 @@ struct SpikeApp {
     selected_resource: ResourceKey,
     /// Right-click menu of a device on the Performance page.
     device_menu: Option<DeviceMenu>,
+    /// Search and chosen row of the hidden parts in Settings.
+    hidden_query: String,
+    hidden_query_focused: bool,
+    hidden_row: usize,
     history: ResourceHistories,
     notice: Option<(bool, String)>,
     notice_seq: u64,
@@ -1219,6 +1225,9 @@ impl SpikeApp {
             view,
             selected_resource,
             device_menu: None,
+            hidden_query: String::new(),
+            hidden_query_focused: false,
+            hidden_row: 0,
             history: ResourceHistories::new(),
             notice: None,
             notice_seq: 0,
@@ -1314,6 +1323,7 @@ impl SpikeApp {
             self.query_focused = false;
             self.details_query_focused = false;
             self.services_query_focused = false;
+            self.hidden_query_focused = false;
             self.persist_preferences(cx);
         }
         window.focus(&self.focus, cx);
@@ -2275,6 +2285,7 @@ impl SpikeApp {
             return;
         }
         if self.view == View::Settings {
+            self.handle_settings_key(event, cx);
             return;
         }
         if self.view == View::Details {
@@ -3979,6 +3990,10 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
             )],
         ))
         .child(settings_section("Layouts", layouts))
+        .child(settings_section(
+            "Hidden parts",
+            hidden_parts_settings(app, cx),
+        ))
         .child(settings_section(
             "Integration",
             vec![
