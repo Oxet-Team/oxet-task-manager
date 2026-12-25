@@ -1,34 +1,21 @@
 //! Processes toolbar and context menu, drawn from the active layout, plus the
 //! rules for tabs a layout hides.
 
-use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled, div,
-    px,
-};
+use gpui::{AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Styled, div, px};
 use tm_core::{AppCommand, Area, LayoutContent, NetworkAccess};
 
 use crate::customize::{Flow, customize_row, editable, with_part_menu};
 use crate::layout_switcher::{page_title, title_switcher};
+use crate::search_box::{SearchField, search_box};
 use crate::theme::rgb;
 use crate::{
-    DIM, MUTED, MenuSource, MenuState, ModalState, SpikeApp, TEXT, View, flat_action_button,
-    menu_item, menu_item_disabled, toolbar_button,
+    MenuSource, MenuState, ModalState, SpikeApp, TEXT, View, flat_action_button, menu_item,
+    menu_item_disabled, toolbar_button,
 };
 
 const MENU_WIDTH: f32 = 230.0;
 const MENU_ITEM_HEIGHT: f32 = 30.0;
 const MENU_DIVIDER_HEIGHT: f32 = 9.0;
-
-/// The Details tab's own menu, which layouts do not change.
-const DETAILS_MENU: [&str; 7] = [
-    "end",
-    "end_tree",
-    "efficiency",
-    "details",
-    "open_in_details",
-    "open_location",
-    "copy_details",
-];
 
 pub(crate) fn tab_view(id: &str) -> Option<View> {
     match id {
@@ -74,11 +61,6 @@ pub(crate) fn view_after_layout_change(current: View, content: &LayoutContent) -
         return current;
     }
     tabs.first().copied().unwrap_or(View::Processes)
-}
-
-/// A search box the layout hides goes away again once it is empty.
-pub(crate) fn search_keeps_focus(content: &LayoutContent, query: &str) -> bool {
-    !query.is_empty() || content.shows(Area::Toolbar, "search")
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -171,7 +153,7 @@ impl SpikeApp {
         ToolbarState {
             paused: self.paused,
             network_inactive: self.network_access().1,
-            searching: self.query_focused || !self.query.is_empty(),
+            searching: self.searching(SearchField::Processes),
         }
     }
 }
@@ -183,7 +165,7 @@ pub(crate) fn render_toolbar(
 ) -> AnyElement {
     let title = page_title("Processes", title_switcher(app, cx));
     if app.customizing() {
-        return editable_toolbar(app, title, cx);
+        return editable_toolbar(app, Area::Toolbar, title, cx);
     }
     let ids = toolbar_ids(&app.layouts.active().content, &app.toolbar_state());
     let has_search = ids.contains(&"search");
@@ -221,7 +203,7 @@ pub(crate) fn render_toolbar(
                     .child(buttons),
             )
             .children(has_search.then(|| {
-                let search = search_box(app, cx).w_full();
+                let search = search_box(app, SearchField::Processes, cx).w_full();
                 with_part_menu(Area::Toolbar, "search", div().child(search), cx)
             }))
             .into_any_element();
@@ -242,7 +224,7 @@ pub(crate) fn render_toolbar(
     }
     for id in ids {
         toolbar = toolbar.child(if id == "search" {
-            let search = search_box(app, cx).w(px(310.0));
+            let search = search_box(app, SearchField::Processes, cx).w(px(310.0));
             div()
                 .flex()
                 .flex_1()
@@ -258,8 +240,13 @@ pub(crate) fn render_toolbar(
     toolbar.into_any_element()
 }
 
-/// Every toolbar part of the layout as a movable chip, in its real order.
-fn editable_toolbar(app: &SpikeApp, title: gpui::Div, cx: &mut Context<SpikeApp>) -> AnyElement {
+/// Every toolbar part of an area as a movable chip, in its real order.
+pub(crate) fn editable_toolbar(
+    app: &SpikeApp,
+    area: Area,
+    title: gpui::Div,
+    cx: &mut Context<SpikeApp>,
+) -> AnyElement {
     let mut toolbar = div()
         .flex()
         .flex_row()
@@ -273,7 +260,7 @@ fn editable_toolbar(app: &SpikeApp, title: gpui::Div, cx: &mut Context<SpikeApp>
         .bg(rgb(0x202020))
         .child(title)
         .child(div().flex_1());
-    for spec in app.layouts.active().content.visible(Area::Toolbar) {
+    for spec in app.layouts.active().content.visible(area) {
         let width = if spec.id == "search" { 220.0 } else { 0.0 };
         toolbar = toolbar.child(
             editable(app, spec, Flow::Row, spec.label.into_any_element(), cx)
@@ -351,66 +338,6 @@ fn toolbar_part(app: &SpikeApp, id: &str, cx: &mut Context<SpikeApp>) -> AnyElem
     }
 }
 
-fn search_box(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> gpui::Stateful<gpui::Div> {
-    let empty = app.query.is_empty();
-    let focused = app.query_focused;
-    let text = if empty {
-        "Type a name, publisher, or PID to search".to_string()
-    } else {
-        format!("{}{}", app.query, if focused { "|" } else { "" })
-    };
-    let mut search = div()
-        .id("tm-search")
-        .flex()
-        .flex_row()
-        .items_center()
-        .h(px(32.0))
-        .pl(px(12.0))
-        .pr(px(6.0))
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(if focused { 0x4c7fb8 } else { 0x383838 }))
-        .bg(rgb(0x282828))
-        .text_color(rgb(if empty { DIM } else { TEXT }))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, window, cx| {
-                this.query_focused = true;
-                window.focus(&this.focus, cx);
-                cx.notify();
-            }),
-        )
-        .child(div().flex_1().min_w(px(0.0)).truncate().child(text));
-    if !empty {
-        search = search.child(
-            div()
-                .id("tm-search-clear")
-                .ml(px(4.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(22.0))
-                .h(px(22.0))
-                .rounded_sm()
-                .text_color(rgb(MUTED))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(0x3a3a3a)).text_color(rgb(TEXT)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        this.query.clear();
-                        this.query_focused = search_keeps_focus(&this.layouts.active().content, "");
-                        this.rebuild_rows();
-                        window.focus(&this.focus, cx);
-                        cx.notify();
-                    }),
-                )
-                .child("×"),
-        );
-    }
-    search
-}
-
 /// Context menu for a process, kept inside the window.
 pub(crate) fn render_menu(
     app: &SpikeApp,
@@ -419,21 +346,15 @@ pub(crate) fn render_menu(
     cx: &mut Context<SpikeApp>,
 ) -> AnyElement {
     let content = &app.layouts.active().content;
-    let rows = match menu.source {
-        MenuSource::Processes => {
-            let ids: Vec<&'static str> = content
-                .visible(Area::Menu)
-                .iter()
-                .map(|part| part.id)
-                .collect();
-            menu_rows(&ids, |id| {
-                menu_item_available(id, menu.has_children, content)
-            })
-        }
-        MenuSource::Details => menu_rows(&DETAILS_MENU, |_| true),
+    let area = match menu.source {
+        MenuSource::Processes => Area::Menu,
+        MenuSource::Details => Area::DetailsMenu,
     };
-    let can_customize = menu.source == MenuSource::Processes;
-    let height: f32 = if can_customize { 49.0 } else { 10.0 }
+    let ids: Vec<&'static str> = content.visible(area).iter().map(|part| part.id).collect();
+    let rows = menu_rows(&ids, |id| {
+        menu_item_available(id, menu.has_children, content)
+    });
+    let height: f32 = 49.0
         + rows
             .iter()
             .map(|row| match row {
@@ -469,12 +390,10 @@ pub(crate) fn render_menu(
             MenuRow::Item(id) => menu_part(id, menu, cx),
         });
     }
-    if can_customize {
-        element = element
-            .child(div().h(px(1.0)).w_full().bg(rgb(0x3a3a3a)).my_1())
-            .child(customize_row(cx));
+    if !ids.is_empty() {
+        element = element.child(div().h(px(1.0)).w_full().bg(rgb(0x3a3a3a)).my_1());
     }
-    element.into_any_element()
+    element.child(customize_row(cx)).into_any_element()
 }
 
 fn menu_part(id: &str, menu: &MenuState, cx: &mut Context<SpikeApp>) -> AnyElement {
@@ -608,6 +527,7 @@ fn menu_part(id: &str, menu: &MenuState, cx: &mut Context<SpikeApp>) -> AnyEleme
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search_box::search_keeps_focus;
     use tm_core::BuiltIn;
 
     /// Item IDs in order, with `|` for dividers.
@@ -743,9 +663,9 @@ mod tests {
     #[test]
     fn a_cleared_search_box_goes_away_again_when_hidden() {
         let mut content = simple();
-        assert!(search_keeps_focus(&content, ""));
+        assert!(search_keeps_focus(&content, SearchField::Processes, ""));
         remove(&mut content, Area::Toolbar, "search");
-        assert!(!search_keeps_focus(&content, ""));
-        assert!(search_keeps_focus(&content, "fire"));
+        assert!(!search_keeps_focus(&content, SearchField::Processes, ""));
+        assert!(search_keeps_focus(&content, SearchField::Processes, "fire"));
     }
 }

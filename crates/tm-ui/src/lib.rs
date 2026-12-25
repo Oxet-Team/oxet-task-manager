@@ -1,10 +1,14 @@
 //! GPUI presentation layer for Oxet Task Manager.
 
 mod customize;
+mod data_table;
+mod details_page;
 mod layout_store;
 mod layout_switcher;
 mod process_parts;
 mod process_table;
+mod search_box;
+mod services_page;
 mod theme;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -19,6 +23,7 @@ use customize::{
     CommandGate, CustomizeState, Flow, GateError, PartMenu, QuickUndo, customize_bar,
     customize_popups, editable, page_shield, with_part_menu,
 };
+use details_page::details_view;
 use flume::{Receiver, Sender};
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, FocusHandle,
@@ -35,22 +40,22 @@ use layout_switcher::{
     sidebar_switcher, switcher_tabs, title_switcher,
 };
 use process_parts::{
-    render_menu, render_toolbar, search_keeps_focus, shortcut_hints, shortcut_view, tab_view,
-    view_after_layout_change,
+    render_menu, render_toolbar, shortcut_hints, shortcut_view, tab_view, view_after_layout_change,
 };
 use process_table::{
-    CellContext, ResizeDrag, column_widths, heat_hex, lead_column, metric_cell, process_sort,
-    render_cell, render_header,
+    CellContext, ResizeDrag, column_widths, lead_column, process_sort, render_cell, render_header,
 };
+use search_box::{SearchField, search_keeps_focus};
 use serde::{Deserialize, Serialize};
+use services_page::services_view;
 use theme::{rgb, rgba, set_light_theme};
 use tm_core::{
     ActionResult, AppCommand, Area, DataNeeds, DiskDeviceSnapshot, EndPrompt, GpuDeviceSnapshot,
-    LayoutSet, NetworkAccess, NetworkDeviceSnapshot, ProcessCategory, ProcessKey, ProcessSnapshot,
-    ProcessTarget, SavedSort, ServiceAction, ServiceSnapshot, ServiceState, Snapshot,
+    LayoutSet, NetworkAccess, NetworkDeviceSnapshot, Page, ProcessCategory, ProcessKey,
+    ProcessSnapshot, ProcessTarget, SavedSort, ServiceAction, ServiceSnapshot, Snapshot,
     SystemSnapshot, TaskManagerIntegration, build_process_groups, end_task_prompt,
     filter_processes, format_bytes, format_disk_rate, format_gpu_percent, format_network_rate,
-    format_percent, format_percent_header, one_line, process_tree,
+    format_percent, format_percent_header, process_tree,
 };
 
 trait RestrictUniformListScroll {
@@ -83,6 +88,17 @@ enum View {
 }
 
 impl View {
+    /// The customizable page on screen. Settings cannot be customized.
+    fn page(self) -> Option<Page> {
+        match self {
+            View::Processes => Some(Page::Processes),
+            View::Performance => Some(Page::Performance),
+            View::Details => Some(Page::Details),
+            View::Services => Some(Page::Services),
+            View::Settings => None,
+        }
+    }
+
     fn pref_value(self) -> usize {
         match self {
             View::Processes => 0,
@@ -174,6 +190,7 @@ impl DetailsColumn {
         DetailsColumn::CommandLine,
     ];
 
+    #[cfg(test)]
     fn index(self) -> usize {
         self as usize
     }
@@ -208,29 +225,6 @@ impl DetailsColumn {
 
     fn from_part_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|column| column.part_id() == id)
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            DetailsColumn::Name => "Name",
-            DetailsColumn::Pid => "PID",
-            DetailsColumn::Status => "Status",
-            DetailsColumn::User => "User name",
-            DetailsColumn::Cpu => "CPU",
-            DetailsColumn::Memory => "RAM",
-            DetailsColumn::Commit => "Commit size",
-            DetailsColumn::PagedPool => "Paged pool",
-            DetailsColumn::NonpagedPool => "NP pool",
-            DetailsColumn::Priority => "Priority",
-            DetailsColumn::CpuTime => "CPU time",
-            DetailsColumn::Threads => "Threads",
-            DetailsColumn::Handles => "Handles",
-            DetailsColumn::Platform => "Platform",
-            DetailsColumn::Architecture => "Architecture",
-            DetailsColumn::StartTime => "Start time",
-            DetailsColumn::Path => "Path",
-            DetailsColumn::CommandLine => "Command line",
-        }
     }
 
     fn width(self) -> f32 {
@@ -1427,7 +1421,11 @@ impl SpikeApp {
     fn after_layout_change(&mut self) {
         let needs = self.layouts.active().content.needs();
         self.data_needs.store(needs.bits(), Ordering::Relaxed);
-        self.query_focused &= search_keeps_focus(&self.layouts.active().content, &self.query);
+        self.query_focused &= search_keeps_focus(
+            &self.layouts.active().content,
+            SearchField::Processes,
+            &self.query,
+        );
         let view = view_after_layout_change(self.view, &self.layouts.active().content);
         if self.view != view {
             self.view = view;
@@ -1609,21 +1607,6 @@ impl SpikeApp {
         let sort = &self.layouts.active().content.details_sort;
         let column = DetailsColumn::from_part_id(&sort.column).unwrap_or(DetailsColumn::Name);
         (column, sort.descending)
-    }
-
-    fn toggle_details_sort(&mut self, column: DetailsColumn, cx: &mut Context<Self>) {
-        let (current, descending) = self.details_sort();
-        let descending = if current == column {
-            !descending
-        } else {
-            column.is_numeric()
-        };
-        self.update_layouts(cx, |layouts| {
-            layouts.set_details_sort(SavedSort {
-                column: column.part_id().to_string(),
-                descending,
-            });
-        });
     }
 
     fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
@@ -2321,20 +2304,9 @@ impl SpikeApp {
             return;
         }
         if control && key.eq_ignore_ascii_case("f") {
-            match self.view {
-                View::Processes => {
-                    self.query_focused = true;
-                }
-                View::Details => {
-                    self.details_query_focused = true;
-                }
-                View::Services => {
-                    self.services_query_focused = true;
-                }
-                View::Performance | View::Settings => {}
+            if let Some(field) = self.view.page().and_then(SearchField::of) {
+                self.focus_search(field, window, cx);
             }
-            window.focus(&self.focus, cx);
-            cx.notify();
             return;
         }
         if self.view == View::Performance {
@@ -2475,8 +2447,11 @@ impl SpikeApp {
             }
             "backspace" => {
                 if self.query.pop().is_some() {
-                    self.query_focused =
-                        search_keeps_focus(&self.layouts.active().content, &self.query);
+                    self.query_focused = search_keeps_focus(
+                        &self.layouts.active().content,
+                        SearchField::Processes,
+                        &self.query,
+                    );
                     self.rebuild_rows();
                     cx.notify();
                 }
@@ -2541,9 +2516,9 @@ impl Render for SpikeApp {
 
         // One row needs room for the title, search, and every button.
         let one_row = if self.switcher == SwitcherPosition::Title {
-            1420.0
+            1500.0
         } else {
-            1240.0
+            1320.0
         };
         let toolbar = render_toolbar(self, viewport.width.as_f32() < one_row, cx);
 
@@ -2735,39 +2710,8 @@ impl Render for SpikeApp {
                 self.show_all_adapters,
                 cx,
             ),
-            View::Details => {
-                let rows = self.filtered_details();
-                let (sort_column, sort_descending) = self.details_sort();
-                details_view(
-                    title_switcher(self, cx),
-                    rows,
-                    self.details_selected,
-                    sort_column,
-                    sort_descending,
-                    &self.details_query,
-                    self.details_query_focused,
-                    total_memory,
-                    collected,
-                    self.details_scroll.clone(),
-                    self.details_h_scroll.clone(),
-                    compact,
-                    cx,
-                )
-            }
-            View::Services => {
-                let services = self.filtered_services();
-                services_view(
-                    title_switcher(self, cx),
-                    services,
-                    self.services_selected.as_deref(),
-                    &self.services_query,
-                    self.services_query_focused,
-                    self.services_scroll.clone(),
-                    self.services_h_scroll.clone(),
-                    compact,
-                    cx,
-                )
-            }
+            View::Details => details_view(self, available, compact, cx),
+            View::Services => services_view(self, available, compact, cx),
             View::Settings => settings_view(self, compact, cx),
         };
 
@@ -5048,801 +4992,6 @@ fn detail_cell(text: String, width: f32, align_right: bool, color: u32) -> AnyEl
     cell.into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn details_view(
-    switcher: Option<AnyElement>,
-    rows: Vec<ProcessSnapshot>,
-    selected: Option<ProcessKey>,
-    sort_column: DetailsColumn,
-    sort_descending: bool,
-    query: &str,
-    query_focused: bool,
-    total_memory: u64,
-    collected: DataNeeds,
-    scroll: UniformListScrollHandle,
-    h_scroll: ScrollHandle,
-    compact: bool,
-    cx: &mut Context<SpikeApp>,
-) -> AnyElement {
-    let table_width: f32 = DetailsColumn::ALL.iter().map(|column| column.width()).sum();
-    let row_count = rows.len();
-
-    let search_text = if query.is_empty() {
-        "Type a name, PID, user, path, or command line to search".to_string()
-    } else {
-        format!("{query}{}", if query_focused { "|" } else { "" })
-    };
-    let query_empty = query.is_empty();
-    let mut search = div()
-        .id("details-search")
-        .flex()
-        .flex_row()
-        .items_center()
-        .h(px(32.0))
-        .pl(px(12.0))
-        .pr(px(6.0))
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(if query_focused { 0x4c7fb8 } else { 0x383838 }))
-        .bg(rgb(0x282828))
-        .text_color(rgb(if query_empty { DIM } else { TEXT }))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, window, cx| {
-                this.details_query_focused = true;
-                window.focus(&this.focus, cx);
-                cx.notify();
-            }),
-        )
-        .child(div().flex_1().min_w(px(0.0)).truncate().child(search_text));
-    if !query_empty {
-        search = search.child(
-            div()
-                .id("details-search-clear")
-                .ml(px(4.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(22.0))
-                .h(px(22.0))
-                .text_color(rgb(MUTED))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(0x3a3a3a)).text_color(rgb(TEXT)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        this.details_query.clear();
-                        this.details_query_focused = true;
-                        window.focus(&this.focus, cx);
-                        cx.notify();
-                    }),
-                )
-                .child("x"),
-        );
-    }
-
-    let toolbar = if compact {
-        div()
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .gap_3()
-            .px_4()
-            .py_3()
-            .bg(rgb(0x202020))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(page_title("Details", switcher))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(DIM))
-                            .child(format!("{row_count} processes")),
-                    ),
-            )
-            .child(search.w_full())
-    } else {
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_4()
-            .h(px(64.0))
-            .px_5()
-            .flex_shrink_0()
-            .bg(rgb(0x202020))
-            .child(page_title("Details", switcher))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .justify_center()
-                    .child(search.w(px(460.0))),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(DIM))
-                    .child(format!("{row_count} processes")),
-            )
-    };
-
-    let mut header = div()
-        .id("details-header")
-        .flex()
-        .flex_row()
-        .items_stretch()
-        .h(px(42.0))
-        .w(px(table_width))
-        .flex_shrink_0()
-        .bg(rgb(HEADER_BG))
-        .border_b_1()
-        .border_color(rgb(0x343434));
-    for column in DetailsColumn::ALL {
-        let width = column.width();
-        let arrow = if sort_column == column {
-            if sort_descending { "  v" } else { "  ^" }
-        } else {
-            ""
-        };
-        let mut cell = div()
-            .id(SharedString::from(format!(
-                "details-head-{}",
-                column.index()
-            )))
-            .relative()
-            .flex()
-            .items_center()
-            .h_full()
-            .w(px(width))
-            .flex_shrink_0()
-            .px_2()
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x2d2d2d)))
-            .text_xs()
-            .text_color(rgb(if sort_column == column { TEXT } else { MUTED }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| this.toggle_details_sort(column, cx)),
-            )
-            .child(format!("{}{}", column.label(), arrow));
-        if column.is_numeric() {
-            cell = cell.justify_end();
-        }
-        header = header.child(cell);
-    }
-
-    let entity = cx.entity();
-    let body = if row_count == 0 {
-        div()
-            .flex()
-            .justify_center()
-            .pt(px(48.0))
-            .text_color(rgb(DIM))
-            .child(if query_empty {
-                "Waiting for process details."
-            } else {
-                "No processes match your search."
-            })
-            .into_any_element()
-    } else {
-        let entity_for_rows = entity.clone();
-        uniform_list(
-            "details-rows",
-            row_count,
-            cx.processor(move |_this, range: Range<usize>, _window, _cx| {
-                let mut items = Vec::with_capacity(range.len());
-                for index in range {
-                    let Some(process) = rows.get(index) else {
-                        continue;
-                    };
-                    let key = process.key;
-                    let is_selected = selected == Some(key);
-                    let left_entity = entity_for_rows.clone();
-                    let right_entity = entity_for_rows.clone();
-                    let right_process = process.clone();
-                    let mut row = div()
-                        .id(("details-row", index))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .h(px(32.0))
-                        .w(px(table_width))
-                        .flex_shrink_0()
-                        .bg(rgb(if is_selected { SELECTED_BG } else { TABLE_BG }))
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            left_entity.update(cx, |this, cx| {
-                                this.details_selected = Some(key);
-                                this.details_query_focused = false;
-                                cx.notify();
-                            });
-                        })
-                        .on_mouse_down(MouseButton::Right, move |event, _, cx| {
-                            right_entity.update(cx, |this, cx| {
-                                this.open_details_menu(
-                                    right_process.clone(),
-                                    event.position.x,
-                                    event.position.y,
-                                    cx,
-                                );
-                            });
-                        });
-                    if !is_selected {
-                        row = row.hover(|style| style.bg(rgb(0x26282b)));
-                    }
-                    let text_color = TEXT;
-                    let muted_color = if is_selected { TEXT } else { MUTED };
-                    let details = &process.details;
-                    // Just switched on: wait instead of showing zeros.
-                    let known = |need: DataNeeds, value: String| {
-                        if collected.contains(need) {
-                            value
-                        } else {
-                            "…".to_string()
-                        }
-                    };
-                    let detail = |value: String| known(DataNeeds::DETAILS, value);
-                    row = row
-                        .child(detail_cell(
-                            one_line(&process.name).into_owned(),
-                            DetailsColumn::Name.width(),
-                            false,
-                            text_color,
-                        ))
-                        .child(detail_cell(
-                            process.key.pid.to_string(),
-                            DetailsColumn::Pid.width(),
-                            true,
-                            muted_color,
-                        ))
-                        .child(detail_cell(
-                            if details.suspended {
-                                "Suspended".to_string()
-                            } else {
-                                "Running".to_string()
-                            },
-                            DetailsColumn::Status.width(),
-                            false,
-                            muted_color,
-                        ))
-                        .child(detail_cell(
-                            detail(details.user_name.clone().unwrap_or_else(|| "-".to_string())),
-                            DetailsColumn::User.width(),
-                            false,
-                            muted_color,
-                        ))
-                        .child(metric_cell(
-                            format!("{}%", format_percent(process.cpu_percent)),
-                            DetailsColumn::Cpu.width(),
-                            heat_hex("cpu", process, 0),
-                        ))
-                        .child(metric_cell(
-                            known(
-                                DataNeeds::PRIVATE_RAM,
-                                format_ram(process.private_working_set_bytes),
-                            ),
-                            DetailsColumn::Memory.width(),
-                            heat_hex("ram", process, total_memory),
-                        ))
-                        .child(detail_cell(
-                            format_bytes(details.commit_bytes),
-                            DetailsColumn::Commit.width(),
-                            true,
-                            muted_color,
-                        ))
-                        .child(detail_cell(
-                            format_bytes(details.paged_pool_bytes),
-                            DetailsColumn::PagedPool.width(),
-                            true,
-                            muted_color,
-                        ))
-                        .child(detail_cell(
-                            format_bytes(details.nonpaged_pool_bytes),
-                            DetailsColumn::NonpagedPool.width(),
-                            true,
-                            muted_color,
-                        ))
-                        .child(detail_cell(
-                            detail(details.priority.clone().unwrap_or_else(|| "-".to_string())),
-                            DetailsColumn::Priority.width(),
-                            false,
-                            muted_color,
-                        ))
-                        .child(detail_cell(
-                            format_cpu_time(details.cpu_time_100ns),
-                            DetailsColumn::CpuTime.width(),
-                            true,
-                            muted_color,
-                        ))
-                        .child(detail_cell(
-                            detail(details.thread_count.to_string()),
-                            DetailsColumn::Threads.width(),
-                            true,
-                            muted_color,
-                        ))
-                        .child(detail_cell(
-                            detail(details.handle_count.to_string()),
-                            DetailsColumn::Handles.width(),
-                            true,
-                            muted_color,
-                        ))
-                        .child(detail_cell(
-                            detail(details.platform.clone().unwrap_or_else(|| "-".to_string())),
-                            DetailsColumn::Platform.width(),
-                            false,
-                            muted_color,
-                        ))
-                        .child(detail_cell(
-                            detail(
-                                details
-                                    .architecture
-                                    .clone()
-                                    .unwrap_or_else(|| "-".to_string()),
-                            ),
-                            DetailsColumn::Architecture.width(),
-                            false,
-                            muted_color,
-                        ))
-                        .child(detail_cell(
-                            format_started_time(process.key.start_time_100ns),
-                            DetailsColumn::StartTime.width(),
-                            false,
-                            muted_color,
-                        ))
-                        .child(detail_cell(
-                            process
-                                .executable_path
-                                .clone()
-                                .unwrap_or_else(|| "-".to_string()),
-                            DetailsColumn::Path.width(),
-                            false,
-                            muted_color,
-                        ))
-                        .child(detail_cell(
-                            known(
-                                DataNeeds::COMMAND_LINE,
-                                details.command_line.as_deref().map_or_else(
-                                    || "-".to_string(),
-                                    |line| one_line(line).into_owned(),
-                                ),
-                            ),
-                            DetailsColumn::CommandLine.width(),
-                            false,
-                            muted_color,
-                        ));
-                    items.push(row.into_any_element());
-                }
-                items
-            }),
-        )
-        .track_scroll(&scroll)
-        .restrict_scroll_to_axis()
-        .size_full()
-        .into_any_element()
-    };
-
-    let table_card = div()
-        .relative()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_h(px(0.0))
-        .min_w(px(0.0))
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(0x333333))
-        .bg(rgb(TABLE_BG))
-        .child(
-            div()
-                .id("details-scroll")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h(px(0.0))
-                .min_w(px(0.0))
-                .track_scroll(&h_scroll)
-                .overflow_x_scroll()
-                .restrict_scroll_to_axis()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .w(px(table_width))
-                        .flex_shrink_0()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .child(header)
-                        .child(div().flex().flex_col().flex_1().min_h(px(0.0)).child(body)),
-                ),
-        );
-
-    div()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_w(px(0.0))
-        .min_h(px(0.0))
-        .child(toolbar)
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h(px(0.0))
-                .p_2()
-                .child(table_card),
-        )
-        .into_any_element()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn services_view(
-    switcher: Option<AnyElement>,
-    services: Vec<ServiceSnapshot>,
-    selected: Option<&str>,
-    query: &str,
-    query_focused: bool,
-    scroll: UniformListScrollHandle,
-    h_scroll: ScrollHandle,
-    compact: bool,
-    cx: &mut Context<SpikeApp>,
-) -> AnyElement {
-    const NAME_W: f32 = 220.0;
-    const PID_W: f32 = 72.0;
-    const DESC_W: f32 = 520.0;
-    const STATUS_W: f32 = 110.0;
-    const GROUP_W: f32 = 210.0;
-    let table_width = NAME_W + PID_W + DESC_W + STATUS_W + GROUP_W;
-    let row_count = services.len();
-    let selected_service = selected.and_then(|name| {
-        services
-            .iter()
-            .find(|service| service.name == name)
-            .cloned()
-    });
-    let can_start = selected_service
-        .as_ref()
-        .is_some_and(|service| service.state.is_stopped());
-    let can_stop = selected_service
-        .as_ref()
-        .is_some_and(|service| service.state.is_running() && service.accepts_stop);
-    let can_restart = selected_service.as_ref().is_some_and(|service| {
-        (service.state.is_running() && service.accepts_stop) || service.state.is_stopped()
-    });
-
-    let query_empty = query.is_empty();
-    let search_text = if query_empty {
-        "Type a name, PID, description, status, or group to search".to_string()
-    } else {
-        format!("{query}{}", if query_focused { "|" } else { "" })
-    };
-    let mut search = div()
-        .id("services-search")
-        .flex()
-        .flex_row()
-        .items_center()
-        .h(px(32.0))
-        .pl(px(12.0))
-        .pr(px(6.0))
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(if query_focused { 0x4c7fb8 } else { 0x383838 }))
-        .bg(rgb(0x282828))
-        .text_color(rgb(if query_empty { DIM } else { TEXT }))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, window, cx| {
-                this.services_query_focused = true;
-                window.focus(&this.focus, cx);
-                cx.notify();
-            }),
-        )
-        .child(div().flex_1().min_w(px(0.0)).truncate().child(search_text));
-    if !query_empty {
-        search = search.child(
-            div()
-                .id("services-search-clear")
-                .ml(px(4.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(22.0))
-                .h(px(22.0))
-                .text_color(rgb(MUTED))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(0x3a3a3a)).text_color(rgb(TEXT)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        this.services_query.clear();
-                        this.services_query_focused = true;
-                        window.focus(&this.focus, cx);
-                        cx.notify();
-                    }),
-                )
-                .child("x"),
-        );
-    }
-
-    let action_button = |id: &'static str,
-                         label: &'static str,
-                         enabled: bool,
-                         action: ServiceAction,
-                         cx: &mut Context<SpikeApp>| {
-        flat_action_button(
-            id,
-            label,
-            enabled,
-            cx.listener(move |this, _, window, cx| {
-                if let Some(service) = this.selected_service() {
-                    this.request_service_action(&service, action, window, cx);
-                }
-            }),
-        )
-    };
-    let buttons = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .child(action_button(
-            "service-start",
-            "Start",
-            can_start,
-            ServiceAction::Start,
-            cx,
-        ))
-        .child(action_button(
-            "service-stop",
-            "Stop",
-            can_stop,
-            ServiceAction::Stop,
-            cx,
-        ))
-        .child(action_button(
-            "service-restart",
-            "Restart",
-            can_restart,
-            ServiceAction::Restart,
-            cx,
-        ))
-        .child(flat_action_button(
-            "service-open",
-            "Open Services",
-            true,
-            cx.listener(|this, _, _, cx| this.send_command(AppCommand::OpenServices, cx)),
-        ));
-
-    let toolbar = if compact {
-        div()
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .gap_3()
-            .px_4()
-            .py_3()
-            .bg(rgb(0x202020))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(page_title("Services", switcher))
-                    .child(buttons),
-            )
-            .child(search.w_full())
-    } else {
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_4()
-            .h(px(64.0))
-            .px_5()
-            .flex_shrink_0()
-            .bg(rgb(0x202020))
-            .child(page_title("Services", switcher))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .justify_center()
-                    .child(search.w(px(420.0))),
-            )
-            .child(buttons)
-    };
-
-    let widths = [NAME_W, PID_W, DESC_W, STATUS_W, GROUP_W];
-    let labels = ["Name", "PID", "Description", "Status", "Group"];
-    let right_flags = [false, true, false, false, false];
-    let mut header = div()
-        .id("services-header")
-        .flex()
-        .flex_row()
-        .items_stretch()
-        .h(px(42.0))
-        .w(px(table_width))
-        .flex_shrink_0()
-        .bg(rgb(HEADER_BG))
-        .border_b_1()
-        .border_color(rgb(0x343434));
-    for index in 0..labels.len() {
-        let mut cell = div()
-            .flex()
-            .items_center()
-            .h_full()
-            .w(px(widths[index]))
-            .flex_shrink_0()
-            .px_2()
-            .text_xs()
-            .text_color(rgb(MUTED))
-            .child(labels[index]);
-        if right_flags[index] {
-            cell = cell.justify_end();
-        }
-        header = header.child(cell);
-    }
-
-    let entity = cx.entity();
-    let body = if row_count == 0 {
-        div()
-            .flex()
-            .justify_center()
-            .pt(px(48.0))
-            .text_color(rgb(DIM))
-            .child(if query_empty {
-                "Waiting for service data."
-            } else {
-                "No services match your search."
-            })
-            .into_any_element()
-    } else {
-        let entity_for_rows = entity.clone();
-        let selected_name = selected.map(str::to_string);
-        uniform_list(
-            "services-rows",
-            row_count,
-            cx.processor(move |_this, range: Range<usize>, _window, _cx| {
-                let mut items = Vec::with_capacity(range.len());
-                for index in range {
-                    let Some(service) = services.get(index) else {
-                        continue;
-                    };
-                    let name = service.name.clone();
-                    let is_selected = selected_name.as_deref() == Some(service.name.as_str());
-                    let left_entity = entity_for_rows.clone();
-                    let mut row = div()
-                        .id(("service-row", index))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .h(px(32.0))
-                        .w(px(table_width))
-                        .flex_shrink_0()
-                        .bg(rgb(if is_selected { SELECTED_BG } else { TABLE_BG }))
-                        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                            left_entity.update(cx, |this, cx| {
-                                this.services_selected = Some(name.clone());
-                                this.services_query_focused = false;
-                                cx.notify();
-                            });
-                        });
-                    if !is_selected {
-                        row = row.hover(|style| style.bg(rgb(0x26282b)));
-                    }
-                    let status_color = match service.state {
-                        ServiceState::Running => GREEN,
-                        ServiceState::Stopped => MUTED,
-                        ServiceState::Unknown => DIM,
-                        _ => NETWORK_COLOR,
-                    };
-                    row = row
-                        .child(detail_cell(service.name.clone(), NAME_W, false, TEXT))
-                        .child(detail_cell(
-                            service
-                                .pid
-                                .map(|pid| pid.to_string())
-                                .unwrap_or_else(|| "-".to_string()),
-                            PID_W,
-                            true,
-                            if is_selected { TEXT } else { MUTED },
-                        ))
-                        .child(detail_cell(
-                            if service.description.is_empty() {
-                                "-".to_string()
-                            } else {
-                                service.description.clone()
-                            },
-                            DESC_W,
-                            false,
-                            if is_selected { TEXT } else { MUTED },
-                        ))
-                        .child(detail_cell(
-                            service.state.label().to_string(),
-                            STATUS_W,
-                            false,
-                            if is_selected { TEXT } else { status_color },
-                        ))
-                        .child(detail_cell(
-                            if service.group.is_empty() {
-                                "-".to_string()
-                            } else {
-                                service.group.clone()
-                            },
-                            GROUP_W,
-                            false,
-                            if is_selected { TEXT } else { MUTED },
-                        ));
-                    items.push(row.into_any_element());
-                }
-                items
-            }),
-        )
-        .track_scroll(&scroll)
-        .restrict_scroll_to_axis()
-        .size_full()
-        .into_any_element()
-    };
-
-    let table_card = div()
-        .relative()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_h(px(0.0))
-        .min_w(px(0.0))
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(0x333333))
-        .bg(rgb(TABLE_BG))
-        .child(
-            div()
-                .id("services-scroll")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h(px(0.0))
-                .min_w(px(0.0))
-                .track_scroll(&h_scroll)
-                .overflow_x_scroll()
-                .restrict_scroll_to_axis()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .w(px(table_width))
-                        .flex_shrink_0()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .child(header)
-                        .child(div().flex().flex_col().flex_1().min_h(px(0.0)).child(body)),
-                ),
-        );
-
-    div()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_w(px(0.0))
-        .min_h(px(0.0))
-        .child(toolbar)
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h(px(0.0))
-                .p_2()
-                .child(table_card),
-        )
-        .into_any_element()
-}
-
 fn settings_row(title: &str, description: &str, control: AnyElement) -> AnyElement {
     div()
         .flex()
@@ -6948,7 +6097,6 @@ mod tests {
         assert_eq!(parts.len(), DetailsColumn::ALL.len());
         for (part, column) in parts.into_iter().zip(DetailsColumn::ALL) {
             assert_eq!(part.id, column.part_id());
-            assert_eq!(part.label, column.label());
         }
     }
 

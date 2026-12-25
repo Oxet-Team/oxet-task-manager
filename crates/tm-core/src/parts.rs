@@ -775,6 +775,15 @@ static CATALOG: &[PartSpec] = &[
     spec(
         2,
         Area::DetailsMenu,
+        "open_in_details",
+        "Open in Details",
+        "Clears the search and keeps the process selected.",
+        EVERY,
+        DataNeeds::NONE,
+    ),
+    spec(
+        2,
+        Area::DetailsMenu,
         "open_location",
         "Open file location",
         "Shows the program file in File Explorer.",

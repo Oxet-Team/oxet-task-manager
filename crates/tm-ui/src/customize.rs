@@ -10,9 +10,11 @@ use gpui::{
     Styled, Window, div, point, px,
 };
 use tm_core::{
-    AppCommand, Area, EditHistory, LayoutContent, LayoutError, LayoutSet, PartSpec, catalog, part,
+    AppCommand, Area, EditHistory, LayoutContent, LayoutError, LayoutSet, Page, PartSpec, catalog,
+    part,
 };
 
+use crate::search_box::SearchField;
 use crate::theme::rgb;
 use crate::{DIM, MUTED, ModalState, SpikeApp, TEXT, View, accent_button, flat_action_button};
 
@@ -108,24 +110,58 @@ impl NameEdit {
     }
 }
 
-/// Hidden parts, grouped for the + Add panel. Empty groups are left out.
-fn addable_parts(content: &LayoutContent) -> Vec<(&'static str, Vec<&'static PartSpec>)> {
-    [
-        ("Columns", Area::Columns),
-        ("Toolbar", Area::Toolbar),
-        ("Menu items", Area::Menu),
-        ("Tabs", Area::Tabs),
-    ]
-    .into_iter()
-    .map(|(title, area)| {
-        let parts = catalog()
-            .iter()
-            .filter(|part| part.area == area && !content.shows(area, part.id))
-            .collect::<Vec<_>>();
-        (title, parts)
-    })
-    .filter(|(_, parts)| !parts.is_empty())
-    .collect()
+/// Areas that can be edited on a page, in the order Tab visits them, with the
+/// heading each has under + Add.
+fn page_areas(page: Option<Page>) -> Vec<(&'static str, Area)> {
+    let mut areas = vec![("Tabs", Area::Tabs)];
+    areas.extend_from_slice(match page {
+        Some(Page::Processes) => &[
+            ("Toolbar", Area::Toolbar),
+            ("Columns", Area::Columns),
+            ("Menu items", Area::Menu),
+        ],
+        Some(Page::Details) => &[
+            ("Toolbar", Area::DetailsToolbar),
+            ("Columns", Area::DetailsColumns),
+            ("Menu items", Area::DetailsMenu),
+        ],
+        Some(Page::Services) => &[
+            ("Toolbar", Area::ServicesToolbar),
+            ("Columns", Area::ServicesColumns),
+        ],
+        Some(Page::Performance) | None => &[],
+    });
+    areas
+}
+
+/// The right-click menu of a page, if it has one.
+fn page_menu(page: Option<Page>) -> Option<Area> {
+    match page {
+        Some(Page::Processes) => Some(Area::Menu),
+        Some(Page::Details) => Some(Area::DetailsMenu),
+        _ => None,
+    }
+}
+
+/// Hidden parts of the open page, grouped for the + Add panel. Empty groups
+/// are left out, and tabs come last.
+fn addable_parts(
+    content: &LayoutContent,
+    page: Option<Page>,
+) -> Vec<(&'static str, Vec<&'static PartSpec>)> {
+    let mut areas = page_areas(page);
+    areas.rotate_left(1);
+    areas
+        .into_iter()
+        .map(|(title, area)| {
+            let parts = catalog()
+                .iter()
+                .filter(|part| part.area == area && !content.shows(area, part.id))
+                .collect::<Vec<_>>();
+            (title, parts)
+        })
+        .filter(|(_, parts)| !parts.is_empty())
+        .collect()
 }
 
 /// What the keyboard is on: a control in the Customize bar, or a part.
@@ -185,14 +221,11 @@ fn customize_key(key: &str, control: bool, shift: bool, context: KeyContext) -> 
     }
 }
 
-/// Areas that can be edited on screen, in the order Tab visits them.
-const EDITABLE_AREAS: [Area; 4] = [Area::Tabs, Area::Toolbar, Area::Columns, Area::Menu];
-
-/// Visible parts in the order Tab visits them.
-fn part_order(content: &LayoutContent) -> Vec<(Area, &'static str)> {
-    EDITABLE_AREAS
+/// Visible parts of the open page in the order Tab visits them.
+fn part_order(content: &LayoutContent, page: Option<Page>) -> Vec<(Area, &'static str)> {
+    page_areas(page)
         .into_iter()
-        .flat_map(|area| {
+        .flat_map(|(_, area)| {
             content
                 .visible(area)
                 .into_iter()
@@ -202,7 +235,7 @@ fn part_order(content: &LayoutContent) -> Vec<(Area, &'static str)> {
 }
 
 /// Everything Tab visits: usable controls, then parts.
-fn focus_order(set: &LayoutSet, can_undo: bool) -> Vec<Focus> {
+fn focus_order(set: &LayoutSet, page: Option<Page>, can_undo: bool) -> Vec<Focus> {
     let controls = [
         Some(Focus::Name),
         Some(Focus::Add),
@@ -211,7 +244,7 @@ fn focus_order(set: &LayoutSet, can_undo: bool) -> Vec<Focus> {
         (set.layouts().len() > 1).then_some(Focus::Delete),
         Some(Focus::Done),
     ];
-    let parts = part_order(&set.active().content)
+    let parts = part_order(&set.active().content, page)
         .into_iter()
         .map(|(area, id)| Focus::Part(area, id));
     controls.into_iter().flatten().chain(parts).collect()
@@ -317,8 +350,15 @@ impl SpikeApp {
         }
         self.modal = ModalState::None;
         self.notice_undo = None;
-        self.query.clear();
-        self.query_focused = false;
+        // A filter would hide rows, and typing does not search from here on.
+        for field in [
+            SearchField::Processes,
+            SearchField::Details,
+            SearchField::Services,
+        ] {
+            self.clear_search(field);
+            self.set_search_focus(field, false);
+        }
         self.commands.set_locked(true);
         self.customize = Some(CustomizeState::default());
         if self.view == View::Settings {
@@ -588,21 +628,17 @@ impl SpikeApp {
         let Some(state) = &mut self.customize else {
             return;
         };
-        let order = focus_order(&self.layouts, state.history.can_undo());
+        let page = self.view.page();
+        let order = focus_order(&self.layouts, page, state.history.can_undo());
         let next = step_focus(&order, state.focus, forward);
         state.focus = Some(next);
         // Menu items are only on screen while the process menu is open.
-        state.menu_at = matches!(next, Focus::Part(Area::Menu, _))
-            .then(|| state.menu_at.unwrap_or(point(px(420.0), px(220.0))));
-        if matches!(next, Focus::Part(area, _) if area != Area::Tabs)
-            && self.layouts.active().content.shows(Area::Tabs, "processes")
-        {
-            self.view = View::Processes;
-        }
+        let on_menu = matches!(next, Focus::Part(area, _) if Some(area) == page_menu(page));
+        state.menu_at = on_menu.then(|| state.menu_at.unwrap_or(point(px(420.0), px(220.0))));
     }
 
     fn step_add_row(&mut self, forward: bool) {
-        let count: usize = addable_parts(&self.layouts.active().content)
+        let count: usize = addable_parts(&self.layouts.active().content, self.view.page())
             .iter()
             .map(|(_, parts)| parts.len())
             .sum();
@@ -674,7 +710,7 @@ impl SpikeApp {
         if state.add_at.is_some() {
             let row = state.add_row;
             let chosen = row.and_then(|row| {
-                addable_parts(&self.layouts.active().content)
+                addable_parts(&self.layouts.active().content, self.view.page())
                     .into_iter()
                     .flat_map(|(_, parts)| parts)
                     .nth(row)
@@ -1017,7 +1053,7 @@ pub(crate) fn customize_bar(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> Optio
             )
             .into_any_element(),
         ));
-    let note = (app.view != View::Processes).then(|| {
+    let note = (app.view == View::Performance).then(|| {
         div()
             .text_xs()
             .text_color(rgb(0xdbeafe))
@@ -1160,7 +1196,7 @@ fn add_panel(
     let highlighted = app.customize.as_ref().and_then(|state| state.add_row);
     let mut row = 0;
     let new_parts = app.layouts.new_parts();
-    let groups = addable_parts(&app.layouts.active().content);
+    let groups = addable_parts(&app.layouts.active().content, app.view.page());
     let rows: usize = groups.iter().map(|(_, parts)| parts.len() + 1).sum();
     let height = (rows.max(1) as f32 * 30.0 + 10.0).min(viewport.height.as_f32() - 90.0);
     let mut content = div()
@@ -1221,7 +1257,8 @@ fn editable_menu(
     viewport: gpui::Size<Pixels>,
     cx: &mut Context<SpikeApp>,
 ) -> AnyElement {
-    let parts = app.layouts.active().content.visible(Area::Menu);
+    let area = page_menu(app.view.page()).unwrap_or(Area::Menu);
+    let parts = app.layouts.active().content.visible(area);
     let height = parts.len().max(1) as f32 * 32.0 + 40.0;
     let mut content = div().id("customize-menu").px_1().gap(px(2.0)).child(
         div()
@@ -1251,7 +1288,7 @@ fn editable_menu(
 /// Covers pages whose contents cannot be customized yet, so their buttons and
 /// menus do nothing.
 pub(crate) fn page_shield(app: &SpikeApp) -> Option<AnyElement> {
-    (app.customizing() && app.view != View::Processes).then(|| {
+    (app.customizing() && app.view == View::Performance).then(|| {
         div()
             .id("customize-shield")
             .absolute()
@@ -1357,11 +1394,11 @@ mod tests {
     fn add_lists_only_hidden_parts_by_area() {
         let mut set = LayoutSet::built_ins();
         set.switch("simple");
-        let groups = addable_parts(&set.active().content);
+        let groups = addable_parts(&set.active().content, Some(Page::Processes));
         let titles: Vec<&str> = groups.iter().map(|(title, _)| *title).collect();
         // Simple hides no menu items, so that group is left out.
-        assert_eq!(titles, ["Columns", "Toolbar", "Tabs"]);
-        assert!(groups[0].1.iter().all(|part| part.id != "cpu"));
+        assert_eq!(titles, ["Toolbar", "Columns", "Tabs"]);
+        assert!(groups[1].1.iter().all(|part| part.id != "cpu"));
         assert_eq!(groups[2].1.len(), 2);
     }
 
@@ -1419,22 +1456,49 @@ mod tests {
     }
 
     #[test]
-    fn every_visible_part_can_be_reached() {
+    fn every_visible_part_of_the_open_page_can_be_reached() {
         let set = LayoutSet::built_ins();
         let content = &set.active().content;
-        let parts = part_order(content);
-        let visible: usize = EDITABLE_AREAS
-            .map(|area| content.visible(area).len())
-            .iter()
-            .sum();
-        assert_eq!(parts.len(), visible);
-        let order = focus_order(&set, false);
-        for (area, id) in parts {
-            assert!(order.contains(&Focus::Part(area, id)));
+        for page in [Page::Processes, Page::Details, Page::Services] {
+            let visible: usize = Area::ALL
+                .into_iter()
+                .filter(|area| area.page() == Some(page) || *area == Area::Tabs)
+                .map(|area| content.visible(area).len())
+                .sum();
+            let parts = part_order(content, Some(page));
+            assert_eq!(parts.len(), visible, "{page:?}");
+            let order = focus_order(&set, Some(page), false);
+            for (area, id) in parts {
+                assert!(order.contains(&Focus::Part(area, id)));
+            }
+            assert_eq!(order[0], Focus::Name);
+            assert!(!order.contains(&Focus::Undo));
+            assert!(focus_order(&set, Some(page), true).contains(&Focus::Undo));
         }
-        assert_eq!(order[0], Focus::Name);
-        assert!(!order.contains(&Focus::Undo));
-        assert!(focus_order(&set, true).contains(&Focus::Undo));
+    }
+
+    #[test]
+    fn add_lists_only_the_open_page_and_tabs() {
+        let mut set = LayoutSet::built_ins();
+        set.hide(Area::DetailsColumns, "path").unwrap();
+        set.hide(Area::ServicesToolbar, "stop").unwrap();
+        set.hide(Area::Tabs, "services").unwrap();
+        let listed = |page: Page| -> Vec<(Area, &str)> {
+            addable_parts(&set.active().content, Some(page))
+                .into_iter()
+                .flat_map(|(_, parts)| parts)
+                .map(|part| (part.area, part.id))
+                .collect()
+        };
+        assert_eq!(
+            listed(Page::Details),
+            [(Area::DetailsColumns, "path"), (Area::Tabs, "services")]
+        );
+        assert_eq!(
+            listed(Page::Services),
+            [(Area::ServicesToolbar, "stop"), (Area::Tabs, "services")]
+        );
+        assert!(!listed(Page::Processes).contains(&(Area::DetailsColumns, "path")));
     }
 
     #[test]

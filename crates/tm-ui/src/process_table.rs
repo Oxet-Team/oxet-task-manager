@@ -12,12 +12,14 @@ use tm_core::{
 };
 
 use crate::customize::{Flow, editable};
+use crate::data_table::{part_key, resize_handle};
 use crate::theme::{self, rgb};
 use crate::{
-    DIM, FlatProcess, GREEN, HEADER_BG, HEAT_BASE, HEAT_TOP, MUTED, SpikeApp, TEXT, blend_hex,
+    DIM, DetailsColumn, FlatProcess, GREEN, HEADER_BG, HEAT_BASE, HEAT_TOP, MUTED, SpikeApp, TEXT,
+    blend_hex,
 };
 
-const MAX_WIDTH: f32 = 1400.0;
+pub(crate) const MAX_WIDTH: f32 = 1400.0;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ColumnStyle {
@@ -25,9 +27,36 @@ pub(crate) struct ColumnStyle {
     pub default: f32,
     /// Right-aligned, heat-colored, with a system total in the header.
     pub metric: bool,
+    pub align_right: bool,
 }
 
-pub(crate) fn column_style(id: &str) -> ColumnStyle {
+pub(crate) fn column_style(area: Area, id: &str) -> ColumnStyle {
+    let plain = |min, default, align_right| ColumnStyle {
+        min,
+        default,
+        metric: false,
+        align_right,
+    };
+    match area {
+        Area::DetailsColumns => {
+            let Some(column) = DetailsColumn::from_part_id(id) else {
+                return plain(60.0, 160.0, false);
+            };
+            let width = column.width();
+            plain((width * 0.6).clamp(48.0, 120.0), width, column.is_numeric())
+        }
+        Area::ServicesColumns => match id {
+            "pid" => plain(48.0, 72.0, true),
+            "description" => plain(120.0, 520.0, false),
+            "status" => plain(70.0, 110.0, false),
+            "group" => plain(90.0, 210.0, false),
+            _ => plain(100.0, 220.0, false),
+        },
+        _ => process_column_style(id),
+    }
+}
+
+fn process_column_style(id: &str) -> ColumnStyle {
     let (min, default, metric) = match id {
         "name" => (100.0, 420.0, false),
         "status" => (96.0, 124.0, false),
@@ -44,6 +73,7 @@ pub(crate) fn column_style(id: &str) -> ColumnStyle {
         min,
         default,
         metric,
+        align_right: metric,
     }
 }
 
@@ -54,7 +84,7 @@ pub(crate) fn column_widths(content: &LayoutContent, available: f32) -> Vec<(&'s
         .visible(Area::Columns)
         .iter()
         .map(|column| {
-            let style = column_style(column.id);
+            let style = column_style(Area::Columns, column.id);
             let saved = content.width(Area::Columns, column.id);
             let width = saved
                 .filter(|width| width.is_finite())
@@ -69,7 +99,7 @@ pub(crate) fn column_widths(content: &LayoutContent, available: f32) -> Vec<(&'s
             .map(|(_, width)| width)
             .sum();
         if let Some((_, width)) = widths.iter_mut().find(|(id, _)| *id == "name") {
-            *width = (available - others).max(column_style("name").min);
+            *width = (available - others).max(column_style(Area::Columns, "name").min);
         }
     }
     widths
@@ -242,6 +272,7 @@ pub(crate) fn text_tooltip(
 
 #[derive(Clone, Copy)]
 pub(crate) struct ResizeDrag {
+    area: Area,
     column: &'static str,
     start_x: Pixels,
     start_width: f32,
@@ -255,15 +286,10 @@ impl SpikeApp {
             return;
         }
         let delta = (event.position.x - drag.start_x).as_f32();
-        let width = (drag.start_width + delta).clamp(column_style(drag.column).min, MAX_WIDTH);
-        if self
-            .layouts
-            .active()
-            .content
-            .width(Area::Columns, drag.column)
-            != Some(width)
-        {
-            self.layouts.set_width(Area::Columns, drag.column, width);
+        let width =
+            (drag.start_width + delta).clamp(column_style(drag.area, drag.column).min, MAX_WIDTH);
+        if self.layouts.active().content.width(drag.area, drag.column) != Some(width) {
+            self.layouts.set_width(drag.area, drag.column, width);
             cx.notify();
         }
     }
@@ -275,20 +301,22 @@ impl SpikeApp {
         }
     }
 
-    fn start_resize(
+    pub(crate) fn start_resize(
         &mut self,
+        area: Area,
         column: &'static str,
         width: f32,
         event: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
         self.record_resize();
-        if column == "name" {
+        if area == Area::Columns && column == "name" {
             self.layouts.set_name_auto_grow(false);
             self.layouts.set_width(Area::Columns, column, width);
         }
         self.notice_undo = None;
         self.resizing = Some(ResizeDrag {
+            area,
             column,
             start_x: event.position.x,
             start_width: width,
@@ -358,24 +386,7 @@ pub(crate) fn render_header(
                     .w(px(1.0))
                     .bg(rgb(0x343434)),
             )
-            .child(
-                div()
-                    .id(("col-resize", column_key(id)))
-                    .absolute()
-                    .right(px(-5.0))
-                    .top_0()
-                    .h(px(48.0))
-                    .w(px(10.0))
-                    .cursor_col_resize()
-                    .hover(|s| s.bg(rgb(0x4a4a4a)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
-                            cx.stop_propagation();
-                            this.start_resize(id, width, event, cx);
-                        }),
-                    ),
-            );
+            .child(resize_handle(Area::Columns, id, width, 48.0, cx));
         header = header.child(cell);
     }
     header.into_any_element()
@@ -391,7 +402,7 @@ fn sortable_header(
 ) -> gpui::Stateful<gpui::Div> {
     let id = column.id;
     let mut cell = div()
-        .id(("header-cell", column_key(id)))
+        .id(("header-cell", part_key(Area::Columns, id)))
         .relative()
         .flex()
         .items_center()
@@ -413,7 +424,7 @@ fn sortable_header(
                 this.open_part_menu(Area::Columns, id, event, cx);
             }),
         );
-    if column_style(id).metric {
+    if column_style(Area::Columns, id).metric {
         cell = cell
             .flex_col()
             .items_end()
@@ -439,14 +450,6 @@ fn sortable_header(
     cell
 }
 
-/// Stable number for element IDs, independent of the column's position.
-fn column_key(id: &str) -> usize {
-    tm_core::catalog()
-        .iter()
-        .position(|part| part.area == Area::Columns && part.id == id)
-        .unwrap_or(usize::MAX)
-}
-
 pub(crate) struct CellContext {
     pub collected: DataNeeds,
     pub total_ram: u64,
@@ -462,7 +465,7 @@ pub(crate) fn render_cell(
 ) -> AnyElement {
     let process = &data.process;
     let (text, known) = cell_value(id, process, context.collected).into_text();
-    if column_style(id).metric {
+    if column_style(Area::Columns, id).metric {
         let cell = metric_cell(text, width, heat_hex(id, process, context.total_ram));
         if id == "ram_full" && data.is_root && data.group_size > 1 {
             return cell
@@ -600,11 +603,11 @@ pub(crate) fn metric_cell(text: String, width: f32, bg: u32) -> gpui::Div {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tm_core::{BuiltIn, ProcessKey, ProcessSort, build_process_groups, catalog};
 
-    fn process(pid: u32, parent_pid: u32) -> ProcessSnapshot {
+    pub(crate) fn process(pid: u32, parent_pid: u32) -> ProcessSnapshot {
         ProcessSnapshot {
             key: ProcessKey {
                 pid,
@@ -699,7 +702,7 @@ mod tests {
     #[test]
     fn every_catalog_column_has_a_value_and_style() {
         for part in catalog().iter().filter(|part| part.area == Area::Columns) {
-            let style = column_style(part.id);
+            let style = column_style(Area::Columns, part.id);
             assert!(style.default >= style.min, "{}", part.id);
             cell_value(part.id, &process(1, 0), DataNeeds::ALL);
         }
