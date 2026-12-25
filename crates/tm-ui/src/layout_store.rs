@@ -9,7 +9,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use tm_core::{BuiltIn, CATALOG_REVISION, Layout, LayoutContent, LayoutSet, SavedSort, catalog};
+use tm_core::{
+    Area, BuiltIn, CATALOG_REVISION, Layout, LayoutContent, LayoutSet, SavedSort, catalog,
+};
 
 const FILE_VERSION: u32 = 1;
 const MAX_NAME_CHARS: usize = 30;
@@ -79,7 +81,7 @@ impl LegacyTable {
     fn apply_to(&self, set: &mut LayoutSet) {
         for ((column, default), width) in LEGACY_COLUMNS.iter().zip(self.widths) {
             if width.is_finite() && (width - default).abs() > 0.01 {
-                set.set_width(column, width);
+                set.set_width(Area::Columns, column, width);
             }
         }
         set.set_name_auto_grow(self.name_auto_grow);
@@ -89,6 +91,30 @@ impl LegacyTable {
                 descending: self.sort_descending,
             });
         }
+    }
+}
+
+/// Settings every layout shared before v0.3. Layouts saved back then take them
+/// over when they are loaded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SharedSettings {
+    pub details_sort: SavedSort,
+}
+
+impl Default for SharedSettings {
+    fn default() -> Self {
+        Self {
+            details_sort: SavedSort {
+                column: "name".to_string(),
+                descending: false,
+            },
+        }
+    }
+}
+
+impl SharedSettings {
+    fn apply_to(&self, content: &mut LayoutContent) {
+        content.details_sort = self.details_sort.clone();
     }
 }
 
@@ -114,37 +140,100 @@ struct ContentFile {
     name_auto_grow: bool,
     sort_column: String,
     sort_descending: bool,
+    /// Everything added after v0.2. Missing in older files.
+    #[serde(default)]
+    pages: Option<PagesFile>,
 }
+
+/// Parts of the other pages, by area key.
+#[derive(Serialize, Deserialize)]
+struct PagesFile {
+    #[serde(default)]
+    parts: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    widths: BTreeMap<String, BTreeMap<String, f32>>,
+    details_sort_column: String,
+    details_sort_descending: bool,
+}
+
+/// Areas with a field of their own in [`ContentFile`].
+const FIRST_AREAS: [Area; 4] = [Area::Tabs, Area::Columns, Area::Toolbar, Area::Menu];
 
 impl From<&LayoutContent> for ContentFile {
     fn from(content: &LayoutContent) -> Self {
+        let list = |area| content.parts(area).to_vec();
         Self {
-            tabs: content.tabs.clone(),
-            columns: content.columns.clone(),
-            toolbar: content.toolbar.clone(),
-            menu: content.menu.clone(),
-            widths: content.widths.clone(),
+            tabs: list(Area::Tabs),
+            columns: list(Area::Columns),
+            toolbar: list(Area::Toolbar),
+            menu: list(Area::Menu),
+            widths: content
+                .widths
+                .get(&Area::Columns)
+                .cloned()
+                .unwrap_or_default(),
             name_auto_grow: content.name_auto_grow,
             sort_column: content.sort.column.clone(),
             sort_descending: content.sort.descending,
+            pages: Some(PagesFile {
+                parts: content
+                    .lists
+                    .iter()
+                    .filter(|(area, _)| !FIRST_AREAS.contains(area))
+                    .map(|(area, parts)| (area.key().to_string(), parts.clone()))
+                    .collect(),
+                widths: content
+                    .widths
+                    .iter()
+                    .filter(|(area, _)| **area != Area::Columns)
+                    .map(|(area, widths)| (area.key().to_string(), widths.clone()))
+                    .collect(),
+                details_sort_column: content.details_sort.column.clone(),
+                details_sort_descending: content.details_sort.descending,
+            }),
         }
     }
 }
 
-impl From<ContentFile> for LayoutContent {
-    fn from(file: ContentFile) -> Self {
-        Self {
-            tabs: file.tabs,
-            columns: file.columns,
-            toolbar: file.toolbar,
-            menu: file.menu,
-            widths: file.widths,
-            name_auto_grow: file.name_auto_grow,
+impl ContentFile {
+    fn into_content(self, shared: &SharedSettings) -> LayoutContent {
+        let mut content = LayoutContent {
+            lists: BTreeMap::from([
+                (Area::Tabs, self.tabs),
+                (Area::Columns, self.columns),
+                (Area::Toolbar, self.toolbar),
+                (Area::Menu, self.menu),
+            ]),
+            widths: BTreeMap::from([(Area::Columns, self.widths)]),
+            name_auto_grow: self.name_auto_grow,
             sort: SavedSort {
-                column: file.sort_column,
-                descending: file.sort_descending,
+                column: self.sort_column,
+                descending: self.sort_descending,
             },
+            details_sort: SharedSettings::default().details_sort,
+        };
+        // Lists that are missing are filled in by `LayoutSet::from_parts`.
+        match self.pages {
+            Some(pages) => {
+                for (key, parts) in pages.parts {
+                    if let Some(area) = Area::from_key(&key) {
+                        content.lists.entry(area).or_insert(parts);
+                    }
+                }
+                for (key, widths) in pages.widths {
+                    if let Some(area) = Area::from_key(&key) {
+                        content.widths.entry(area).or_insert(widths);
+                    }
+                }
+                content.details_sort = SavedSort {
+                    column: pages.details_sort_column,
+                    descending: pages.details_sort_descending,
+                };
+            }
+            None => shared.apply_to(&mut content),
         }
+        content.widths.retain(|_, widths| !widths.is_empty());
+        content
     }
 }
 
@@ -163,10 +252,11 @@ impl From<&Layout> for LayoutFile {
     }
 }
 
-impl From<LayoutFile> for Layout {
-    fn from(file: LayoutFile) -> Self {
+impl LayoutFile {
+    fn into_layout(self, shared: &SharedSettings) -> Layout {
+        let file = self;
         let name: String = file.name.trim().chars().take(MAX_NAME_CHARS).collect();
-        Self {
+        Layout {
             name: if name.is_empty() {
                 file.id.clone()
             } else {
@@ -180,8 +270,8 @@ impl From<LayoutFile> for Layout {
             id: file.id,
             edited: file.edited,
             revision: file.revision,
-            content: file.content.into(),
-            original: file.original.map(Into::into),
+            content: file.content.into_content(shared),
+            original: file.original.map(|file| file.into_content(shared)),
         }
     }
 }
@@ -221,11 +311,18 @@ impl LayoutStore {
 
     /// Read every layout. With no layout files at all, this is the first start
     /// and the built-in layouts take over the old table settings.
-    pub fn load(&mut self, order: &[String], active: &str, legacy: &LegacyTable) -> Loaded {
+    pub fn load(
+        &mut self,
+        order: &[String],
+        active: &str,
+        legacy: &LegacyTable,
+        shared: &SharedSettings,
+    ) -> Loaded {
         let files = layout_files(&self.dir);
         if files.is_empty() {
             let mut set = LayoutSet::built_ins();
             legacy.apply_to(&mut set);
+            set.adopt_shared(|content| shared.apply_to(content));
             set.switch(active);
             return Loaded {
                 set,
@@ -237,7 +334,7 @@ impl LayoutStore {
         let mut damaged = Vec::new();
         let mut reserved = Vec::new();
         for stem in files {
-            match self.read(&stem) {
+            match self.read(&stem, shared) {
                 Some(layout) => {
                     self.known.insert(stem);
                     layouts.push(layout);
@@ -259,13 +356,13 @@ impl LayoutStore {
         Loaded { set, damaged }
     }
 
-    fn read(&self, stem: &str) -> Option<Layout> {
+    fn read(&self, stem: &str, shared: &SharedSettings) -> Option<Layout> {
         if !is_valid_id(stem) {
             return None;
         }
         let text = fs::read_to_string(self.path(stem)).ok()?;
         let file: LayoutFile = serde_json::from_str(&text).ok()?;
-        (file.version == FILE_VERSION && file.id == stem).then(|| file.into())
+        (file.version == FILE_VERSION && file.id == stem).then(|| file.into_layout(shared))
     }
 
     /// Write changed layouts. With `prune`, also delete the files of layouts
@@ -349,7 +446,6 @@ fn is_valid_id(id: &str) -> bool {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use tm_core::{Area, SavedSort};
 
     /// Unique folder that is removed when the test ends.
     struct TempDir(PathBuf);
@@ -397,10 +493,18 @@ mod tests {
     #[test]
     fn layouts_survive_a_round_trip() {
         let dir = TempDir::new();
-        let mut set = dir.store().load(&[], "full", &LegacyTable::default()).set;
+        let mut set = dir
+            .store()
+            .load(
+                &[],
+                "full",
+                &LegacyTable::default(),
+                &SharedSettings::default(),
+            )
+            .set;
         set.hide(Area::Columns, "gpu").unwrap();
         set.move_part(Area::Columns, "cpu", 0);
-        set.set_width("cpu", 91.5);
+        set.set_width(Area::Columns, "cpu", 91.5);
         set.set_name_auto_grow(false);
         set.set_sort(SavedSort {
             column: "name".to_string(),
@@ -418,19 +522,115 @@ mod tests {
             .replace("\"ram\"", "\"ram\",\"future\"");
         dir.write("simple.json", &text);
 
-        let loaded = dir
-            .store()
-            .load(&ids(&set), "layout-1", &LegacyTable::default());
+        let loaded = dir.store().load(
+            &ids(&set),
+            "layout-1",
+            &LegacyTable::default(),
+            &SharedSettings::default(),
+        );
         assert!(loaded.damaged.is_empty());
         assert_eq!(ids(&loaded.set), ["layout-1", "full", "simple", "gaming"]);
         assert_eq!(loaded.set.active(), set.active());
         assert_eq!(loaded.set.layouts()[1], set.layouts()[1]);
         assert_eq!(
-            loaded.set.layouts()[2].content.columns,
+            loaded.set.layouts()[2].content.parts(Area::Columns),
             ["name", "cpu", "ram", "future"]
         );
         dir.store().save(&loaded.set, true).unwrap();
         assert!(dir.read("simple.json").contains("future"));
+    }
+
+    /// A layout exactly as v0.2.0 saved it: GPU, Services, and two buttons
+    /// hidden, one width changed, sorted by RAM.
+    const V0_2_0_FULL: &str = r#"{
+  "version": 1,
+  "id": "full",
+  "name": "Full",
+  "built_in": "full",
+  "edited": true,
+  "revision": 1,
+  "content": {
+    "tabs": ["processes", "performance", "details"],
+    "columns": ["name", "cpu", "status", "publisher", "pid", "ram", "disk", "network"],
+    "toolbar": ["search", "run", "end", "network_activate"],
+    "menu": ["end", "details"],
+    "widths": { "publisher": 230.0 },
+    "name_auto_grow": true,
+    "sort_column": "ram",
+    "sort_descending": true
+  },
+  "original": null
+}"#;
+
+    #[test]
+    fn a_v0_2_0_layout_keeps_its_choices_and_gets_todays_pages() {
+        let dir = TempDir::new();
+        dir.write("full.json", V0_2_0_FULL);
+        let shared = SharedSettings {
+            details_sort: SavedSort {
+                column: "threads".to_string(),
+                descending: true,
+            },
+        };
+        let loaded = dir
+            .store()
+            .load(&[], "full", &LegacyTable::default(), &shared);
+        assert!(loaded.damaged.is_empty());
+        let content = loaded.set.active().content.clone();
+        assert_eq!(
+            content.parts(Area::Tabs),
+            ["processes", "performance", "details"]
+        );
+        assert_eq!(content.parts(Area::Columns)[1], "cpu");
+        assert_eq!(content.parts(Area::Menu), ["end", "details"]);
+        assert_eq!(content.width(Area::Columns, "publisher"), Some(230.0));
+        assert_eq!(content.sort.column, "ram");
+        assert_eq!(content.details_sort, shared.details_sort);
+        for part in catalog().iter().filter(|part| part.since == 2) {
+            assert!(content.shows(part.area, part.id), "{:?}", part.id);
+        }
+
+        // Once saved, the layout has its own sorting.
+        dir.store().save(&loaded.set, true).unwrap();
+        let again = dir.store().load(
+            &[],
+            "full",
+            &LegacyTable::default(),
+            &SharedSettings::default(),
+        );
+        assert_eq!(again.set.active().content, content);
+    }
+
+    #[test]
+    fn changes_to_the_newer_pages_survive_a_round_trip() {
+        let dir = TempDir::new();
+        let mut set = LayoutSet::built_ins();
+        for part in catalog()
+            .iter()
+            .filter(|part| part.area == Area::DetailsMenu)
+        {
+            set.hide(part.area, part.id).unwrap();
+        }
+        set.move_part(Area::DetailsColumns, "path", 0);
+        set.set_width(Area::DetailsColumns, "path", 400.0);
+        set.set_width(Area::ServicesColumns, "name", 300.0);
+        set.create_from_active();
+        dir.store().save(&set, true).unwrap();
+        let loaded = dir.store().load(
+            &ids(&set),
+            "layout-1",
+            &LegacyTable::default(),
+            &SharedSettings::default(),
+        );
+        assert_eq!(loaded.set, set);
+        assert!(
+            loaded
+                .set
+                .active()
+                .content
+                .parts(Area::DetailsMenu)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -441,10 +641,13 @@ mod tests {
         legacy.name_auto_grow = false;
         legacy.sort_column = 4;
         legacy.sort_descending = false;
-        let set = dir.store().load(&[], "full", &legacy).set;
+        let set = dir
+            .store()
+            .load(&[], "full", &legacy, &SharedSettings::default())
+            .set;
         let full = &set.active().content;
-        assert_eq!(full.widths.len(), 1);
-        assert_eq!(full.widths.get("ram"), Some(&140.0));
+        assert_eq!(full.widths[&Area::Columns].len(), 1);
+        assert_eq!(full.width(Area::Columns, "ram"), Some(140.0));
         assert!(!full.name_auto_grow);
         assert_eq!(full.sort.column, "ram");
         assert!(!full.sort.descending);
@@ -457,7 +660,12 @@ mod tests {
         let dir = TempDir::new();
         dir.write("full.json", "{oops");
         let mut store = dir.store();
-        let loaded = store.load(&["full".to_string()], "full", &LegacyTable::default());
+        let loaded = store.load(
+            &["full".to_string()],
+            "full",
+            &LegacyTable::default(),
+            &SharedSettings::default(),
+        );
         assert_eq!(loaded.damaged, ["full.json"]);
         assert_eq!(loaded.set.active().id, "full-2");
         assert_eq!(loaded.set.active().name, "Full");
@@ -471,7 +679,12 @@ mod tests {
         let dir = TempDir::new();
         dir.store().save(&LayoutSet::built_ins(), true).unwrap();
         dir.write("simple.json", "");
-        let loaded = dir.store().load(&[], "gaming", &LegacyTable::default());
+        let loaded = dir.store().load(
+            &[],
+            "gaming",
+            &LegacyTable::default(),
+            &SharedSettings::default(),
+        );
         assert_eq!(loaded.damaged, ["simple.json"]);
         assert_eq!(ids(&loaded.set), ["full", "gaming"]);
         assert_eq!(loaded.set.active().id, "gaming");
@@ -489,7 +702,12 @@ mod tests {
         dir.write("gaming.json", &newer);
         dir.write("My Layout.json", &dir.read("full.json"));
         let mut store = dir.store();
-        let loaded = store.load(&[], "full", &LegacyTable::default());
+        let loaded = store.load(
+            &[],
+            "full",
+            &LegacyTable::default(),
+            &SharedSettings::default(),
+        );
         assert_eq!(
             loaded.damaged,
             ["My Layout.json", "gaming.json", "simple.json"]
@@ -503,7 +721,14 @@ mod tests {
     fn deleted_layouts_stay_until_pruned() {
         let dir = TempDir::new();
         let mut store = dir.store();
-        let mut set = store.load(&[], "full", &LegacyTable::default()).set;
+        let mut set = store
+            .load(
+                &[],
+                "full",
+                &LegacyTable::default(),
+                &SharedSettings::default(),
+            )
+            .set;
         store.save(&set, true).unwrap();
         set.switch("simple");
         set.delete_active().unwrap();
@@ -511,7 +736,15 @@ mod tests {
         assert!(dir.0.join("simple.json").is_file());
         store.save(&set, true).unwrap();
         assert!(!dir.0.join("simple.json").exists());
-        let again = dir.store().load(&[], "full", &LegacyTable::default()).set;
+        let again = dir
+            .store()
+            .load(
+                &[],
+                "full",
+                &LegacyTable::default(),
+                &SharedSettings::default(),
+            )
+            .set;
         assert_eq!(ids(&again), ["full", "gaming"]);
     }
 
@@ -519,7 +752,14 @@ mod tests {
     fn files_added_while_running_are_not_deleted() {
         let dir = TempDir::new();
         let mut store = dir.store();
-        let set = store.load(&[], "full", &LegacyTable::default()).set;
+        let set = store
+            .load(
+                &[],
+                "full",
+                &LegacyTable::default(),
+                &SharedSettings::default(),
+            )
+            .set;
         store.save(&set, true).unwrap();
         dir.write("layout-7.json", "copied in by hand");
         store.save(&set, true).unwrap();
@@ -543,7 +783,12 @@ mod tests {
         let dir = TempDir::new();
         dir.store().save(&LayoutSet::built_ins(), true).unwrap();
         dir.write("full.json.tmp", "{half");
-        let loaded = dir.store().load(&[], "full", &LegacyTable::default());
+        let loaded = dir.store().load(
+            &[],
+            "full",
+            &LegacyTable::default(),
+            &SharedSettings::default(),
+        );
         assert!(loaded.damaged.is_empty());
         assert_eq!(loaded.set.layouts().len(), 3);
     }

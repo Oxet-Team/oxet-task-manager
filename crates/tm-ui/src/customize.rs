@@ -185,9 +185,12 @@ fn customize_key(key: &str, control: bool, shift: bool, context: KeyContext) -> 
     }
 }
 
+/// Areas that can be edited on screen, in the order Tab visits them.
+const EDITABLE_AREAS: [Area; 4] = [Area::Tabs, Area::Toolbar, Area::Columns, Area::Menu];
+
 /// Visible parts in the order Tab visits them.
 fn part_order(content: &LayoutContent) -> Vec<(Area, &'static str)> {
-    [Area::Tabs, Area::Toolbar, Area::Columns, Area::Menu]
+    EDITABLE_AREAS
         .into_iter()
         .flat_map(|area| {
             content
@@ -731,9 +734,15 @@ pub(crate) enum Flow {
 fn part_label(content: &LayoutContent, spec: &PartSpec) -> String {
     let kind = match spec.area {
         Area::Tabs => "tab",
-        Area::Columns => "column",
-        Area::Toolbar => "toolbar item",
-        Area::Menu => "menu item",
+        Area::Columns | Area::DetailsColumns | Area::ServicesColumns => "column",
+        Area::Toolbar | Area::DetailsToolbar | Area::ServicesToolbar | Area::PerformanceToolbar => {
+            "toolbar item"
+        }
+        Area::Menu | Area::DetailsMenu => "menu item",
+        Area::Bar => "tab bar item",
+        Area::Sections(_) => "section",
+        Area::Graphs(_) => "graph",
+        Area::Numbers(_) => "number",
     };
     let visible = content.visible(spec.area);
     let index = visible.iter().position(|part| part.id == spec.id);
@@ -1414,7 +1423,7 @@ mod tests {
         let set = LayoutSet::built_ins();
         let content = &set.active().content;
         let parts = part_order(content);
-        let visible: usize = Area::ALL
+        let visible: usize = EDITABLE_AREAS
             .map(|area| content.visible(area).len())
             .iter()
             .sum();

@@ -26,7 +26,9 @@ pub use model::{
     ProcessReading, ProcessSnapshot, ServiceSnapshot, ServiceState, Snapshot, SystemReading,
     SystemSnapshot, TaskManagerIntegration, clean_description, one_line,
 };
-pub use parts::{Area, BuiltIn, CATALOG_REVISION, DataNeeds, PartSpec, catalog, part};
+pub use parts::{
+    Area, BuiltIn, CATALOG_REVISION, DataNeeds, DeviceKind, Page, PartSpec, catalog, part,
+};
 pub use query::{ProcessSort, ProcessSortColumn, SortDirection, filter_processes, sort_processes};
 pub use tracker::RateTracker;
 pub use tree::{is_child_of, process_tree};

@@ -4,10 +4,12 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
-use crate::parts::{Area, BuiltIn, CATALOG_REVISION, DataNeeds, PartSpec, catalog, part};
+use crate::parts::{Area, BuiltIn, CATALOG_REVISION, DataNeeds, Page, PartSpec, catalog, part};
 
 /// Columns that tell rows apart. At least one always stays visible.
 const IDENTITY_COLUMNS: [&str; 3] = ["name", "process_name", "pid"];
+/// The same for Details, whose Name column is the process name.
+const DETAILS_IDENTITY_COLUMNS: [&str; 2] = ["name", "pid"];
 /// Columns that start with the highest value first.
 const DESCENDING_COLUMNS: [&str; 6] = ["cpu", "ram", "ram_full", "disk", "network", "gpu"];
 const MAX_NAME_CHARS: usize = 30;
@@ -33,14 +35,14 @@ impl SavedSort {
 /// they are ignored for display and kept for newer versions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayoutContent {
-    pub tabs: Vec<String>,
-    pub columns: Vec<String>,
-    pub toolbar: Vec<String>,
-    pub menu: Vec<String>,
-    /// Only widths the user changed.
-    pub widths: BTreeMap<String, f32>,
+    /// Shown parts of each area, in order. After loading, every area has a
+    /// list; an empty one means the user hid everything in it.
+    pub lists: BTreeMap<Area, Vec<String>>,
+    /// Only widths the user changed. Hidden columns keep theirs.
+    pub widths: BTreeMap<Area, BTreeMap<String, f32>>,
     pub name_auto_grow: bool,
     pub sort: SavedSort,
+    pub details_sort: SavedSort,
 }
 
 impl LayoutContent {
@@ -56,8 +58,13 @@ impl LayoutContent {
                 .map(|part| part.id.to_string())
                 .collect()
         };
-        let mut columns = ids(Area::Columns);
-        if which == BuiltIn::Gaming {
+        let mut lists: BTreeMap<Area, Vec<String>> = Area::ALL
+            .into_iter()
+            .map(|area| (area, ids(area)))
+            .collect();
+        if which == BuiltIn::Gaming
+            && let Some(columns) = lists.get_mut(&Area::Columns)
+        {
             // Gaming puts GPU right after CPU.
             if let Some(gpu) = columns.iter().position(|id| id == "gpu") {
                 let gpu = columns.remove(gpu);
@@ -69,32 +76,25 @@ impl LayoutContent {
             }
         }
         Self {
-            tabs: ids(Area::Tabs),
-            columns,
-            toolbar: ids(Area::Toolbar),
-            menu: ids(Area::Menu),
+            lists,
             widths: BTreeMap::new(),
             name_auto_grow: true,
             sort: SavedSort::natural("cpu"),
+            details_sort: SavedSort::natural("name"),
         }
     }
 
     pub fn parts(&self, area: Area) -> &[String] {
-        match area {
-            Area::Tabs => &self.tabs,
-            Area::Columns => &self.columns,
-            Area::Toolbar => &self.toolbar,
-            Area::Menu => &self.menu,
-        }
+        self.lists.get(&area).map_or(&[], Vec::as_slice)
     }
 
     fn parts_mut(&mut self, area: Area) -> &mut Vec<String> {
-        match area {
-            Area::Tabs => &mut self.tabs,
-            Area::Columns => &mut self.columns,
-            Area::Toolbar => &mut self.toolbar,
-            Area::Menu => &mut self.menu,
-        }
+        self.lists.entry(area).or_default()
+    }
+
+    /// Width the user chose for a column, if any.
+    pub fn width(&self, area: Area, column: &str) -> Option<f32> {
+        self.widths.get(&area)?.get(column).copied()
     }
 
     /// Known parts, in display order.
@@ -113,8 +113,13 @@ impl LayoutContent {
     /// the open one, so its graphs keep their history.
     pub fn needs(&self) -> DataNeeds {
         let mut parts = self.visible(Area::Tabs);
-        if self.shows(Area::Tabs, "processes") {
-            parts.extend(self.visible(Area::Columns));
+        for (page, area) in [
+            (Page::Processes, Area::Columns),
+            (Page::Details, Area::DetailsColumns),
+        ] {
+            if self.shows(Area::Tabs, page.tab()) {
+                parts.extend(self.visible(area));
+            }
         }
         parts
             .iter()
@@ -123,15 +128,23 @@ impl LayoutContent {
 
     /// Repair content that could not be displayed safely.
     fn normalize(&mut self) {
+        // Areas this layout has never heard of start as they are in Full.
+        let defaults = Self::built_in(BuiltIn::Full).lists;
+        for (area, parts) in defaults {
+            self.lists.entry(area).or_insert(parts);
+        }
         for area in Area::ALL {
             let mut seen = HashSet::new();
             self.parts_mut(area).retain(|id| seen.insert(id.clone()));
         }
         if self.visible(Area::Tabs).is_empty() {
-            self.tabs.insert(0, "processes".to_string());
+            self.parts_mut(Area::Tabs)
+                .insert(0, "processes".to_string());
         }
-        if !self.columns.iter().any(|id| is_identity(id)) {
-            self.columns.insert(0, "name".to_string());
+        for area in [Area::Columns, Area::DetailsColumns, Area::ServicesColumns] {
+            if !self.parts(area).iter().any(|id| is_identity(area, id)) {
+                self.parts_mut(area).insert(0, "name".to_string());
+            }
         }
         self.repair_sort();
     }
@@ -139,22 +152,37 @@ impl LayoutContent {
     /// Sorting by a column nobody can see is confusing, so fall back to CPU,
     /// then to the first column.
     fn repair_sort(&mut self) {
-        if self.shows(Area::Columns, &self.sort.column) {
-            return;
-        }
-        let column = if self.shows(Area::Columns, "cpu") {
-            "cpu"
-        } else {
-            self.visible(Area::Columns)
-                .first()
-                .map_or("name", |column| column.id)
+        let fallback = |content: &Self, area: Area, sort: &SavedSort| {
+            if content.shows(area, &sort.column) {
+                return None;
+            }
+            let column = if content.shows(area, "cpu") {
+                "cpu"
+            } else {
+                content
+                    .visible(area)
+                    .first()
+                    .map_or("name", |column| column.id)
+            };
+            Some(SavedSort::natural(column))
         };
-        self.sort = SavedSort::natural(column);
+        if let Some(sort) = fallback(self, Area::Columns, &self.sort) {
+            self.sort = sort;
+        }
+        if let Some(sort) = fallback(self, Area::DetailsColumns, &self.details_sort) {
+            self.details_sort = sort;
+        }
     }
 }
 
-fn is_identity(id: &str) -> bool {
-    IDENTITY_COLUMNS.contains(&id)
+/// Whether a column is enough to tell what a row is.
+fn is_identity(area: Area, id: &str) -> bool {
+    match area {
+        Area::Columns => IDENTITY_COLUMNS.contains(&id),
+        Area::DetailsColumns => DETAILS_IDENTITY_COLUMNS.contains(&id),
+        Area::ServicesColumns => id == "name",
+        _ => false,
+    }
 }
 
 /// One named layout.
@@ -191,6 +219,8 @@ impl Layout {
 pub enum LayoutError {
     LastTab,
     LastIdentityColumn,
+    LastDetailsIdentityColumn,
+    ServiceName,
     LastLayout,
     EmptyName,
     NameTooLong,
@@ -204,6 +234,8 @@ impl fmt::Display for LayoutError {
             Self::LastIdentityColumn => {
                 "Keep Name, Process name or PID, so rows can be told apart."
             }
+            Self::LastDetailsIdentityColumn => "Keep Name or PID, so rows can be told apart.",
+            Self::ServiceName => "Keep Name, so services can be told apart.",
             Self::LastLayout => "Keep at least one layout.",
             Self::EmptyName => "Enter a name.",
             Self::NameTooLong => "Use 30 characters or fewer.",
@@ -364,11 +396,18 @@ impl LayoutSet {
         if area == Area::Tabs && visible.len() == 1 {
             return Err(LayoutError::LastTab);
         }
-        if area == Area::Columns
-            && is_identity(id)
-            && visible.iter().filter(|part| is_identity(part.id)).count() == 1
+        if is_identity(area, id)
+            && visible
+                .iter()
+                .filter(|part| is_identity(area, part.id))
+                .count()
+                == 1
         {
-            return Err(LayoutError::LastIdentityColumn);
+            return Err(match area {
+                Area::DetailsColumns => LayoutError::LastDetailsIdentityColumn,
+                Area::ServicesColumns => LayoutError::ServiceName,
+                _ => LayoutError::LastIdentityColumn,
+            });
         }
         layout.content.parts_mut(area).retain(|shown| shown != id);
         layout.content.repair_sort();
@@ -412,10 +451,12 @@ impl LayoutSet {
         }
     }
 
-    pub fn set_width(&mut self, column: &str, width: f32) {
+    pub fn set_width(&mut self, area: Area, column: &str, width: f32) {
         self.active_mut()
             .content
             .widths
+            .entry(area)
+            .or_default()
             .insert(column.to_string(), width);
     }
 
@@ -425,6 +466,22 @@ impl LayoutSet {
 
     pub fn set_sort(&mut self, sort: SavedSort) {
         self.active_mut().content.sort = sort;
+    }
+
+    pub fn set_details_sort(&mut self, sort: SavedSort) {
+        self.active_mut().content.details_sort = sort;
+    }
+
+    /// Change settings that used to be shared by every layout.
+    pub fn adopt_shared(&mut self, change: impl Fn(&mut LayoutContent)) {
+        for layout in &mut self.layouts {
+            change(&mut layout.content);
+            layout.content.repair_sort();
+            if let Some(original) = &mut layout.original {
+                change(original);
+                original.repair_sort();
+            }
+        }
     }
 
     /// Return the active layout to its original form. Its name is kept.
@@ -509,6 +566,7 @@ impl LayoutSet {
                 widths: std::mem::take(&mut layout.content.widths),
                 name_auto_grow: layout.content.name_auto_grow,
                 sort: layout.content.sort.clone(),
+                details_sort: layout.content.details_sort.clone(),
                 ..current
             };
             layout.content.repair_sort();
@@ -580,6 +638,13 @@ mod tests {
         ids.iter().map(|id| id.to_string()).collect()
     }
 
+    /// A catalog revision from the future.
+    const NEXT: u32 = CATALOG_REVISION + 1;
+
+    fn set_list(content: &mut LayoutContent, area: Area, ids: &[&str]) {
+        content.lists.insert(area, strings(ids));
+    }
+
     fn sort(column: &str, descending: bool) -> SavedSort {
         SavedSort {
             column: column.to_string(),
@@ -636,6 +701,95 @@ mod tests {
         assert_eq!(set.hide(Area::Columns, "name"), Ok(()));
         set.hide(Area::Tabs, "performance").unwrap();
         assert_eq!(set.hide(Area::Tabs, "processes"), Err(LayoutError::LastTab));
+    }
+
+    #[test]
+    fn details_and_services_rows_can_always_be_told_apart() {
+        let mut set = LayoutSet::built_ins();
+        set.hide(Area::DetailsColumns, "name").unwrap();
+        assert_eq!(
+            set.hide(Area::DetailsColumns, "pid"),
+            Err(LayoutError::LastDetailsIdentityColumn)
+        );
+        set.hide(Area::ServicesColumns, "pid").unwrap();
+        assert_eq!(
+            set.hide(Area::ServicesColumns, "name"),
+            Err(LayoutError::ServiceName)
+        );
+        // "name" is only special where it is a column.
+        assert_eq!(set.hide(Area::Bar, "logo"), Ok(()));
+    }
+
+    #[test]
+    fn every_part_can_be_hidden_and_added_back() {
+        for which in BuiltIn::ALL {
+            for part in catalog() {
+                let mut set = LayoutSet::built_ins();
+                set.switch(which.id());
+                set.show(part.area, part.id);
+                set.set_width(part.area, part.id, 123.0);
+                if let Err(error) = set.hide(part.area, part.id) {
+                    assert!(
+                        matches!(
+                            error,
+                            LayoutError::LastIdentityColumn | LayoutError::ServiceName
+                        ),
+                        "{:?} {}: {error}",
+                        part.area,
+                        part.id
+                    );
+                    continue;
+                }
+                assert!(!set.active().content.shows(part.area, part.id));
+                set.show(part.area, part.id);
+                assert!(set.active().content.shows(part.area, part.id));
+                assert_eq!(set.active().content.width(part.area, part.id), Some(123.0));
+            }
+        }
+    }
+
+    #[test]
+    fn new_areas_start_full_and_emptied_areas_stay_empty() {
+        let mut layout = LayoutSet::built_ins().active().clone();
+        layout.edited = true;
+        layout.content.lists.remove(&Area::DetailsColumns);
+        set_list(&mut layout.content, Area::DetailsMenu, &[]);
+        let set = LayoutSet::from_parts(vec![layout], "full", Vec::new()).unwrap();
+        let content = &set.active().content;
+        assert_eq!(content.visible(Area::DetailsColumns).len(), 18);
+        assert!(content.visible(Area::DetailsMenu).is_empty());
+    }
+
+    #[test]
+    fn every_built_in_starts_with_the_whole_of_the_newer_pages() {
+        for which in BuiltIn::ALL {
+            let content = LayoutContent::built_in(which);
+            for part in catalog().iter().filter(|part| part.since == 2) {
+                assert!(content.shows(part.area, part.id), "{which:?} {}", part.id);
+            }
+        }
+    }
+
+    #[test]
+    fn hiding_the_sorted_details_column_falls_back() {
+        let mut set = LayoutSet::built_ins();
+        set.set_details_sort(sort("path", true));
+        set.hide(Area::DetailsColumns, "path").unwrap();
+        assert_eq!(set.active().content.details_sort, sort("cpu", true));
+        set.hide(Area::DetailsColumns, "cpu").unwrap();
+        assert_eq!(set.active().content.details_sort, sort("name", false));
+        // The two tables are sorted separately.
+        assert_eq!(set.active().content.sort, sort("cpu", true));
+    }
+
+    #[test]
+    fn details_data_is_only_needed_by_shown_details_columns() {
+        let mut content = LayoutContent::built_in(BuiltIn::Full);
+        set_list(&mut content, Area::Tabs, &["details"]);
+        set_list(&mut content, Area::DetailsColumns, &["name", "cpu"]);
+        assert_eq!(content.needs(), DataNeeds::NONE);
+        set_list(&mut content, Area::DetailsColumns, &["name", "threads"]);
+        assert_eq!(content.needs(), DataNeeds::DETAILS);
     }
 
     #[test]
@@ -754,7 +908,11 @@ mod tests {
     #[test]
     fn unknown_parts_are_ignored_but_kept_when_moving() {
         let mut layout = LayoutSet::built_ins().active().clone();
-        layout.content.columns = strings(&["name", "future", "cpu", "ram"]);
+        set_list(
+            &mut layout.content,
+            Area::Columns,
+            &["name", "future", "cpu", "ram"],
+        );
         let mut set = LayoutSet::from_parts(vec![layout], "full", Vec::new()).unwrap();
         set.move_part(Area::Columns, "ram", 0);
         assert_eq!(
@@ -772,8 +930,12 @@ mod tests {
     #[test]
     fn unusable_saved_content_is_repaired() {
         let mut layout = LayoutSet::built_ins().active().clone();
-        layout.content.tabs = strings(&["future"]);
-        layout.content.columns = strings(&["cpu", "cpu", "future"]);
+        set_list(&mut layout.content, Area::Tabs, &["future"]);
+        set_list(
+            &mut layout.content,
+            Area::Columns,
+            &["cpu", "cpu", "future"],
+        );
         layout.content.sort = sort("gone", true);
         let set = LayoutSet::from_parts(vec![layout], "missing", Vec::new()).unwrap();
         let content = &set.active().content;
@@ -790,18 +952,19 @@ mod tests {
             id: "temp",
             area: Area::Columns,
             label: "Temperature",
+            about: "How hot it is.",
             needs: DataNeeds::NONE,
             built_ins: &[BuiltIn::Full, BuiltIn::Gaming],
-            since: 2,
+            since: NEXT,
         });
         let mut set = LayoutSet::built_ins();
-        set.set_width("cpu", 99.0);
+        set.set_width(Area::Columns, "cpu", 99.0);
         set.set_sort(sort("name", false));
         let user = set.create_from_active();
         set.switch("gaming");
         set.hide(Area::Columns, "gpu").unwrap();
 
-        set.apply_update(&updated, 2);
+        set.apply_update(&updated, NEXT);
 
         let has_temp = |id: &str| {
             by_id(&set, id)
@@ -814,10 +977,10 @@ mod tests {
         assert!(!has_temp("gaming"));
         assert!(!has_temp(&user));
         let full = by_id(&set, "full");
-        assert_eq!(full.content.widths.get("cpu"), Some(&99.0));
+        assert_eq!(full.content.width(Area::Columns, "cpu"), Some(99.0));
         assert_eq!(full.content.sort, sort("name", false));
-        assert_eq!(full.revision, 2);
-        assert_eq!(by_id(&set, "gaming").revision, 1);
+        assert_eq!(full.revision, NEXT);
+        assert_eq!(by_id(&set, "gaming").revision, CATALOG_REVISION);
     }
 
     #[test]
@@ -835,7 +998,7 @@ mod tests {
     #[test]
     fn width_and_sort_changes_do_not_count_as_editing() {
         let mut set = LayoutSet::built_ins();
-        set.set_width("cpu", 90.0);
+        set.set_width(Area::Columns, "cpu", 90.0);
         set.set_name_auto_grow(false);
         set.set_sort(sort("name", false));
         assert!(!set.active().edited);
@@ -853,10 +1016,10 @@ mod tests {
             DataNeeds::ALL
         );
         let mut simple = LayoutContent::built_in(BuiltIn::Simple);
-        simple.tabs = strings(&["processes"]);
+        set_list(&mut simple, Area::Tabs, &["processes"]);
         assert_eq!(simple.needs(), DataNeeds::PRIVATE_RAM);
         // Columns are not on screen without their tab.
-        simple.tabs = strings(&["services"]);
+        set_list(&mut simple, Area::Tabs, &["services"]);
         assert_eq!(simple.needs(), DataNeeds::SERVICES);
     }
 

@@ -29,7 +29,7 @@ use gpui::{
     WindowOptions, canvas, div, point, px, size, uniform_list,
 };
 use gpui_platform::application;
-use layout_store::{LayoutStore, LegacyTable, SwitcherPosition, write_safely};
+use layout_store::{LayoutStore, LegacyTable, SharedSettings, SwitcherPosition, write_safely};
 use layout_switcher::{
     SwitcherMenu, layouts_settings, page_title, render_switcher_menu, reset_dialog,
     sidebar_switcher, switcher_tabs, title_switcher,
@@ -47,10 +47,10 @@ use theme::{rgb, rgba, set_light_theme};
 use tm_core::{
     ActionResult, AppCommand, Area, DataNeeds, DiskDeviceSnapshot, EndPrompt, GpuDeviceSnapshot,
     LayoutSet, NetworkAccess, NetworkDeviceSnapshot, ProcessCategory, ProcessKey, ProcessSnapshot,
-    ProcessTarget, ServiceAction, ServiceSnapshot, ServiceState, Snapshot, SystemSnapshot,
-    TaskManagerIntegration, build_process_groups, end_task_prompt, filter_processes, format_bytes,
-    format_disk_rate, format_gpu_percent, format_network_rate, format_percent,
-    format_percent_header, one_line, process_tree,
+    ProcessTarget, SavedSort, ServiceAction, ServiceSnapshot, ServiceState, Snapshot,
+    SystemSnapshot, TaskManagerIntegration, build_process_groups, end_task_prompt,
+    filter_processes, format_bytes, format_disk_rate, format_gpu_percent, format_network_rate,
+    format_percent, format_percent_header, one_line, process_tree,
 };
 
 trait RestrictUniformListScroll {
@@ -180,6 +180,34 @@ impl DetailsColumn {
 
     fn from_index(index: usize) -> Option<Self> {
         Self::ALL.get(index).copied()
+    }
+
+    /// ID in the parts catalog.
+    fn part_id(self) -> &'static str {
+        match self {
+            DetailsColumn::Name => "name",
+            DetailsColumn::Pid => "pid",
+            DetailsColumn::Status => "status",
+            DetailsColumn::User => "user",
+            DetailsColumn::Cpu => "cpu",
+            DetailsColumn::Memory => "ram",
+            DetailsColumn::Commit => "commit",
+            DetailsColumn::PagedPool => "paged_pool",
+            DetailsColumn::NonpagedPool => "nonpaged_pool",
+            DetailsColumn::Priority => "priority",
+            DetailsColumn::CpuTime => "cpu_time",
+            DetailsColumn::Threads => "threads",
+            DetailsColumn::Handles => "handles",
+            DetailsColumn::Platform => "platform",
+            DetailsColumn::Architecture => "architecture",
+            DetailsColumn::StartTime => "start_time",
+            DetailsColumn::Path => "path",
+            DetailsColumn::CommandLine => "command_line",
+        }
+    }
+
+    fn from_part_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|column| column.part_id() == id)
     }
 
     fn label(self) -> &'static str {
@@ -923,6 +951,17 @@ impl UiPrefs {
         write_safely(path, &serde_json::to_string_pretty(self)?)
     }
 
+    /// Settings that moved into each layout in v0.3.
+    fn shared_settings(&self) -> SharedSettings {
+        let column = DetailsColumn::from_index(self.details_sort_column);
+        SharedSettings {
+            details_sort: SavedSort {
+                column: column.unwrap_or(DetailsColumn::Name).part_id().to_string(),
+                descending: self.details_sort_descending,
+            },
+        }
+    }
+
     fn legacy_table(&self) -> LegacyTable {
         LegacyTable {
             widths: self.widths,
@@ -1028,8 +1067,6 @@ struct SpikeApp {
     details_query: String,
     details_query_focused: bool,
     details_selected: Option<ProcessKey>,
-    details_sort_column: DetailsColumn,
-    details_sort_descending: bool,
     services_query: String,
     services_query_focused: bool,
     services_selected: Option<String>,
@@ -1134,15 +1171,13 @@ impl SpikeApp {
         let confirm_end_task = preferences.confirm_end_task;
         let restore_last_page = preferences.restore_last_page;
         let refresh_ms = preferences.refresh_ms;
-        let details_sort_column = DetailsColumn::from_index(preferences.details_sort_column)
-            .unwrap_or(DetailsColumn::Name);
-        let details_sort_descending = preferences.details_sort_descending;
         refresh_interval.store(refresh_ms, Ordering::Relaxed);
         let mut layout_store = LayoutStore::new(LayoutStore::default_dir());
         let loaded = layout_store.load(
             &preferences.layout_order,
             &preferences.active_layout,
             &preferences.legacy_table(),
+            &preferences.shared_settings(),
         );
         let switcher = SwitcherPosition::from_pref(&preferences.switcher);
         let last_view = if preferences.restore_last_page {
@@ -1220,8 +1255,6 @@ impl SpikeApp {
             details_query: String::new(),
             details_query_focused: false,
             details_selected: None,
-            details_sort_column,
-            details_sort_descending,
             services_query: String::new(),
             services_query_focused: false,
             services_selected: None,
@@ -1265,8 +1298,6 @@ impl SpikeApp {
         preferences.confirm_end_task = self.confirm_end_task;
         preferences.restore_last_page = self.restore_last_page;
         preferences.refresh_ms = self.refresh_ms;
-        preferences.details_sort_column = self.details_sort_column.index();
-        preferences.details_sort_descending = self.details_sort_descending;
         preferences.active_layout = self.layouts.active().id.clone();
         preferences.layout_order = self
             .layouts
@@ -1573,15 +1604,26 @@ impl SpikeApp {
         process_targets(&process_tree(&snapshot.processes, &roots))
     }
 
+    /// Details sorting of the active layout.
+    fn details_sort(&self) -> (DetailsColumn, bool) {
+        let sort = &self.layouts.active().content.details_sort;
+        let column = DetailsColumn::from_part_id(&sort.column).unwrap_or(DetailsColumn::Name);
+        (column, sort.descending)
+    }
+
     fn toggle_details_sort(&mut self, column: DetailsColumn, cx: &mut Context<Self>) {
-        if self.details_sort_column == column {
-            self.details_sort_descending = !self.details_sort_descending;
+        let (current, descending) = self.details_sort();
+        let descending = if current == column {
+            !descending
         } else {
-            self.details_sort_column = column;
-            self.details_sort_descending = column.is_numeric();
-        }
-        self.persist_preferences(cx);
-        cx.notify();
+            column.is_numeric()
+        };
+        self.update_layouts(cx, |layouts| {
+            layouts.set_details_sort(SavedSort {
+                column: column.part_id().to_string(),
+                descending,
+            });
+        });
     }
 
     fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
@@ -1620,8 +1662,6 @@ impl SpikeApp {
 
     fn reset_layout(&mut self, cx: &mut Context<Self>) {
         self.layouts.reset_active();
-        self.details_sort_column = DetailsColumn::Name;
-        self.details_sort_descending = false;
         self.after_layout_change();
         self.persist_preferences(cx);
         self.show_notice(true, "Layout reset.", cx);
@@ -1642,8 +1682,6 @@ impl SpikeApp {
         self.refresh_interval.store(1000, Ordering::Relaxed);
         self.layouts.reset_built_ins();
         self.switcher = SwitcherPosition::default();
-        self.details_sort_column = DetailsColumn::Name;
-        self.details_sort_descending = false;
         self.selected_resource = ResourceKey::Cpu;
         self.perf_view_all = false;
         self.show_all_adapters = false;
@@ -1882,8 +1920,7 @@ impl SpikeApp {
             })
             .cloned()
             .collect();
-        let column = self.details_sort_column;
-        let descending = self.details_sort_descending;
+        let (column, descending) = self.details_sort();
         rows.sort_by(|a, b| {
             let order = match column {
                 DetailsColumn::Name => compare_text(&a.name, &b.name),
@@ -2700,12 +2737,13 @@ impl Render for SpikeApp {
             ),
             View::Details => {
                 let rows = self.filtered_details();
+                let (sort_column, sort_descending) = self.details_sort();
                 details_view(
                     title_switcher(self, cx),
                     rows,
                     self.details_selected,
-                    self.details_sort_column,
-                    self.details_sort_descending,
+                    sort_column,
+                    sort_descending,
                     &self.details_query,
                     self.details_query_focused,
                     total_memory,
@@ -6732,6 +6770,7 @@ pub fn initial_needs() -> DataNeeds {
             &preferences.layout_order,
             &preferences.active_layout,
             &preferences.legacy_table(),
+            &preferences.shared_settings(),
         )
         .set
         .active()
@@ -6898,5 +6937,29 @@ mod tests {
         assert!(preferences.save_to(&path).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn details_columns_match_the_parts_catalog() {
+        let parts: Vec<_> = tm_core::catalog()
+            .iter()
+            .filter(|part| part.area == Area::DetailsColumns)
+            .collect();
+        assert_eq!(parts.len(), DetailsColumn::ALL.len());
+        for (part, column) in parts.into_iter().zip(DetailsColumn::ALL) {
+            assert_eq!(part.id, column.part_id());
+            assert_eq!(part.label, column.label());
+        }
+    }
+
+    #[test]
+    fn the_old_details_sorting_moves_into_layouts() {
+        let preferences = UiPrefs {
+            details_sort_column: DetailsColumn::Threads.index(),
+            details_sort_descending: true,
+            ..UiPrefs::default()
+        };
+        let sort = preferences.shared_settings().details_sort;
+        assert_eq!((sort.column.as_str(), sort.descending), ("threads", true));
     }
 }

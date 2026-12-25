@@ -620,6 +620,14 @@ mod tests {
             .collect()
     }
 
+    fn remove(content: &mut LayoutContent, area: Area, id: &str) {
+        content
+            .lists
+            .get_mut(&area)
+            .unwrap()
+            .retain(|shown| shown != id);
+    }
+
     fn simple() -> LayoutContent {
         LayoutContent::built_in(BuiltIn::Simple)
     }
@@ -688,7 +696,7 @@ mod tests {
     #[test]
     fn a_hidden_search_appears_while_searching() {
         let mut content = simple();
-        content.toolbar.retain(|id| id != "search");
+        remove(&mut content, Area::Toolbar, "search");
         assert_eq!(toolbar_ids(&content, &ToolbarState::default()), ["end"]);
         let searching = ToolbarState {
             searching: true,
@@ -709,7 +717,7 @@ mod tests {
         };
         assert!(shown(&content, &inactive));
         assert!(!shown(&content, &ToolbarState::default()));
-        content.columns.retain(|id| id != "network");
+        remove(&mut content, Area::Columns, "network");
         assert!(!shown(&content, &inactive));
     }
 
@@ -723,7 +731,10 @@ mod tests {
         assert!(view_after_layout_change(View::Settings, &content) == View::Settings);
         assert!(view_after_layout_change(View::Performance, &content) == View::Performance);
         let mut reordered = content;
-        reordered.tabs = vec!["performance".to_string(), "processes".to_string()];
+        reordered.lists.insert(
+            Area::Tabs,
+            vec!["performance".to_string(), "processes".to_string()],
+        );
         assert!(view_after_layout_change(View::Services, &reordered) == View::Performance);
         // Shortcuts belong to the tab, not its position.
         assert!(shortcut_view(1, &reordered) == Some(View::Processes));
@@ -733,7 +744,7 @@ mod tests {
     fn a_cleared_search_box_goes_away_again_when_hidden() {
         let mut content = simple();
         assert!(search_keeps_focus(&content, ""));
-        content.toolbar.retain(|id| id != "search");
+        remove(&mut content, Area::Toolbar, "search");
         assert!(!search_keeps_focus(&content, ""));
         assert!(search_keeps_focus(&content, "fire"));
     }

@@ -55,7 +55,7 @@ pub(crate) fn column_widths(content: &LayoutContent, available: f32) -> Vec<(&'s
         .iter()
         .map(|column| {
             let style = column_style(column.id);
-            let saved = content.widths.get(column.id).copied();
+            let saved = content.width(Area::Columns, column.id);
             let width = saved
                 .filter(|width| width.is_finite())
                 .unwrap_or(style.default);
@@ -256,8 +256,14 @@ impl SpikeApp {
         }
         let delta = (event.position.x - drag.start_x).as_f32();
         let width = (drag.start_width + delta).clamp(column_style(drag.column).min, MAX_WIDTH);
-        if self.layouts.active().content.widths.get(drag.column) != Some(&width) {
-            self.layouts.set_width(drag.column, width);
+        if self
+            .layouts
+            .active()
+            .content
+            .width(Area::Columns, drag.column)
+            != Some(width)
+        {
+            self.layouts.set_width(Area::Columns, drag.column, width);
             cx.notify();
         }
     }
@@ -279,7 +285,7 @@ impl SpikeApp {
         self.record_resize();
         if column == "name" {
             self.layouts.set_name_auto_grow(false);
-            self.layouts.set_width(column, width);
+            self.layouts.set_width(Area::Columns, column, width);
         }
         self.notice_undo = None;
         self.resizing = Some(ResizeDrag {
@@ -638,7 +644,9 @@ mod tests {
         content.name_auto_grow = false;
         assert_eq!(width(&column_widths(&content, 1000.0), "name"), 420.0);
         content.name_auto_grow = true;
-        content.columns = vec!["pid".to_string(), "cpu".to_string()];
+        content
+            .lists
+            .insert(Area::Columns, vec!["pid".to_string(), "cpu".to_string()]);
         assert_eq!(
             column_widths(&content, 1000.0),
             [("pid", 72.0), ("cpu", 76.0)]
@@ -648,12 +656,19 @@ mod tests {
     #[test]
     fn unusable_saved_widths_are_corrected() {
         let mut content = LayoutContent::built_in(BuiltIn::Simple);
-        content.widths.insert("cpu".to_string(), 5.0);
-        content.widths.insert("ram".to_string(), f32::NAN);
+        let set_width = |content: &mut LayoutContent, id: &str, width: f32| {
+            content
+                .widths
+                .entry(Area::Columns)
+                .or_default()
+                .insert(id.to_string(), width);
+        };
+        set_width(&mut content, "cpu", 5.0);
+        set_width(&mut content, "ram", f32::NAN);
         let widths = column_widths(&content, 1000.0);
         assert_eq!(width(&widths, "cpu"), 68.0);
         assert_eq!(width(&widths, "ram"), 88.0);
-        content.widths.insert("cpu".to_string(), 9_000.0);
+        set_width(&mut content, "cpu", 9_000.0);
         assert_eq!(width(&column_widths(&content, 1000.0), "cpu"), 1400.0);
     }
 
