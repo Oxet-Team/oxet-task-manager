@@ -18,6 +18,7 @@ pub(crate) struct PartScrolls {
     pub(crate) tiles: ScrollHandle,
     pub(crate) device_page: ScrollHandle,
     pub(crate) add_panel: ScrollHandle,
+    pub(crate) hidden_parts: ScrollHandle,
 }
 
 /// Scroll offset that brings a part into view, moving as little as possible.

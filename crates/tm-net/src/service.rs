@@ -111,7 +111,13 @@ fn serve(handle: SERVICE_STATUS_HANDLE) -> Result<(), u32> {
     })?;
     report(handle, SERVICE_RUNNING, 0);
     let mut last_seen = Instant::now();
+    let mut result = Ok(());
     while !STOP.load(Ordering::Acquire) {
+        if !counter.is_counting() {
+            // Start over with a new trace the next time Oxet asks.
+            result = counter.totals().map(|_| ());
+            break;
+        }
         if server.clients() > 0 {
             last_seen = Instant::now();
         } else if last_seen.elapsed() >= LINGER {
@@ -126,7 +132,7 @@ fn serve(handle: SERVICE_STATUS_HANDLE) -> Result<(), u32> {
         std::thread::sleep(Duration::from_millis(10));
     }
     drop(counter);
-    Ok(())
+    result
 }
 
 /// Windows reports a trace that cannot be read only after it has started.

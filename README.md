@@ -8,19 +8,23 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
 
 - **No webview, browser engine, or embedded language runtime.** Every Oxet app is a native Rust binary using GPUI for GPU-rendered UI.
 - **GPUI for visible windows.** The UI uses custom-drawn GPUI primitives and the Win32 collector/action worker stays native. Chosen in ADR 0003 after four parity spikes: GPUI and native Win32 passed the ≤50 MB private working set gate; Slint and egui failed.
-- **Low resource use is a feature.** No busy redraw loop, no background process after exit, no telemetry. Current dark-theme release baseline: **~70 MB working set / ~25 MB private working set**, 35 threads, 13 MB executable — under the 50 MB private working set ceiling.
+- **Low resource use is a feature.** No busy redraw loop, nothing left running after exit (the optional network helper stops within 10 seconds), no telemetry. Current release baseline: **~28 MB private working set** in Full and ~24 MB in Simple and Gaming, about 32 threads, 17 MB executable — under the 50 MB private working set ceiling. See [the measurements](docs/measurements/customize-everything.md).
 - **Dark, Task Manager-style presentation:** custom rounded header with total `%` above each metric label, grouped sections, blue heatmap metric cells, process icons, green Efficiency mode text, custom dark menus/dialogs, and success/error toasts.
 - **One app = one repository = one folder.** Shared libraries are extracted into their own repositories only after their interfaces are proven.
 
 ## What works now
 
 - GPUI 0.3 window (`tm-ui`) with live collector snapshots and a separate native action worker thread.
-- **Sidebar navigation:** Processes, Performance, Details, and Services views (collapses to an icon rail on narrow windows; Ctrl+1 / Ctrl+2 / Ctrl+3 / Ctrl+4 switch views). Settings opens from the bottom-left gear or Ctrl+, and is not a tab.
-- **Layouts:** several named layouts, starting with **Full**, **Simple** and **Gaming**. Each one has its own tabs, Processes columns (order, width and sorting), toolbar and process menu. The switcher sits in the sidebar, next to the page title, or as tabs along the top (**Settings > Layouts**).
-- **Customize mode (Ctrl+E):** change the app in place. Drag parts to move them, press **×** to remove them, and press the **+** in the same area to bring them back. Undo covers every change until you press **Done**. No task can be ended and no service changed while customizing. At any time, right-click a tab, toolbar, column or graph to hide it or to add something hidden right there.
-  - By keyboard: Tab moves between parts, arrow keys move the selected part, Delete removes it, Ctrl+Z undoes, Esc finishes.
+- **Tabs:** Processes, Performance, Details, and Services, on the left, right, top or bottom of the window, with icons, text or both (a side bar shows only icons in narrow windows; Ctrl+1 / Ctrl+2 / Ctrl+3 / Ctrl+4 switch views). Settings opens from the gear or Ctrl+, and is not a tab.
+- **Layouts:** several named layouts, starting with **Full**, **Simple** and **Gaming**. Each one has its own tabs and their position, and its own columns, toolbars, menus and Performance page. The switcher sits in the sidebar, next to the page title, or as tabs along the top (**Settings > Layouts**).
+- **Customize mode (Ctrl+E):** change any page in place. Drag parts to move them, press **×** to remove them, and press the **+** in the same area to bring them back. Undo covers every change until you press **Done**. No task can be ended and no service changed while customizing.
+  - Without Customize mode: right-click a tab, toolbar, column, graph or device to hide it, or to add something hidden right there.
+  - **Processes, Details and Services:** columns, toolbar, and the right-click menus of Processes and Details.
+  - **Performance:** which devices are listed and in what order, where the list is, and the sections, graphs and numbers of each kind of device. One disk, network adapter or GPU can have its own setup.
+  - **Settings > Hidden parts** lists everything the current layout hides, with a search and a way back for each part.
+  - By keyboard: Tab moves between parts, arrow keys move the selected part, Delete removes it, Enter on a **+** adds, Ctrl+Z undoes, Esc finishes.
   - Settings, one tab, and one of Name, Process name or PID always stay.
-  - The contents of Performance, Details and Services cannot be customized yet.
+- **Small windows:** toolbar buttons show only their icon, so the search box keeps its place. Point at an icon for its name.
 - **Less shown, less collected:** Oxet only collects per-process network and GPU use, private RAM, services and Details fields when the current layout shows them.
 - **Performance tab:** flat Task Manager-style layout with continuous 60-sample line/area graphs (60 seconds at the default `1s` refresh) and a dynamic resource list covering every physical disk, active network adapter, and hardware GPU plus CPU and RAM.
   - Each resource has its own tab: **CPU** (speed, base speed, sockets/cores/logical processors, virtualization, uptime, per-core graphs), **RAM** (usage graph, composition bar, cached/modified/standby/commit stats), **Disk N** (active-time + read/write graphs, model, type such as `SSD (NVMe)` / `HDD (SATA)`, letters, capacity, free space), **Network** (auto-scaled throughput graph, send/receive subgraphs, link speed, adapter description, status), **GPU N** (utilization + dedicated/shared RAM graphs, adapter name, driver version).
@@ -30,7 +34,7 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
 - **Details tab:** flat sortable/searchable process table with Name, PID, Status, User name, CPU, RAM, Commit size, Paged pool, NP pool, Priority, CPU time, Threads, Handles, Platform, Architecture, Start time, Path, and Command line. Right-click actions reuse End task, End process tree, Efficiency mode, Details, Open file location, and Copy details. Protected processes show `-` for unavailable fields.
 - **Services tab:** SCM service table with Name, PID, Description, Status, and Group, live state polling, search, **Start**, **Stop**, **Restart**, and **Open Services**. Stop/Restart confirm first; access-denied errors are reported without auto-elevation or force-stopping dependencies.
 - **Logo in your color:** the logo in the app, on the window and taskbar, and on your own Start menu, desktop and taskbar shortcuts follows the Windows accent color. The program file and shared shortcuts keep the Oxet color, and an icon you chose yourself is never changed.
-- **Settings:** flat rows opened from the bottom-left gear. Includes **Theme** (Dark / Light / System, following Windows appearance), the switch for network use per app, restarting as administrator, Windows Task Manager replacement, refresh interval (`1s` / `2s` / `5s`), confirm-before-ending tasks, restore last page/window, reset layout, reset all settings, and About.
+- **Settings:** flat rows opened from the gear. Includes **Theme** (Dark / Light / System, following Windows appearance), layouts, hidden parts, the switch for network use per app, restarting as administrator, Windows Task Manager replacement, refresh interval (`1s` / `2s` / `5s`), confirm-before-ending tasks, restore last page/window, reset layout, reset all settings, and About.
 - Dense, virtualized process table modeled on modern Task Manager:
   - **Name** (the software's own description), **Process name**, **PID** and **Command line**. End-task confirmations always show the real process name and PID.
   - **Status** (`Efficiency mode` when Windows EcoQoS is active), **Publisher**
@@ -46,8 +50,8 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
 - **Persistence:** window size/position/maximized state, sort column/direction, column widths, view, theme, settings, Performance resource/layout, and Details sorting restore from `%LOCALAPPDATA%\Oxet\Task Manager\ui-state.json`. Each layout is saved in its own file in the `layouts` folder beside it. Second instances focus the running window; saved windows restore on their previous monitor.
 - **Grouped categories:** `Apps (N)`, `Background processes (N)`, and `Windows processes (N)` sections. Packaged apps group processes that share an AppUserModelID under the app row; classic apps group same-executable-name descendants only. Different-name helpers stay separate `Background processes` or `Windows processes` rows; child rows indent underneath and the group row shows an aggregate. Children of Explorer are deliberately not absorbed into Explorer.
 - **Selection and expansion:** click a row to select it; click the `▾`/`▸` area (or double-click / press Space/Enter on a group row) to expand or collapse it. Category headers are not selectable.
-- **Context menu:** custom dark menu with Expand/Collapse, End task, End process tree, Efficiency mode / Turn off efficiency mode, Details, Open file location, and Copy details. Actions resolve the target by PID + creation time, never by row index.
-- **End task flow:** custom dark confirmation dialog; revalidates PID + creation time before terminating; blocks PID 0/4, self, and processes Windows marks critical; reports access-denied errors without auto-elevating. End process tree includes descendants found in the live snapshot.
+- **Context menu:** custom menu, by default with Expand/Collapse, End task, End process tree, Efficiency mode / Turn off efficiency mode, Details, Open file location, and Copy details. Actions resolve the target by PID + creation time, never by row index.
+- **End task flow:** custom dark confirmation dialog; revalidates PID + creation time before terminating; blocks PID 0/4, self, and processes Windows marks critical; reports access-denied errors without auto-elevating. End process tree includes descendants found in the live snapshot, and only those that Windows confirms started after their parent.
 - **Details dialog:** name, PID, publisher, status, CPU, private working set, working set, private commit, disk, network, GPU, start time, and path, with Copy details.
 - **Run new task:** custom dark dialog with optional UAC elevation (`runas`) and Enter/Escape handling.
 - **Efficiency mode toggle:** uses `SetProcessInformation(ProcessPowerThrottling)`; group rows apply it to every process in the group. Action results appear in auto-hiding toasts.
@@ -84,11 +88,11 @@ The service (`OxetNetworkHelper`) only counts bytes per process. It starts when 
 
 Download release assets from [GitHub Releases](https://github.com/Oxet-Team/oxet-task-manager/releases):
 
-- `OxetTaskManager-Setup-<version>-x64.exe` — per-machine installer (recommended). Installs under `Program Files`, adds Start Menu and optional desktop shortcuts, and requires one UAC approval.
-- `OxetTaskManager-<version>-x64-portable.zip` — portable executable, README, and license files. Extract and run `oxet-task-manager.exe`.
+- `OxetTaskManager-Setup-<version>-x64.exe` — per-machine installer (recommended). Installs under `Program Files`, adds a Start menu shortcut and an optional desktop shortcut, can set up the network helper, and requires one UAC approval.
+- `OxetTaskManager-<version>-x64-portable.zip` — portable executable, the network helper, README, and license files. Keep the two programs in the same folder. Extract and run `oxet-task-manager.exe`.
 - `SHA256SUMS.txt` — SHA-256 checksums for the release assets.
 
-Upgrades replace the installed files and preserve settings in `%LOCALAPPDATA%\Oxet\Task Manager`. The uninstaller restores Oxet's `taskmgr.exe` redirect only if it still points at the installed Oxet executable. User settings are kept on uninstall; delete `%LOCALAPPDATA%\Oxet\Task Manager` manually to remove them.
+Upgrades replace the installed files and preserve settings in `%LOCALAPPDATA%\Oxet\Task Manager`. The uninstaller restores Oxet's `taskmgr.exe` redirect only if it still points at the installed Oxet executable. It also removes the shortcuts Oxet made for the Windows user who uninstalls; other users of the PC delete theirs themselves. User settings are kept on uninstall; delete `%LOCALAPPDATA%\Oxet\Task Manager` manually to remove them.
 
 Release builds are currently unsigned, so Windows SmartScreen may warn about downloaded binaries. Download releases only from the official repository and verify `SHA256SUMS.txt`.
 
@@ -176,13 +180,13 @@ These targets are calibrated after the first measurements and are enforced durin
 | Idle CPU, minimized | ~0%; sampling paused (M1) |
 | Private working set, idle | ≤50 MB target |
 | GPU activity between updates | No continuous redraw loop |
-| Background processes after exit | Zero |
+| Background processes after exit | Zero, at most 10 seconds after closing if the network helper is on |
 | Process list | 1,500+ rows, smooth scrolling and sorting |
 
 ## Roadmap
 
 - **M0 — Foundation (done):** repo, CI, GPUI 0.3 window, collector, process table, baseline metrics.
-- **M1 — Vertical slice (in progress):** table with full metric columns, categories/groups, selection, search, toolbar actions, context menu, safe end-task flow, Efficiency mode toggle, icons, and explicit elevation flow for network (done); pause when minimized remains.
+- **M1 — Vertical slice (in progress):** table with full metric columns, categories/groups, selection, search, toolbar actions, context menu, safe end-task flow, Efficiency mode toggle, icons, and network use per app (done); pause when minimized remains.
 - **M2 — V1 feature complete (in progress):** settings and private-working-set Memory column (done); accuracy tests, UIA/Narrator validation passes, and idle CPU/VM/low-end hardware baselines remain.
 - **M3 — Beta (in progress):** installer and docs (done); hardening, soak tests, signing, and update manifest remain.
 

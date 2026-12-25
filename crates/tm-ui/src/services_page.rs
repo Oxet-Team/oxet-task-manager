@@ -8,7 +8,7 @@ use gpui::{
 };
 use tm_core::{AppCommand, Area, PartSpec, ServiceAction, ServiceSnapshot, ServiceState};
 
-use crate::customize::{Zone, header_add_chip};
+use crate::customize::{Zone, header_add_chip, with_zone_menu};
 use crate::data_table::{HEADER_HEIGHT, page_columns, page_header, page_toolbar, table_card};
 use crate::process_table::column_style;
 use crate::search_box::SearchField;
@@ -175,6 +175,7 @@ fn service_row(
                 cx.notify();
             }),
         );
+    row = with_zone_menu(row, Zone::Area(Area::ServicesColumns), cx);
     if !selected {
         row = row.hover(|style| style.bg(rgb(0x26282b)));
     }

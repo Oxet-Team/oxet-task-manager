@@ -371,7 +371,7 @@ static CATALOG: &[PartSpec] = &[
         Area::Columns,
         "network",
         "Network",
-        "How fast it sends and receives. Needs administrator rights.",
+        "How fast it sends and receives. Has its own switch in Settings.",
         FULL,
         DataNeeds::PROCESS_NETWORK,
     ),

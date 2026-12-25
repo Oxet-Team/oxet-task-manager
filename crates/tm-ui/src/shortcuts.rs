@@ -41,7 +41,7 @@ pub(crate) use on_windows::recolor_later;
 
 #[cfg(windows)]
 mod on_windows {
-    use super::{Path, PathBuf, SHORTCUT, icon_name, is_own_icon, may_recolor};
+    use super::{Path, PathBuf, SHORTCUT, icon_name, may_recolor};
     use crate::app_logo::accent_color;
     use crate::logo::{BRAND, icon_file};
     use gpui::SvgRenderer;
@@ -132,6 +132,7 @@ mod on_windows {
             }
         }
 
+        /// Save with an icon, and with a program if it is a new shortcut.
         fn save(&self, exe: Option<&Path>, icon: &Path) -> Result<()> {
             let (name, icon) = (wide(&self.path), wide(icon));
             // SAFETY: Every string is NUL-terminated and outlives the calls.
@@ -187,7 +188,7 @@ mod on_windows {
         let _com = Com::start()?;
         let exe = std::env::current_exe().ok()?;
         let personal = folder(&FOLDERID_Programs)?.join(SHORTCUT);
-        let mut shortcuts: Vec<Shortcut> = own_shortcuts()
+        let shortcuts: Vec<Shortcut> = own_shortcuts()
             .into_iter()
             .filter_map(|path| Shortcut::open(path).ok())
             .filter(|shortcut| {
@@ -202,19 +203,18 @@ mod on_windows {
             .and_then(|folder| Shortcut::open(folder.join(SHORTCUT)).ok())
             .and_then(|shared| shared.target())
             .is_some_and(|target| may_recolor(&target, Path::new(""), &exe));
-        if installed && !personal.exists() {
-            shortcuts.push(Shortcut::new(personal).ok()?);
-        }
-        if shortcuts.is_empty() {
+        let missing = installed && !personal.exists();
+        if shortcuts.is_empty() && !missing {
             return None;
         }
+        // Icons of earlier colors stay. A shortcut that was moved elsewhere
+        // may still use one, and the uninstaller removes them.
         let icon = ensure_icon(accent)?;
-        let mut all_saved = true;
         for shortcut in shortcuts.iter().filter(|shortcut| shortcut.icon() != icon) {
-            all_saved &= shortcut.save(Some(&exe), &icon).is_ok();
+            let _ = shortcut.save(None, &icon);
         }
-        if all_saved {
-            remove_other_icons(&icon);
+        if missing {
+            let _ = Shortcut::new(personal).ok()?.save(Some(&exe), &icon);
         }
         Some(())
     }
@@ -238,17 +238,6 @@ mod on_windows {
                 .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
         })
         .collect()
-    }
-
-    fn remove_other_icons(keep: &Path) {
-        let Some(entries) = icon_dir().and_then(|dir| std::fs::read_dir(dir).ok()) else {
-            return;
-        };
-        for path in entries.flatten().map(|entry| entry.path()) {
-            if path != keep && is_own_icon(&path) {
-                let _ = std::fs::remove_file(path);
-            }
-        }
     }
 
     /// Put Oxet on this user's desktop. The installer runs this as the user.
@@ -282,7 +271,7 @@ mod tests {
     }
 
     #[test]
-    fn only_color_icons_are_cleaned_up() {
+    fn icons_of_any_color_are_recognized() {
         assert!(is_own_icon(
             Path::new("x").join(icon_name(0x78d4)).as_path()
         ));

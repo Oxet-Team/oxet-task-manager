@@ -7,6 +7,7 @@ use gpui::{
 };
 use tm_core::{Area, DeviceKind, DeviceRef, HiddenPart, Page, PerformanceSetup, Scope};
 
+use crate::reveal::reveal_marker;
 use crate::search_box::{SearchField, search_box};
 use crate::theme::rgb;
 use crate::{DIM, MUTED, SpikeApp, TEXT, flat_action_button};
@@ -200,6 +201,7 @@ impl SpikeApp {
                 }
             }
         }
+        self.hidden_reveal.set(true);
         cx.notify();
     }
 }
@@ -212,6 +214,7 @@ pub(crate) fn hidden_parts_settings(app: &SpikeApp, cx: &mut Context<SpikeApp>) 
         .flex()
         .flex_col()
         .max_h(px(330.0))
+        .track_scroll(&app.part_scrolls.hidden_parts)
         .overflow_y_scroll()
         .rounded_md()
         .bg(rgb(0x202020));
@@ -251,6 +254,7 @@ pub(crate) fn hidden_parts_settings(app: &SpikeApp, cx: &mut Context<SpikeApp>) 
         list = list.child(
             div()
                 .id(("hidden-part", index))
+                .relative()
                 .flex()
                 .flex_row()
                 .flex_shrink_0()
@@ -260,6 +264,10 @@ pub(crate) fn hidden_parts_settings(app: &SpikeApp, cx: &mut Context<SpikeApp>) 
                 .py_2()
                 .aria_label(label)
                 .bg(rgb(if chosen { 0x2c4f72 } else { 0x202020 }))
+                .children(
+                    chosen
+                        .then(|| reveal_marker(&app.hidden_reveal, &app.part_scrolls.hidden_parts)),
+                )
                 .child(text)
                 .child(
                     div()

@@ -31,7 +31,7 @@ use std::time::Duration;
 use app_logo::AppLogo;
 use customize::{
     CommandGate, CustomizeState, GateError, PartMenu, QuickUndo, Spots, Zone, customize_bar,
-    customize_popups, header_add_chip,
+    customize_popups, header_add_chip, with_zone_menu,
 };
 use details_page::details_view;
 use flume::{Receiver, Sender};
@@ -56,7 +56,7 @@ use process_parts::{render_menu, render_toolbar, shortcut_view, view_after_layou
 use process_table::{
     CellContext, ResizeDrag, column_widths, lead_column, process_sort, render_cell, render_header,
 };
-use reveal::PartScrolls;
+use reveal::{PartScrolls, RevealRequest};
 use search_box::{SearchField, search_keeps_focus};
 use serde::{Deserialize, Serialize};
 use services_page::services_view;
@@ -1052,6 +1052,7 @@ struct SpikeApp {
     hidden_query: String,
     hidden_query_focused: bool,
     hidden_row: usize,
+    hidden_reveal: RevealRequest,
     history: ResourceHistories,
     notice: Option<(bool, String)>,
     notice_seq: u64,
@@ -1252,6 +1253,7 @@ impl SpikeApp {
             hidden_query: String::new(),
             hidden_query_focused: false,
             hidden_row: 0,
+            hidden_reveal: RevealRequest::default(),
             history: ResourceHistories::new(),
             notice: None,
             notice_seq: 0,
@@ -1875,27 +1877,7 @@ impl SpikeApp {
         let mut rows: Vec<ProcessSnapshot> = snapshot
             .processes
             .iter()
-            .filter(|process| {
-                if query.is_empty() {
-                    return true;
-                }
-                process.name.to_ascii_lowercase().contains(&query)
-                    || process.key.pid.to_string().contains(&query)
-                    || process
-                        .details
-                        .user_name
-                        .as_deref()
-                        .is_some_and(|value| value.to_ascii_lowercase().contains(&query))
-                    || process
-                        .executable_path
-                        .as_deref()
-                        .is_some_and(|value| value.to_ascii_lowercase().contains(&query))
-                    || process
-                        .details
-                        .command_line
-                        .as_deref()
-                        .is_some_and(|value| value.to_ascii_lowercase().contains(&query))
-            })
+            .filter(|process| process_matches(process, &query))
             .cloned()
             .collect();
         let (column, descending) = self.details_sort();
@@ -1954,19 +1936,7 @@ impl SpikeApp {
             .system
             .services
             .iter()
-            .filter(|service| {
-                if query.is_empty() {
-                    return true;
-                }
-                service.name.to_ascii_lowercase().contains(&query)
-                    || service.display_name.to_ascii_lowercase().contains(&query)
-                    || service.description.to_ascii_lowercase().contains(&query)
-                    || service.group.to_ascii_lowercase().contains(&query)
-                    || service.state.label().to_ascii_lowercase().contains(&query)
-                    || service
-                        .pid
-                        .is_some_and(|pid| pid.to_string().contains(&query))
-            })
+            .filter(|service| service_matches(service, &query))
             .cloned()
             .collect()
     }
@@ -2046,23 +2016,16 @@ impl SpikeApp {
 
     fn selected_detail(&self) -> Option<ProcessSnapshot> {
         let key = self.details_selected?;
-        self.snapshot
-            .as_ref()?
-            .processes
-            .iter()
-            .find(|process| process.key == key)
-            .cloned()
+        let query = self.details_query.trim().to_ascii_lowercase();
+        let processes = &self.snapshot.as_ref()?.processes;
+        listed_process(processes, key, &query).cloned()
     }
 
     fn selected_service(&self) -> Option<ServiceSnapshot> {
         let name = self.services_selected.as_deref()?;
-        self.snapshot
-            .as_ref()?
-            .system
-            .services
-            .iter()
-            .find(|service| service.name == name)
-            .cloned()
+        let query = self.services_query.trim().to_ascii_lowercase();
+        let services = &self.snapshot.as_ref()?.system.services;
+        listed_service(services, name, &query).cloned()
     }
 
     fn request_end_selected_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2540,7 +2503,7 @@ impl Render for SpikeApp {
                     uniform_list(
                         "tm-rows",
                         row_count,
-                        cx.processor(move |this, range: Range<usize>, _window, _cx| {
+                        cx.processor(move |this, range: Range<usize>, _window, cx| {
                             let mut items = Vec::with_capacity(range.len());
                             for index in range {
                                 let Some(row) = this.rows.get(index).cloned() else {
@@ -2548,18 +2511,20 @@ impl Render for SpikeApp {
                                 };
                                 match row.kind {
                                     RowKind::Section(title) => {
+                                        let heading = div()
+                                            .id(("sec", index))
+                                            .flex()
+                                            .items_center()
+                                            .w_full()
+                                            .h(px(32.0))
+                                            .px_3()
+                                            .bg(rgb(TABLE_BG))
+                                            .text_color(rgb(TEXT))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child(title);
+                                        let zone = Zone::Area(Area::Columns);
                                         items.push(
-                                            div()
-                                                .id(("sec", index))
-                                                .flex()
-                                                .items_center()
-                                                .h(px(32.0))
-                                                .px_3()
-                                                .bg(rgb(TABLE_BG))
-                                                .text_color(rgb(TEXT))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .child(title)
-                                                .into_any_element(),
+                                            with_zone_menu(heading, zone, cx).into_any_element(),
                                         );
                                     }
                                     RowKind::Process(data) => {
@@ -3964,7 +3929,7 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
                 ),
                 settings_row(
                     "Resource target",
-                    "Private working set stays under 50 MB at idle with no background process after exit.",
+                    "Private working set stays under 50 MB at idle. Nothing keeps running after exit; the network helper, if on, stops within 10 seconds.",
                     div()
                         .text_xs()
                         .text_color(rgb(MUTED))
@@ -4140,6 +4105,63 @@ fn end_task_list(items: &[String]) -> Option<AnyElement> {
         );
     }
     Some(list.into_any_element())
+}
+
+/// Whether the search on Details shows a process. `query` is in lower case.
+fn process_matches(process: &ProcessSnapshot, query: &str) -> bool {
+    query.is_empty()
+        || process.name.to_ascii_lowercase().contains(query)
+        || process.key.pid.to_string().contains(query)
+        || process
+            .details
+            .user_name
+            .as_deref()
+            .is_some_and(|value| value.to_ascii_lowercase().contains(query))
+        || process
+            .executable_path
+            .as_deref()
+            .is_some_and(|value| value.to_ascii_lowercase().contains(query))
+        || process
+            .details
+            .command_line
+            .as_deref()
+            .is_some_and(|value| value.to_ascii_lowercase().contains(query))
+}
+
+/// Whether the search on Services shows a service.
+fn service_matches(service: &ServiceSnapshot, query: &str) -> bool {
+    query.is_empty()
+        || service.name.to_ascii_lowercase().contains(query)
+        || service.display_name.to_ascii_lowercase().contains(query)
+        || service.description.to_ascii_lowercase().contains(query)
+        || service.group.to_ascii_lowercase().contains(query)
+        || service.state.label().to_ascii_lowercase().contains(query)
+        || service
+            .pid
+            .is_some_and(|pid| pid.to_string().contains(query))
+}
+
+/// The selected process, unless the search hides it: nothing may act on a row
+/// that is not on screen.
+fn listed_process<'a>(
+    processes: &'a [ProcessSnapshot],
+    selected: ProcessKey,
+    query: &str,
+) -> Option<&'a ProcessSnapshot> {
+    processes
+        .iter()
+        .find(|process| process.key == selected && process_matches(process, query))
+}
+
+/// The same for a service.
+fn listed_service<'a>(
+    services: &'a [ServiceSnapshot],
+    selected: &str,
+    query: &str,
+) -> Option<&'a ServiceSnapshot> {
+    services
+        .iter()
+        .find(|service| service.name == selected && service_matches(service, query))
 }
 
 /// `value`, unless the data behind it was not collected.
@@ -4671,6 +4693,29 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_row_hidden_by_the_search_is_never_acted_on() {
+        let mut process = process_table::tests::process(7, 1);
+        process.name = "notepad.exe".to_string();
+        let key = process.key;
+        let processes = [process];
+        assert!(listed_process(&processes, key, "").is_some());
+        assert!(listed_process(&processes, key, "notepad").is_some());
+        assert!(listed_process(&processes, key, "chrome").is_none());
+        let services = [ServiceSnapshot {
+            name: "Spooler".to_string(),
+            display_name: "Print Spooler".to_string(),
+            description: "Prints".to_string(),
+            group: String::new(),
+            pid: None,
+            state: tm_core::ServiceState::Stopped,
+            accepts_stop: false,
+            accepts_pause: false,
+        }];
+        assert!(listed_service(&services, "Spooler", "print").is_some());
+        assert!(listed_service(&services, "Spooler", "defender").is_none());
+    }
 
     #[test]
     fn old_settings_files_still_load() {

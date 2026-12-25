@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
 
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, WIN32_ERROR};
+use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_WMI_INSTANCE_NOT_FOUND, WIN32_ERROR};
 use windows::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
     EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG_NETWORK_TCPIP, EVENT_TRACE_LOGFILEW,
@@ -50,6 +50,7 @@ impl EtwCounter {
         if let Ok(mut totals) = TOTAL_BYTES.lock() {
             totals.clear();
         }
+        set_error(0);
         // A stale session from a previous crash is stopped and replaced.
         set_error(0);
         let first = start_session(&session_name);
@@ -85,6 +86,11 @@ impl EtwCounter {
             session_name,
             thread,
         })
+    }
+
+    /// Whether the trace is still running.
+    pub fn is_counting(&self) -> bool {
+        NETWORK_AVAILABLE.load(Ordering::Acquire)
     }
 
     /// Bytes counted for each PID since the session started, or the Windows
@@ -137,6 +143,9 @@ fn consume_events(session_name: &[u16]) {
     // SAFETY: `handle` is a live trace handle; `ProcessTrace` blocks until the
     // session is stopped and then returns.
     let _ = unsafe { ProcessTrace(slice::from_ref(&handle), None, None) };
+    // Something else stopped the trace, unless this counter is being dropped.
+    // Either way it will not count again.
+    set_error(ERROR_WMI_INSTANCE_NOT_FOUND.0);
     NETWORK_AVAILABLE.store(false, Ordering::Release);
 
     // SAFETY: The trace handle was returned by `OpenTraceW` and has not been

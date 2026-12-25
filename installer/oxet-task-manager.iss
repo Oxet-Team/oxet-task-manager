@@ -67,7 +67,7 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"
 [InstallDelete]
 ; Earlier versions made a shared desktop icon, which cannot follow the accent
 ; color of each user.
-Type: files; Name: "{autodesktop}\{#AppName}.lnk"
+Type: files; Name: "{autodesktop}\{#AppName}.lnk"; Tasks: desktopicon
 
 [UninstallDelete]
 Type: files; Name: "{userprograms}\{#AppName}.lnk"
@@ -110,6 +110,22 @@ begin
     Sleep(1500);
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM {#HelperExeName} /F', '', SW_HIDE,
     ewWaitUntilTerminated, ResultCode);
+end;
+
+var
+  HelperTaskChecked: Boolean;
+
+{ Setup remembers the choice from last time, but the helper may have been set
+  up in the app since then. An update must not remove it unasked. }
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpSelectTasks) and not HelperTaskChecked then
+  begin
+    HelperTaskChecked := True;
+    if RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\{#HelperService}') and
+      (ExpandConstant('{param:TASKS|}') = '') then
+      WizardSelectTasks('networkhelper');
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

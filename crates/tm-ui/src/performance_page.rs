@@ -1064,7 +1064,7 @@ fn numbers(
 }
 
 /// Shown where everything has been hidden, with the way back.
-fn nothing_shown(text: &'static str, cx: &mut Context<SpikeApp>) -> AnyElement {
+fn nothing_shown(app: &SpikeApp, text: &'static str, cx: &mut Context<SpikeApp>) -> AnyElement {
     div()
         .flex()
         .flex_col()
@@ -1075,12 +1075,14 @@ fn nothing_shown(text: &'static str, cx: &mut Context<SpikeApp>) -> AnyElement {
         .p_6()
         .text_color(rgb(DIM))
         .child(text)
-        .child(flat_action_button(
-            "perf-customize",
-            "Customize",
-            true,
-            cx.listener(|this, _, window, cx| this.start_customizing(window, cx)),
-        ))
+        .children((!app.customizing()).then(|| {
+            flat_action_button(
+                "perf-customize",
+                "Customize",
+                true,
+                cx.listener(|this, _, window, cx| this.start_customizing(window, cx)),
+            )
+        }))
         .into_any_element()
 }
 
@@ -1098,7 +1100,7 @@ fn device_page(
     let size = content.graph_size(kind, &scope);
     let sections = content.visible_for(Area::Sections(kind), &scope);
     if sections.is_empty() && !app.customizing() {
-        return nothing_shown("Everything on this page is hidden.", cx);
+        return nothing_shown(app, "Everything on this page is hidden.", cx);
     }
     let histories = &app.history;
     let mut page = div()
@@ -1354,9 +1356,11 @@ pub(crate) fn performance_view(
     };
     let devices = app.shown_devices();
     let Some(open) = app.open_device() else {
-        return page
-            .child(nothing_shown("No devices to show.", cx))
-            .into_any_element();
+        let chip = add_chip(app, Zone::Devices, cx);
+        let page = page
+            .child(nothing_shown(app, "No devices to show.", cx))
+            .children(chip.map(|chip| chip.m_4()));
+        return with_zone_menu(page, Zone::Devices, cx).into_any_element();
     };
     if app.performance().view_all {
         return page

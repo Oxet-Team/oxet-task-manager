@@ -114,18 +114,18 @@ Part 2 (own commands and AI tools) gets its own plan after this one, because it 
 
 ### Task 7: The other eight bugs
 
-- [ ] `[System Process]` (PID 0) shows no RAM of its own. Test in `tm-win`: `the_idle_process_does_not_report_the_total`.
-- [ ] `LayoutStore::save` tries every layout and returns the first error. Test: `one_unwritable_layout_does_not_stop_the_others`.
-- [ ] Keyboard focus scrolls the selected part and the **+ Add** highlight into view (checked in the app).
-- [ ] The title switcher works on every page while customizing (checked in the app).
-- [ ] Clicking a column edge adds no undo step. Test: `a_resize_without_movement_adds_no_undo_step`.
-- [ ] New parts are labelled on unedited built-ins. Test: `parts_new_to_a_built_in_are_labelled`.
-- [ ] Loading gives duplicate names a number. Test: `repaired_files_never_share_a_name`.
-- [ ] One commit per bug, each with its test seen failing first where a test is possible.
+- [x] `[System Process]` (PID 0) shows no RAM of its own. Test in `tm-win`: `the_idle_process_does_not_report_the_total`.
+- [x] `LayoutStore::save` tries every layout and returns the first error. Test: `one_unwritable_layout_does_not_stop_the_others`.
+- [x] Keyboard focus scrolls the selected part and the **+ Add** highlight into view (checked in the app).
+- [x] The title switcher works on every page while customizing (checked in the app).
+- [x] Clicking a column edge adds no undo step. Test: `a_resize_without_movement_adds_no_undo_step`.
+- [x] New parts are labelled on unedited built-ins. Test: `parts_new_to_a_built_in_are_labelled`.
+- [x] Loading gives duplicate names a number. Test: `repaired_files_never_share_a_name`.
+- [x] One commit per bug, each with its test seen failing first where a test is possible.
 
 ### Task 8: Check, measure and review
 
-- [ ] Run everything under "Done when" in the spec that belongs to this part, by mouse and keyboard, at 840 by 580 and full size, in both themes.
-- [ ] Measure Full, Simple and Gaming against v0.2.0 and record it in `docs/measurements/customize-everything.md`.
-- [ ] Update the README.
-- [ ] One independent review of the whole branch, then one fix pass.
+- [x] Run everything under "Done when" in the spec that belongs to this part, by mouse and keyboard, at 840 by 580 and full size, in both themes.
+- [x] Measure Full, Simple and Gaming against v0.2.0 and record it in `docs/measurements/customize-everything.md`.
+- [x] Update the README.
+- [x] One independent review of the whole branch, then one fix pass.

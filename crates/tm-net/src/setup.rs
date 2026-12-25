@@ -131,8 +131,8 @@ pub fn install() -> Result<(), u32> {
     let current = std::env::current_exe().map_err(io_code)?;
     let program_files = program_files()?;
     stop()?;
-    let exe = if is_inside(&current, &program_files) {
-        current
+    let exe = if let Some(exe) = protected_path(&current, &program_files) {
+        exe
     } else {
         let folder = program_files.join(OWN_FOLDER);
         std::fs::create_dir_all(&folder).map_err(io_code)?;
@@ -293,12 +293,17 @@ fn program_files() -> Result<PathBuf, u32> {
     }
 }
 
-/// Whether a file is really inside a folder, with links and `..` resolved.
-fn is_inside(file: &Path, folder: &Path) -> bool {
-    match (file.canonicalize(), folder.canonicalize()) {
-        (Ok(file), Ok(folder)) => file.starts_with(folder),
-        _ => false,
+/// Where a file really is, if that is inside a folder. The service must be
+/// registered with this path: the one it was started with may go through a
+/// link that a normal user can point somewhere else later.
+fn protected_path(file: &Path, folder: &Path) -> Option<PathBuf> {
+    let (real, folder) = (file.canonicalize().ok()?, folder.canonicalize().ok()?);
+    if !real.starts_with(folder) {
+        return None;
     }
+    // Windows starts services from the plain form of the path.
+    let plain = real.to_str()?.strip_prefix(r"\\?\")?;
+    Some(PathBuf::from(plain))
 }
 
 #[cfg(test)]
@@ -313,11 +318,27 @@ mod tests {
             std::fs::create_dir_all(folder.join("Oxet")).unwrap();
             std::fs::write(folder.join("Oxet").join(HELPER_EXE), "x").unwrap();
         }
-        assert!(is_inside(&safe.join("Oxet").join(HELPER_EXE), &safe));
-        assert!(!is_inside(&open.join("Oxet").join(HELPER_EXE), &safe));
+        let is_inside = |file: &Path| protected_path(file, &safe).is_some();
+        assert!(is_inside(&safe.join("Oxet").join(HELPER_EXE)));
+        assert!(!is_inside(&open.join("Oxet").join(HELPER_EXE)));
         let sneaky = safe.join("..").join("Program Files 2").join("Oxet");
-        assert!(!is_inside(&sneaky.join(HELPER_EXE), &safe));
-        assert!(!is_inside(&safe.join("missing.exe"), &safe));
+        assert!(!is_inside(&sneaky.join(HELPER_EXE)));
+        assert!(!is_inside(&safe.join("missing.exe")));
+
+        // Started through a link in a folder the user owns: the link must not
+        // end up in the registration.
+        let link = root.join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&link, &safe])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let registered = protected_path(&link.join("Oxet").join(HELPER_EXE), &safe).unwrap();
+        assert!(!registered.starts_with(&link), "{registered:?}");
+        assert!(!registered.to_string_lossy().starts_with(r"\\?\"));
+        assert!(registered.is_file());
+        std::fs::remove_dir(&link).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 
