@@ -363,10 +363,7 @@ impl WindowsCollector {
             .unwrap_or(0);
         let priority = details_handle.and_then(|handle| query_priority(handle.0));
         let private_working_set_bytes = if collected.contains(DataNeeds::PRIVATE_RAM) {
-            pdh.private_working_set_by_pid
-                .get(&pid)
-                .copied()
-                .or(counters.working_set_bytes)
+            private_ram(pid, pdh, counters.working_set_bytes)
         } else {
             None
         };
@@ -411,6 +408,15 @@ impl WindowsCollector {
             details,
         }
     }
+}
+
+/// Private RAM of a process, or its full RAM when Windows has no counter.
+fn private_ram(pid: u32, pdh: &PdhSample, full: Option<u64>) -> Option<u64> {
+    if pid == 0 {
+        // The idle process uses none. Windows lists the total under PID 0 too.
+        return None;
+    }
+    pdh.private_working_set_by_pid.get(&pid).copied().or(full)
 }
 
 fn start_network() -> Option<NetworkMonitor> {
@@ -1179,6 +1185,18 @@ mod tests {
             .iter()
             .find(|process| process.key.pid == pid)
             .expect("current process should be present")
+    }
+
+    #[test]
+    fn the_idle_process_does_not_report_the_total() {
+        // Windows lists the total of all processes under PID 0 as well.
+        let pdh = PdhSample {
+            private_working_set_by_pid: HashMap::from([(0, 6_000_000_000), (7, 5_000)]),
+            ..Default::default()
+        };
+        assert_eq!(private_ram(0, &pdh, None), None);
+        assert_eq!(private_ram(7, &pdh, Some(9_000)), Some(5_000));
+        assert_eq!(private_ram(8, &pdh, Some(9_000)), Some(9_000));
     }
 
     #[test]

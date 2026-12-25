@@ -354,6 +354,8 @@ pub struct Layout {
     pub edited: bool,
     /// Catalog revision this layout has been brought up to.
     pub revision: u32,
+    /// Catalog revision whose new parts the user has had a chance to see.
+    pub seen: u32,
     pub content: LayoutContent,
     /// Content at creation, for layouts the user made.
     pub original: Option<LayoutContent>,
@@ -367,6 +369,7 @@ impl Layout {
             built_in: Some(which),
             edited: false,
             revision: CATALOG_REVISION,
+            seen: CATALOG_REVISION,
             content: LayoutContent::built_in(which),
             original: None,
         }
@@ -451,11 +454,32 @@ impl LayoutSet {
             .iter()
             .position(|layout| layout.id == active)
             .unwrap_or(0);
-        Some(Self {
+        let mut set = Self {
             layouts,
             active,
             reserved,
-        })
+        };
+        set.separate_names();
+        Some(set)
+    }
+
+    /// Number names that appear twice, which only edited files can cause.
+    fn separate_names(&mut self) {
+        for index in 1..self.layouts.len() {
+            let name = self.layouts[index].name.to_lowercase();
+            let taken = self.layouts[..index]
+                .iter()
+                .any(|layout| layout.name.to_lowercase() == name);
+            if taken {
+                // Leave room for the number.
+                let base: String = self.layouts[index]
+                    .name
+                    .chars()
+                    .take(MAX_NAME_CHARS - 4)
+                    .collect();
+                self.layouts[index].name = self.free_name(base.trim_end());
+            }
+        }
     }
 
     pub fn layouts(&self) -> &[Layout] {
@@ -488,7 +512,7 @@ impl LayoutSet {
     pub fn create_from_active(&mut self) -> String {
         let source = self.active();
         let content = source.content.clone();
-        let revision = source.revision;
+        let (revision, seen) = (source.revision, source.seen);
         let id = (1..)
             .map(|number| format!("layout-{number}"))
             .find(|id| self.id_is_free(id))
@@ -500,6 +524,7 @@ impl LayoutSet {
             built_in: None,
             edited: false,
             revision,
+            seen,
             original: Some(content.clone()),
             content,
         });
@@ -784,19 +809,23 @@ impl LayoutSet {
         self.restore_missing_built_ins();
     }
 
-    /// Hidden parts that arrived after this layout was last brought up to date.
+    /// Hidden parts that arrived since the user last customized this layout.
     pub fn new_parts(&self) -> Vec<&'static PartSpec> {
+        self.new_parts_from(catalog())
+    }
+
+    fn new_parts_from<'a>(&self, catalog: &'a [PartSpec]) -> Vec<&'a PartSpec> {
         let layout = self.active();
-        catalog()
+        catalog
             .iter()
-            .filter(|part| {
-                part.since > layout.revision && !layout.content.shows(part.area, part.id)
-            })
+            .filter(|part| part.since > layout.seen && !layout.content.shows(part.area, part.id))
             .collect()
     }
 
     pub fn mark_parts_seen(&mut self) {
-        self.active_mut().revision = CATALOG_REVISION;
+        let layout = self.active_mut();
+        layout.revision = CATALOG_REVISION;
+        layout.seen = CATALOG_REVISION;
     }
 
     /// Give built-in layouts the user never edited their current definition.
@@ -1237,6 +1266,7 @@ mod tests {
     fn hidden_parts_from_a_newer_catalog_are_new_until_seen() {
         let mut layout = LayoutSet::built_ins().active().clone();
         layout.revision = 0;
+        layout.seen = 0;
         layout.edited = true;
         let mut set = LayoutSet::from_parts(vec![layout], "full", Vec::new()).unwrap();
         let new: Vec<&str> = set.new_parts().iter().map(|part| part.id).collect();
@@ -1382,6 +1412,57 @@ mod tests {
         for style in TabStyle::ALL {
             assert_eq!(TabStyle::from_id(style.id()), Some(style));
         }
+    }
+
+    #[test]
+    fn parts_new_to_a_built_in_are_labelled() {
+        let mut updated = catalog().to_vec();
+        updated.push(PartSpec {
+            since: NEXT,
+            built_ins: &[BuiltIn::Full],
+            ..*part(Area::Columns, "gpu").unwrap()
+        });
+        let mut set = LayoutSet::built_ins();
+        set.switch("simple");
+        set.apply_update(&updated, NEXT);
+        // Brought up to date, but nobody has looked at it yet.
+        assert_eq!(set.active().revision, NEXT);
+        assert_eq!(set.active().seen, CATALOG_REVISION);
+        let labelled = |set: &LayoutSet| {
+            set.new_parts_from(&updated)
+                .iter()
+                .any(|part| part.since == NEXT)
+        };
+        assert!(labelled(&set));
+        set.mark_parts_seen();
+        set.active_mut().seen = NEXT;
+        assert!(!labelled(&set));
+    }
+
+    #[test]
+    fn repaired_files_never_share_a_name() {
+        let set = LayoutSet::built_ins();
+        let mut layouts = set.layouts().to_vec();
+        layouts[1].name = "FULL".to_string();
+        layouts[2].name = "x".repeat(MAX_NAME_CHARS);
+        let mut twin = layouts[2].clone();
+        twin.id = "layout-1".to_string();
+        layouts.push(twin);
+        let set = LayoutSet::from_parts(layouts, "simple", Vec::new()).unwrap();
+        let names: Vec<String> = set
+            .layouts()
+            .iter()
+            .map(|layout| layout.name.to_lowercase())
+            .collect();
+        let unique: HashSet<&String> = names.iter().collect();
+        assert_eq!(unique.len(), 4, "{names:?}");
+        assert_eq!(set.layouts()[0].name, "Full");
+        assert_eq!(set.active().name, "FULL 2");
+        assert!(
+            names
+                .iter()
+                .all(|name| name.chars().count() <= MAX_NAME_CHARS)
+        );
     }
 
     #[test]

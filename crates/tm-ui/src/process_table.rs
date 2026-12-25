@@ -276,6 +276,19 @@ pub(crate) struct ResizeDrag {
     column: &'static str,
     start_x: Pixels,
     start_width: f32,
+    moved: bool,
+}
+
+impl ResizeDrag {
+    /// Width for a pointer position, or `None` until the pointer has moved.
+    fn width_at(&self, x: Pixels) -> Option<f32> {
+        let delta = (x - self.start_x).as_f32();
+        if !self.moved && delta == 0.0 {
+            return None;
+        }
+        let min = column_style(self.area, self.column).min;
+        Some((self.start_width + delta).clamp(min, MAX_WIDTH))
+    }
 }
 
 impl SpikeApp {
@@ -285,9 +298,19 @@ impl SpikeApp {
             self.finish_resize(cx);
             return;
         }
-        let delta = (event.position.x - drag.start_x).as_f32();
-        let width =
-            (drag.start_width + delta).clamp(column_style(drag.area, drag.column).min, MAX_WIDTH);
+        let Some(width) = drag.width_at(event.position.x) else {
+            return;
+        };
+        if !drag.moved {
+            // Only a real drag is an undo step.
+            self.record_resize();
+            if drag.area == Area::Columns && drag.column == "name" {
+                self.layouts.set_name_auto_grow(false);
+            }
+            if let Some(resizing) = &mut self.resizing {
+                resizing.moved = true;
+            }
+        }
         if self.layouts.active().content.width(drag.area, drag.column) != Some(width) {
             self.layouts.set_width(drag.area, drag.column, width);
             cx.notify();
@@ -295,7 +318,7 @@ impl SpikeApp {
     }
 
     pub(crate) fn finish_resize(&mut self, cx: &mut Context<Self>) {
-        if self.resizing.take().is_some() {
+        if self.resizing.take().is_some_and(|drag| drag.moved) {
             self.persist_preferences(cx);
             cx.notify();
         }
@@ -309,17 +332,13 @@ impl SpikeApp {
         event: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
-        self.record_resize();
-        if area == Area::Columns && column == "name" {
-            self.layouts.set_name_auto_grow(false);
-            self.layouts.set_width(Area::Columns, column, width);
-        }
         self.notice_undo = None;
         self.resizing = Some(ResizeDrag {
             area,
             column,
             start_x: event.position.x,
             start_width: width,
+            moved: false,
         });
         cx.notify();
     }
@@ -746,5 +765,22 @@ pub(crate) mod tests {
             cell_value("command_line", &process, DataNeeds::ALL),
             CellValue::Text("python -c \"a b\"".to_string())
         );
+    }
+
+    #[test]
+    fn a_click_on_a_column_edge_is_not_a_resize() {
+        let mut drag = ResizeDrag {
+            area: Area::Columns,
+            column: "cpu",
+            start_x: px(200.0),
+            start_width: 90.0,
+            moved: false,
+        };
+        assert_eq!(drag.width_at(px(200.0)), None);
+        assert_eq!(drag.width_at(px(210.0)), Some(100.0));
+        // Once moving, coming back to the start is a real width again.
+        drag.moved = true;
+        assert_eq!(drag.width_at(px(200.0)), Some(90.0));
+        assert_eq!(drag.width_at(px(-900.0)), Some(68.0));
     }
 }

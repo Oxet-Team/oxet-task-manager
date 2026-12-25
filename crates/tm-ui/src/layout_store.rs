@@ -133,6 +133,9 @@ struct LayoutFile {
     built_in: Option<String>,
     edited: bool,
     revision: u32,
+    /// Missing in files from v0.2, which kept one number for both.
+    #[serde(default)]
+    seen: Option<u32>,
     content: ContentFile,
     original: Option<ContentFile>,
 }
@@ -374,6 +377,7 @@ impl From<&Layout> for LayoutFile {
             built_in: layout.built_in.map(|which| which.id().to_string()),
             edited: layout.edited,
             revision: layout.revision,
+            seen: Some(layout.seen),
             content: (&layout.content).into(),
             original: layout.original.as_ref().map(Into::into),
         }
@@ -398,6 +402,7 @@ impl LayoutFile {
             id: file.id,
             edited: file.edited,
             revision: file.revision,
+            seen: file.seen.unwrap_or(file.revision),
             content: file.content.into_content(shared),
             original: file.original.map(|file| file.into_content(shared)),
         }
@@ -494,9 +499,11 @@ impl LayoutStore {
     }
 
     /// Write changed layouts. With `prune`, also delete the files of layouts
-    /// that no longer exist.
+    /// that no longer exist. A layout that cannot be written does not stop the
+    /// others; the first error is returned at the end.
     pub fn save(&mut self, set: &LayoutSet, prune: bool) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
+        let mut result = Ok(());
         for layout in set.layouts() {
             if !is_valid_id(&layout.id) || set.reserved_ids().contains(&layout.id) {
                 continue;
@@ -505,7 +512,10 @@ impl LayoutStore {
             if self.written.get(&layout.id) == Some(&text) && self.path(&layout.id).is_file() {
                 continue;
             }
-            write_safely(&self.path(&layout.id), &text)?;
+            if let Err(error) = write_safely(&self.path(&layout.id), &text) {
+                result = result.and(Err(error));
+                continue;
+            }
             self.known.insert(layout.id.clone());
             self.written.insert(layout.id.clone(), text);
         }
@@ -518,7 +528,9 @@ impl LayoutStore {
                 .collect();
             for id in gone {
                 match fs::remove_file(self.path(&id)) {
-                    Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                        result = result.and(Err(error));
+                    }
                     _ => {
                         self.known.remove(&id);
                         self.written.remove(&id);
@@ -526,7 +538,7 @@ impl LayoutStore {
                 }
             }
         }
-        Ok(())
+        result
     }
 
     fn path(&self, id: &str) -> PathBuf {
@@ -931,6 +943,17 @@ mod tests {
         fs::remove_file(&dir.0).unwrap();
         store.save(&set, true).unwrap();
         assert!(dir.0.join("full.json").is_file());
+    }
+
+    #[test]
+    fn one_unwritable_layout_does_not_stop_the_others() {
+        let dir = TempDir::new();
+        // A folder with the file's name cannot be replaced by a file.
+        fs::create_dir_all(dir.0.join("full.json")).unwrap();
+        let mut store = dir.store();
+        assert!(store.save(&LayoutSet::built_ins(), true).is_err());
+        assert!(dir.0.join("simple.json").is_file());
+        assert!(dir.0.join("gaming.json").is_file());
     }
 
     #[test]
