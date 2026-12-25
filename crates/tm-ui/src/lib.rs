@@ -951,6 +951,8 @@ impl UiPrefs {
                 column: column.unwrap_or(DetailsColumn::Name).part_id().to_string(),
                 descending: self.details_sort_descending,
             },
+            view_all: self.perf_view_all,
+            show_all_adapters: self.show_all_adapters,
         }
     }
 

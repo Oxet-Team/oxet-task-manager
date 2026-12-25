@@ -135,6 +135,14 @@ impl Area {
         Self::ALL.into_iter().find(|area| area.key() == key)
     }
 
+    /// The kind of device this area describes, on the Performance page.
+    pub const fn device_kind(self) -> Option<DeviceKind> {
+        match self {
+            Self::Sections(kind) | Self::Graphs(kind) | Self::Numbers(kind) => Some(kind),
+            _ => None,
+        }
+    }
+
     /// The page this area is on. Tabs and their extras are on every page.
     pub const fn page(self) -> Option<Page> {
         match self {
@@ -275,7 +283,7 @@ static CATALOG: &[PartSpec] = &[
         "Performance",
         "Live graphs of the CPU, RAM, disks, network and GPU.",
         EVERY,
-        DataNeeds::GPU,
+        DataNeeds::NONE,
     ),
     spec(
         1,

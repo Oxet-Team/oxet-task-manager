@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tm_core::{
-    Area, BuiltIn, CATALOG_REVISION, Layout, LayoutContent, LayoutSet, SavedSort, Side, TabBar,
-    TabStyle, catalog,
+    Area, BuiltIn, CATALOG_REVISION, DeviceKind, DeviceSetup, GraphSize, Layout, LayoutContent,
+    LayoutSet, ListSide, PerformanceSetup, SavedSort, Side, TabBar, TabStyle, catalog,
 };
 
 const FILE_VERSION: u32 = 1;
@@ -100,6 +100,8 @@ impl LegacyTable {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SharedSettings {
     pub details_sort: SavedSort,
+    pub view_all: bool,
+    pub show_all_adapters: bool,
 }
 
 impl Default for SharedSettings {
@@ -109,6 +111,8 @@ impl Default for SharedSettings {
                 column: "name".to_string(),
                 descending: false,
             },
+            view_all: false,
+            show_all_adapters: false,
         }
     }
 }
@@ -116,6 +120,8 @@ impl Default for SharedSettings {
 impl SharedSettings {
     fn apply_to(&self, content: &mut LayoutContent) {
         content.details_sort = self.details_sort.clone();
+        content.performance.view_all = self.view_all;
+        content.performance.show_all_adapters = self.show_all_adapters;
     }
 }
 
@@ -159,6 +165,111 @@ struct PagesFile {
     tab_side: String,
     #[serde(default)]
     tab_style: String,
+    #[serde(default)]
+    performance: Option<PerformanceFile>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct PerformanceFile {
+    list_side: String,
+    view_all: bool,
+    show_all_adapters: bool,
+    order: Vec<String>,
+    hidden: BTreeSet<String>,
+    added: BTreeSet<String>,
+    hidden_kinds: Vec<String>,
+    graph_size: BTreeMap<String, String>,
+    /// Setups of single devices, by device ID.
+    own: BTreeMap<String, DeviceFile>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct DeviceFile {
+    parts: BTreeMap<String, Vec<String>>,
+    graph_size: String,
+}
+
+fn parts_by_key(lists: &BTreeMap<Area, Vec<String>>) -> BTreeMap<String, Vec<String>> {
+    lists
+        .iter()
+        .map(|(area, parts)| (area.key().to_string(), parts.clone()))
+        .collect()
+}
+
+impl From<&PerformanceSetup> for PerformanceFile {
+    fn from(setup: &PerformanceSetup) -> Self {
+        Self {
+            list_side: setup.list_side.id().to_string(),
+            view_all: setup.view_all,
+            show_all_adapters: setup.show_all_adapters,
+            order: setup.order.clone(),
+            hidden: setup.hidden.clone(),
+            added: setup.added.clone(),
+            hidden_kinds: setup
+                .hidden_kinds
+                .iter()
+                .map(|kind| kind.id().to_string())
+                .collect(),
+            graph_size: setup
+                .graph_size
+                .iter()
+                .map(|(kind, size)| (kind.id().to_string(), size.id().to_string()))
+                .collect(),
+            own: setup
+                .own
+                .iter()
+                .map(|(id, own)| {
+                    let file = DeviceFile {
+                        parts: parts_by_key(&own.lists),
+                        graph_size: own.graph_size.id().to_string(),
+                    };
+                    (id.clone(), file)
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<PerformanceFile> for PerformanceSetup {
+    fn from(file: PerformanceFile) -> Self {
+        Self {
+            list_side: ListSide::from_id(&file.list_side).unwrap_or_default(),
+            view_all: file.view_all,
+            show_all_adapters: file.show_all_adapters,
+            order: file.order,
+            hidden: file.hidden,
+            added: file.added,
+            hidden_kinds: file
+                .hidden_kinds
+                .iter()
+                .filter_map(|id| DeviceKind::from_id(id))
+                .collect(),
+            graph_size: file
+                .graph_size
+                .iter()
+                .filter_map(|(kind, size)| {
+                    Some((DeviceKind::from_id(kind)?, GraphSize::from_id(size)?))
+                })
+                .collect(),
+            own: file
+                .own
+                .into_iter()
+                .map(|(id, own)| {
+                    let setup = DeviceSetup {
+                        lists: own
+                            .parts
+                            .into_iter()
+                            .filter_map(|(key, parts)| Some((Area::from_key(&key)?, parts)))
+                            .collect(),
+                        graph_size: GraphSize::from_id(&own.graph_size).unwrap_or_default(),
+                    };
+                    (id, setup)
+                })
+                .collect(),
+        }
+    }
 }
 
 /// Areas with a field of their own in [`ContentFile`].
@@ -197,6 +308,7 @@ impl From<&LayoutContent> for ContentFile {
                 details_sort_descending: content.details_sort.descending,
                 tab_side: content.tab_bar.side.id().to_string(),
                 tab_style: content.tab_bar.style.id().to_string(),
+                performance: Some((&content.performance).into()),
             }),
         }
     }
@@ -219,6 +331,7 @@ impl ContentFile {
             },
             details_sort: SharedSettings::default().details_sort,
             tab_bar: TabBar::default(),
+            performance: PerformanceSetup::default(),
         };
         // Lists that are missing are filled in by `LayoutSet::from_parts`.
         match self.pages {
@@ -237,6 +350,9 @@ impl ContentFile {
                     column: pages.details_sort_column,
                     descending: pages.details_sort_descending,
                 };
+                if let Some(performance) = pages.performance {
+                    content.performance = performance.into();
+                }
                 content.tab_bar = TabBar {
                     side: Side::from_id(&pages.tab_side).unwrap_or_default(),
                     style: TabStyle::from_id(&pages.tab_style).unwrap_or_default(),
@@ -458,6 +574,7 @@ fn is_valid_id(id: &str) -> bool {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
+    use tm_core::{DeviceRef, Scope};
 
     /// Unique folder that is removed when the test ends.
     struct TempDir(PathBuf);
@@ -583,6 +700,8 @@ mod tests {
                 column: "threads".to_string(),
                 descending: true,
             },
+            view_all: true,
+            show_all_adapters: true,
         };
         let loaded = dir
             .store()
@@ -598,6 +717,7 @@ mod tests {
         assert_eq!(content.width(Area::Columns, "publisher"), Some(230.0));
         assert_eq!(content.sort.column, "ram");
         assert_eq!(content.details_sort, shared.details_sort);
+        assert!(content.performance.view_all && content.performance.show_all_adapters);
         for part in catalog().iter().filter(|part| part.since == 2) {
             assert!(content.shows(part.area, part.id), "{:?}", part.id);
         }
@@ -627,6 +747,25 @@ mod tests {
             side: Side::Right,
             style: TabStyle::Text,
         });
+        let disk = DeviceRef {
+            id: "disk:A".to_string(),
+            kind: DeviceKind::Disk,
+            extra: false,
+        };
+        let usb = DeviceRef {
+            id: "disk:USB".to_string(),
+            ..disk.clone()
+        };
+        let present = [disk, usb.clone()];
+        set.move_device("disk:USB", 0, &present);
+        set.hide_device("disk:A", &present).unwrap();
+        set.hide_kind(DeviceKind::Gpu, &present).unwrap();
+        set.show_device(&usb);
+        set.set_graph_size(&Scope::Shared, DeviceKind::Cpu, GraphSize::Large);
+        let only = Scope::Device("disk:A".to_string());
+        set.hide_in(&only, Area::Numbers(DeviceKind::Disk), "model")
+            .unwrap();
+        set.set_performance(|page| page.list_side = ListSide::Bottom);
         set.move_part(Area::DetailsColumns, "path", 0);
         set.set_width(Area::DetailsColumns, "path", 400.0);
         set.set_width(Area::ServicesColumns, "name", 300.0);

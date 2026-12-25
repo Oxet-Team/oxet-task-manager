@@ -4,7 +4,10 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
-use crate::parts::{Area, BuiltIn, CATALOG_REVISION, DataNeeds, Page, PartSpec, catalog, part};
+use crate::devices::{DeviceRef, DeviceSetup, GraphSize, PerformanceSetup, Scope};
+use crate::parts::{
+    Area, BuiltIn, CATALOG_REVISION, DataNeeds, DeviceKind, Page, PartSpec, catalog, part,
+};
 
 /// Columns that tell rows apart. At least one always stays visible.
 const IDENTITY_COLUMNS: [&str; 3] = ["name", "process_name", "pid"];
@@ -126,6 +129,7 @@ pub struct LayoutContent {
     pub sort: SavedSort,
     pub details_sort: SavedSort,
     pub tab_bar: TabBar,
+    pub performance: PerformanceSetup,
 }
 
 impl LayoutContent {
@@ -165,6 +169,7 @@ impl LayoutContent {
             sort: SavedSort::natural("cpu"),
             details_sort: SavedSort::natural("name"),
             tab_bar: TabBar::default(),
+            performance: PerformanceSetup::default(),
         }
     }
 
@@ -174,6 +179,63 @@ impl LayoutContent {
 
     fn parts_mut(&mut self, area: Area) -> &mut Vec<String> {
         self.lists.entry(area).or_default()
+    }
+
+    /// Parts of an area as one device shows them.
+    pub fn parts_for(&self, area: Area, scope: &Scope) -> &[String] {
+        match scope {
+            Scope::Shared => self.parts(area),
+            Scope::Device(id) => self
+                .performance
+                .own
+                .get(id)
+                .and_then(|setup| setup.lists.get(&area))
+                .map_or_else(|| self.parts(area), Vec::as_slice),
+        }
+    }
+
+    pub fn visible_for(&self, area: Area, scope: &Scope) -> Vec<&'static PartSpec> {
+        self.parts_for(area, scope)
+            .iter()
+            .filter_map(|id| part(area, id))
+            .collect()
+    }
+
+    pub fn shows_for(&self, area: Area, id: &str, scope: &Scope) -> bool {
+        self.visible_for(area, scope)
+            .iter()
+            .any(|part| part.id == id)
+    }
+
+    pub fn graph_size(&self, kind: DeviceKind, scope: &Scope) -> GraphSize {
+        let own = match scope {
+            Scope::Shared => None,
+            Scope::Device(id) => self.performance.own.get(id),
+        };
+        own.map(|setup| setup.graph_size)
+            .or_else(|| self.performance.graph_size.get(&kind).copied())
+            .unwrap_or_default()
+    }
+
+    /// List to edit. The first change to a single device copies the shared
+    /// setup, which it no longer follows from then on.
+    fn list_mut(&mut self, area: Area, scope: &Scope) -> &mut Vec<String> {
+        let (Scope::Device(id), Some(kind)) = (scope, area.device_kind()) else {
+            return self.parts_mut(area);
+        };
+        self.separate(id, kind).lists.entry(area).or_default()
+    }
+
+    fn separate(&mut self, id: &str, kind: DeviceKind) -> &mut DeviceSetup {
+        let shared = DeviceSetup {
+            lists: kind
+                .areas()
+                .into_iter()
+                .map(|area| (area, self.parts(area).to_vec()))
+                .collect(),
+            graph_size: self.graph_size(kind, &Scope::Shared),
+        };
+        self.performance.own.entry(id.to_string()).or_insert(shared)
     }
 
     /// Width the user chose for a column, if any.
@@ -205,9 +267,16 @@ impl LayoutContent {
                 parts.extend(self.visible(area));
             }
         }
+        let gpu_page =
+            self.shows(Area::Tabs, Page::Performance.tab()) && self.performance.wants_gpu();
+        let start = if gpu_page {
+            DataNeeds::GPU
+        } else {
+            DataNeeds::NONE
+        };
         parts
             .iter()
-            .fold(DataNeeds::NONE, |needs, part| needs.union(part.needs))
+            .fold(start, |needs, part| needs.union(part.needs))
     }
 
     /// Repair content that could not be displayed safely.
@@ -220,6 +289,12 @@ impl LayoutContent {
         for area in Area::ALL {
             let mut seen = HashSet::new();
             self.parts_mut(area).retain(|id| seen.insert(id.clone()));
+        }
+        for setup in self.performance.own.values_mut() {
+            for parts in setup.lists.values_mut() {
+                let mut seen = HashSet::new();
+                parts.retain(|id| seen.insert(id.clone()));
+            }
         }
         if self.visible(Area::Tabs).is_empty() {
             self.parts_mut(Area::Tabs)
@@ -305,6 +380,7 @@ pub enum LayoutError {
     LastIdentityColumn,
     LastDetailsIdentityColumn,
     ServiceName,
+    LastDevice,
     LastLayout,
     EmptyName,
     NameTooLong,
@@ -320,6 +396,7 @@ impl fmt::Display for LayoutError {
             }
             Self::LastDetailsIdentityColumn => "Keep Name or PID, so rows can be told apart.",
             Self::ServiceName => "Keep Name, so services can be told apart.",
+            Self::LastDevice => "Keep at least one device.",
             Self::LastLayout => "Keep at least one layout.",
             Self::EmptyName => "Enter a name.",
             Self::NameTooLong => "Use 30 characters or fewer.",
@@ -472,11 +549,16 @@ impl LayoutSet {
     }
 
     pub fn hide(&mut self, area: Area, id: &str) -> Result<(), LayoutError> {
+        self.hide_in(&Scope::Shared, area, id)
+    }
+
+    /// Like [`Self::hide`], for all devices or only one.
+    pub fn hide_in(&mut self, scope: &Scope, area: Area, id: &str) -> Result<(), LayoutError> {
         let layout = self.active_mut();
-        if !layout.content.shows(area, id) {
+        if !layout.content.shows_for(area, id, scope) {
             return Ok(());
         }
-        let visible = layout.content.visible(area);
+        let visible = layout.content.visible_for(area, scope);
         if area == Area::Tabs && visible.len() == 1 {
             return Err(LayoutError::LastTab);
         }
@@ -493,7 +575,10 @@ impl LayoutSet {
                 _ => LayoutError::LastIdentityColumn,
             });
         }
-        layout.content.parts_mut(area).retain(|shown| shown != id);
+        layout
+            .content
+            .list_mut(area, scope)
+            .retain(|shown| shown != id);
         layout.content.repair_sort();
         layout.edited = true;
         Ok(())
@@ -501,24 +586,34 @@ impl LayoutSet {
 
     /// Add a part to the end of its area.
     pub fn show(&mut self, area: Area, id: &str) {
+        self.show_in(&Scope::Shared, area, id);
+    }
+
+    /// Like [`Self::show`], for all devices or only one.
+    pub fn show_in(&mut self, scope: &Scope, area: Area, id: &str) {
         let layout = self.active_mut();
-        if part(area, id).is_none() || layout.content.shows(area, id) {
+        if part(area, id).is_none() || layout.content.shows_for(area, id, scope) {
             return;
         }
-        layout.content.parts_mut(area).push(id.to_string());
+        layout.content.list_mut(area, scope).push(id.to_string());
         layout.edited = true;
     }
 
     /// Move a part to a position counted among the visible parts. Unknown
     /// parts keep their place after the part before them.
     pub fn move_part(&mut self, area: Area, id: &str, to_visible_index: usize) {
+        self.move_part_in(&Scope::Shared, area, id, to_visible_index);
+    }
+
+    /// Like [`Self::move_part`], for all devices or only one.
+    pub fn move_part_in(&mut self, scope: &Scope, area: Area, id: &str, to_visible_index: usize) {
         let layout = self.active_mut();
         // The extras around the tabs each have a fixed place.
-        if area == Area::Bar || !layout.content.shows(area, id) {
+        if area == Area::Bar || !layout.content.shows_for(area, id, scope) {
             return;
         }
-        let before = layout.content.parts(area).to_vec();
-        let ids = layout.content.parts_mut(area);
+        let before = layout.content.parts_for(area, scope).to_vec();
+        let mut ids = before.clone();
         ids.retain(|shown| shown != id);
         let known: Vec<usize> = ids
             .iter()
@@ -531,9 +626,73 @@ impl LayoutSet {
             None => ids.len(),
         };
         ids.insert(index, id.to_string());
-        if *ids != before {
+        if ids != before {
+            *layout.content.list_mut(area, scope) = ids;
             layout.edited = true;
         }
+    }
+
+    pub fn hide_device(&mut self, id: &str, present: &[DeviceRef]) -> Result<(), LayoutError> {
+        self.edit_devices(|setup| setup.hide(id, present))
+    }
+
+    /// Hide every device of a kind, including ones added later.
+    pub fn hide_kind(
+        &mut self,
+        kind: DeviceKind,
+        present: &[DeviceRef],
+    ) -> Result<(), LayoutError> {
+        self.edit_devices(|setup| setup.hide_kind(kind, present))
+    }
+
+    fn edit_devices(
+        &mut self,
+        change: impl FnOnce(&mut PerformanceSetup) -> bool,
+    ) -> Result<(), LayoutError> {
+        let layout = self.active_mut();
+        let before = layout.content.performance.clone();
+        if !change(&mut layout.content.performance) {
+            return Err(LayoutError::LastDevice);
+        }
+        layout.edited |= layout.content.performance != before;
+        Ok(())
+    }
+
+    pub fn show_device(&mut self, device: &DeviceRef) {
+        let layout = self.active_mut();
+        layout.content.performance.show(device);
+        layout.edited = true;
+    }
+
+    pub fn show_kind(&mut self, kind: DeviceKind) {
+        let layout = self.active_mut();
+        layout.content.performance.show_kind(kind);
+        layout.edited = true;
+    }
+
+    pub fn move_device(&mut self, id: &str, to: usize, present: &[DeviceRef]) {
+        let layout = self.active_mut();
+        layout.content.performance.move_to(id, to, present);
+    }
+
+    pub fn set_graph_size(&mut self, scope: &Scope, kind: DeviceKind, size: GraphSize) {
+        let content = &mut self.active_mut().content;
+        match scope {
+            Scope::Shared => {
+                content.performance.graph_size.insert(kind, size);
+            }
+            Scope::Device(id) => content.separate(id, kind).graph_size = size,
+        }
+    }
+
+    /// Let a device follow the others of its kind again.
+    pub fn use_shared_setup(&mut self, id: &str) {
+        self.active_mut().content.performance.own.remove(id);
+    }
+
+    /// Change where the device list is and what the page shows at once.
+    pub fn set_performance(&mut self, change: impl FnOnce(&mut PerformanceSetup)) {
+        change(&mut self.active_mut().content.performance);
     }
 
     pub fn set_width(&mut self, area: Area, column: &str, width: f32) {
@@ -657,6 +816,7 @@ impl LayoutSet {
                 sort: layout.content.sort.clone(),
                 details_sort: layout.content.details_sort.clone(),
                 tab_bar: layout.content.tab_bar,
+                performance: std::mem::take(&mut layout.content.performance),
                 ..current
             };
             layout.content.repair_sort();
@@ -1107,6 +1267,99 @@ mod tests {
         assert_eq!(set, before);
         set.hide(Area::Bar, "hints").unwrap();
         assert_eq!(set.active().content.parts(Area::Bar), ["logo", "label"]);
+    }
+
+    fn only(id: &str) -> Scope {
+        Scope::Device(id.to_string())
+    }
+
+    #[test]
+    fn only_this_disk_copies_the_shared_setup_once() {
+        let area = Area::Numbers(DeviceKind::Disk);
+        let (a, b) = (only("disk:A"), only("disk:B"));
+        let mut set = LayoutSet::built_ins();
+        set.hide(area, "type").unwrap();
+        set.hide_in(&a, area, "model").unwrap();
+        let content = &set.active().content;
+        // A keeps what was hidden for all, and hides one more.
+        assert!(!content.shows_for(area, "type", &a));
+        assert!(!content.shows_for(area, "model", &a));
+        assert!(content.shows_for(area, "model", &b));
+        assert!(content.shows(area, "model"));
+
+        // From now on the shared setup passes A by.
+        set.hide(area, "capacity").unwrap();
+        set.set_graph_size(&Scope::Shared, DeviceKind::Disk, GraphSize::Large);
+        let content = &set.active().content;
+        assert!(content.shows_for(area, "capacity", &a));
+        assert!(!content.shows_for(area, "capacity", &b));
+        assert_eq!(content.graph_size(DeviceKind::Disk, &a), GraphSize::Medium);
+        assert_eq!(content.graph_size(DeviceKind::Disk, &b), GraphSize::Large);
+
+        set.use_shared_setup("disk:A");
+        let content = &set.active().content;
+        assert!(!content.shows_for(area, "capacity", &a));
+        assert!(content.shows_for(area, "model", &a));
+    }
+
+    #[test]
+    fn moving_and_adding_work_for_one_device() {
+        let area = Area::Sections(DeviceKind::Gpu);
+        let gpu = only("gpu:G");
+        let mut set = LayoutSet::built_ins();
+        set.move_part_in(&gpu, area, "numbers", 0);
+        set.hide_in(&gpu, area, "heading").unwrap();
+        set.show_in(&gpu, area, "heading");
+        assert_eq!(
+            set.active().content.parts_for(area, &gpu),
+            ["numbers", "main_graph", "extra_graphs", "heading"]
+        );
+        assert_eq!(set.active().content.parts(area)[0], "heading");
+    }
+
+    #[test]
+    fn device_changes_can_be_undone_and_reset() {
+        let present = [
+            DeviceRef {
+                id: "cpu".to_string(),
+                kind: DeviceKind::Cpu,
+                extra: false,
+            },
+            DeviceRef {
+                id: "disk:A".to_string(),
+                kind: DeviceKind::Disk,
+                extra: false,
+            },
+        ];
+        let mut set = LayoutSet::built_ins();
+        let mut history = EditHistory::default();
+        history.record(&set);
+        set.hide_in(&only("disk:A"), Area::Numbers(DeviceKind::Disk), "read")
+            .unwrap();
+        history.record(&set);
+        set.hide_device("disk:A", &present).unwrap();
+        assert_eq!(
+            set.hide_device("cpu", &present),
+            Err(LayoutError::LastDevice)
+        );
+        assert!(set.active().edited);
+        history.undo(&mut set);
+        assert_eq!(set.active().content.performance.arrange(&present).len(), 2);
+        assert_eq!(set.active().content.performance.own.len(), 1);
+        history.undo(&mut set);
+        assert!(set.active().content.performance.own.is_empty());
+        set.hide_kind(DeviceKind::Disk, &present).unwrap();
+        set.reset_active();
+        assert_eq!(set.active().content, LayoutContent::built_in(BuiltIn::Full));
+    }
+
+    #[test]
+    fn hiding_every_gpu_stops_its_counters() {
+        let mut set = LayoutSet::built_ins();
+        set.hide(Area::Columns, "gpu").unwrap();
+        assert!(set.active().content.needs().contains(DataNeeds::GPU));
+        set.hide_kind(DeviceKind::Gpu, &[]).unwrap();
+        assert!(!set.active().content.needs().contains(DataNeeds::GPU));
     }
 
     #[test]
