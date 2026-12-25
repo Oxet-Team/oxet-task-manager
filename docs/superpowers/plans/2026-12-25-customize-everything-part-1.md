@@ -126,6 +126,7 @@ Part 2 (own commands and AI tools) gets its own plan after this one, because it 
 ### Task 8: Check, measure and review
 
 - [x] Run everything under "Done when" in the spec that belongs to this part, by mouse and keyboard, at 840 by 580 and full size, in both themes.
+  - [ ] Still to do: try it as administrator, and run the installer over v0.2.0.
 - [x] Measure Full, Simple and Gaming against v0.2.0 and record it in `docs/measurements/customize-everything.md`.
 - [x] Update the README.
 - [x] One independent review of the whole branch, then one fix pass.
