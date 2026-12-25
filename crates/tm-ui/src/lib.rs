@@ -1,11 +1,13 @@
 //! GPUI presentation layer for Oxet Task Manager.
 
+mod app_logo;
 mod customize;
 mod data_table;
 mod details_page;
 mod hidden_parts;
 mod layout_store;
 mod layout_switcher;
+mod logo;
 mod network_switch;
 mod performance_page;
 mod process_parts;
@@ -13,6 +15,7 @@ mod process_table;
 mod reveal;
 mod search_box;
 mod services_page;
+mod shortcuts;
 mod tab_bar;
 mod theme;
 mod toolbar;
@@ -25,6 +28,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
+use app_logo::AppLogo;
 use customize::{
     CommandGate, CustomizeState, GateError, PartMenu, QuickUndo, Spots, Zone, customize_bar,
     customize_popups, header_add_chip,
@@ -56,6 +60,8 @@ use reveal::PartScrolls;
 use search_box::{SearchField, search_keeps_focus};
 use serde::{Deserialize, Serialize};
 use services_page::services_view;
+#[cfg(windows)]
+pub use shortcuts::create_desktop_shortcut;
 use tab_bar::{BarShape, bar_menu, render_tab_bar};
 use theme::{rgb, rgba, set_light_theme};
 use tm_core::{
@@ -1063,6 +1069,7 @@ struct SpikeApp {
     services_h_scroll: ScrollHandle,
     part_scrolls: PartScrolls,
     spots: Spots,
+    logo: Option<AppLogo>,
     /// Toolbar buttons show only their icon.
     icon_toolbar: bool,
     resizing: Option<ResizeDrag>,
@@ -1262,6 +1269,7 @@ impl SpikeApp {
             services_h_scroll: ScrollHandle::new(),
             part_scrolls: PartScrolls::default(),
             spots: Spots::default(),
+            logo: None,
             icon_toolbar: false,
             resizing: None,
             icons: HashMap::new(),
@@ -2473,6 +2481,7 @@ impl Render for SpikeApp {
             ),
         };
         set_light_theme(light);
+        self.update_logo(window, cx);
         let viewport = window.viewport_size();
         let window_width = viewport.width.as_f32();
         let shape = BarShape::new(self.tab_bar(), window_width);

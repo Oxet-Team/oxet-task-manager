@@ -192,19 +192,11 @@ fn bar_part(
     }
 }
 
-fn logo(shape: BarShape) -> AnyElement {
+fn logo(app: &SpikeApp, shape: BarShape) -> AnyElement {
     let badge = div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .w(px(32.0))
-        .h(px(30.0))
-        .bg(rgb(0x2563eb))
-        .text_color(rgb(0xffffff))
-        .font_weight(gpui::FontWeight::BOLD)
-        .text_lg()
-        .child("O");
+        .children(app.logo_image())
+        .size(px(32.0))
+        .flex_shrink_0();
     if !shape.text {
         return div()
             .flex()
@@ -249,7 +241,7 @@ fn extra(
     let spec = part(Area::Bar, id)?;
     let small_text = || div().px(px(8.0)).text_xs().text_color(rgb(DIM));
     let body = match id {
-        "logo" => logo(shape),
+        "logo" => logo(app, shape),
         "label" => small_text().child("MONITOR").into_any_element(),
         _ => small_text()
             .child(shortcut_hints(content))

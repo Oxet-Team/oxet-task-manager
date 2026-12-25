@@ -38,6 +38,8 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=admin
+; The personal shortcuts Oxet makes are removed for the user who uninstalls.
+UsedUserAreasWarning=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=no
@@ -61,11 +63,21 @@ Source: "..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
+
+[InstallDelete]
+; Earlier versions made a shared desktop icon, which cannot follow the accent
+; color of each user.
+Type: files; Name: "{autodesktop}\{#AppName}.lnk"
+
+[UninstallDelete]
+Type: files; Name: "{userprograms}\{#AppName}.lnk"
+Type: files; Name: "{userdesktop}\{#AppName}.lnk"
+Type: files; Name: "{localappdata}\Oxet\Task Manager\logo-*.ico"
 
 [Run]
 Filename: "{app}\{#HelperExeName}"; Parameters: "--install"; StatusMsg: "Setting up the network helper..."; Flags: runhidden waituntilterminated; Tasks: networkhelper
 Filename: "{app}\{#HelperExeName}"; Parameters: "--uninstall"; Flags: runhidden waituntilterminated; Tasks: not networkhelper
+Filename: "{app}\{#AppExeName}"; Parameters: "--desktop-shortcut"; Flags: runasoriginaluser; Tasks: desktopicon
 Filename: "{app}\{#AppExeName}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]

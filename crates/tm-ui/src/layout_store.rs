@@ -547,11 +547,11 @@ impl LayoutStore {
 }
 
 /// Replace a file so that an interruption leaves the previous version whole.
-pub(crate) fn write_safely(path: &Path, text: &str) -> io::Result<()> {
+pub(crate) fn write_safely(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(".tmp");
     let mut file = fs::File::create(&temporary)?;
-    file.write_all(text.as_bytes())?;
+    file.write_all(contents.as_ref())?;
     file.sync_all()?;
     drop(file);
     fs::rename(&temporary, path)
