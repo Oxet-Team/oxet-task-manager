@@ -19,7 +19,9 @@ pub use format::{
     format_percent_header,
 };
 pub use group::{ProcessCategory, ProcessGroup, build_process_groups};
-pub use layout::{EditHistory, Layout, LayoutContent, LayoutError, LayoutSet, SavedSort};
+pub use layout::{
+    EditHistory, Layout, LayoutContent, LayoutError, LayoutSet, SavedSort, Side, TabBar, TabStyle,
+};
 pub use model::{
     CpuDeviceSnapshot, CpuTimes, DevicesSnapshot, DiskDeviceSnapshot, GpuDeviceSnapshot,
     IntegrationStatus, NetworkAccess, NetworkDeviceSnapshot, ProcessDetails, ProcessKey,

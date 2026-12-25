@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tm_core::{
-    Area, BuiltIn, CATALOG_REVISION, Layout, LayoutContent, LayoutSet, SavedSort, catalog,
+    Area, BuiltIn, CATALOG_REVISION, Layout, LayoutContent, LayoutSet, SavedSort, Side, TabBar,
+    TabStyle, catalog,
 };
 
 const FILE_VERSION: u32 = 1;
@@ -154,6 +155,10 @@ struct PagesFile {
     widths: BTreeMap<String, BTreeMap<String, f32>>,
     details_sort_column: String,
     details_sort_descending: bool,
+    #[serde(default)]
+    tab_side: String,
+    #[serde(default)]
+    tab_style: String,
 }
 
 /// Areas with a field of their own in [`ContentFile`].
@@ -190,6 +195,8 @@ impl From<&LayoutContent> for ContentFile {
                     .collect(),
                 details_sort_column: content.details_sort.column.clone(),
                 details_sort_descending: content.details_sort.descending,
+                tab_side: content.tab_bar.side.id().to_string(),
+                tab_style: content.tab_bar.style.id().to_string(),
             }),
         }
     }
@@ -211,6 +218,7 @@ impl ContentFile {
                 descending: self.sort_descending,
             },
             details_sort: SharedSettings::default().details_sort,
+            tab_bar: TabBar::default(),
         };
         // Lists that are missing are filled in by `LayoutSet::from_parts`.
         match self.pages {
@@ -228,6 +236,10 @@ impl ContentFile {
                 content.details_sort = SavedSort {
                     column: pages.details_sort_column,
                     descending: pages.details_sort_descending,
+                };
+                content.tab_bar = TabBar {
+                    side: Side::from_id(&pages.tab_side).unwrap_or_default(),
+                    style: TabStyle::from_id(&pages.tab_style).unwrap_or_default(),
                 };
             }
             None => shared.apply_to(&mut content),
@@ -611,6 +623,10 @@ mod tests {
         {
             set.hide(part.area, part.id).unwrap();
         }
+        set.set_tab_bar(TabBar {
+            side: Side::Right,
+            style: TabStyle::Text,
+        });
         set.move_part(Area::DetailsColumns, "path", 0);
         set.set_width(Area::DetailsColumns, "path", 400.0);
         set.set_width(Area::ServicesColumns, "name", 300.0);

@@ -9,6 +9,7 @@ mod process_parts;
 mod process_table;
 mod search_box;
 mod services_page;
+mod tab_bar;
 mod theme;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -20,8 +21,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use customize::{
-    CommandGate, CustomizeState, Flow, GateError, PartMenu, QuickUndo, customize_bar,
-    customize_popups, editable, page_shield, with_part_menu,
+    CommandGate, CustomizeState, GateError, PartMenu, QuickUndo, customize_bar, customize_popups,
+    page_shield,
 };
 use details_page::details_view;
 use flume::{Receiver, Sender};
@@ -36,24 +37,23 @@ use gpui::{
 use gpui_platform::application;
 use layout_store::{LayoutStore, LegacyTable, SharedSettings, SwitcherPosition, write_safely};
 use layout_switcher::{
-    SwitcherMenu, layouts_settings, page_title, render_switcher_menu, reset_dialog,
-    sidebar_switcher, switcher_tabs, title_switcher,
+    SwitcherMenu, layouts_settings, page_title, render_switcher_menu, reset_dialog, switcher_tabs,
+    title_switcher,
 };
-use process_parts::{
-    render_menu, render_toolbar, shortcut_hints, shortcut_view, tab_view, view_after_layout_change,
-};
+use process_parts::{render_menu, render_toolbar, shortcut_view, view_after_layout_change};
 use process_table::{
     CellContext, ResizeDrag, column_widths, lead_column, process_sort, render_cell, render_header,
 };
 use search_box::{SearchField, search_keeps_focus};
 use serde::{Deserialize, Serialize};
 use services_page::services_view;
+use tab_bar::{BarShape, bar_menu, render_tab_bar};
 use theme::{rgb, rgba, set_light_theme};
 use tm_core::{
-    ActionResult, AppCommand, Area, DataNeeds, DiskDeviceSnapshot, EndPrompt, GpuDeviceSnapshot,
+    ActionResult, AppCommand, DataNeeds, DiskDeviceSnapshot, EndPrompt, GpuDeviceSnapshot,
     LayoutSet, NetworkAccess, NetworkDeviceSnapshot, Page, ProcessCategory, ProcessKey,
-    ProcessSnapshot, ProcessTarget, SavedSort, ServiceAction, ServiceSnapshot, Snapshot,
-    SystemSnapshot, TaskManagerIntegration, build_process_groups, end_task_prompt,
+    ProcessSnapshot, ProcessTarget, SavedSort, ServiceAction, ServiceSnapshot, Side, Snapshot,
+    SystemSnapshot, TabBar, TaskManagerIntegration, build_process_groups, end_task_prompt,
     filter_processes, format_bytes, format_disk_rate, format_gpu_percent, format_network_rate,
     format_percent, format_percent_header, process_tree,
 };
@@ -75,8 +75,6 @@ const DETAILS_DIALOG_W: f32 = 620.0;
 const DETAILS_DIALOG_H: f32 = 552.0;
 const NOTICE_DURATION: Duration = Duration::from_secs(4);
 const HISTORY_LEN: usize = 60;
-const SIDEBAR_WIDTH: f32 = 196.0;
-const SIDEBAR_COMPACT_WIDTH: f32 = 58.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -1073,6 +1071,10 @@ struct SpikeApp {
     /// Set while Customize mode is on.
     customize: Option<CustomizeState>,
     part_menu: Option<PartMenu>,
+    /// Where the tab bar's own menu is open.
+    bar_menu: Option<gpui::Point<Pixels>>,
+    /// How the tabs were last drawn.
+    bar_shape: BarShape,
     /// Layouts from before a quick hide, while its notice is showing.
     notice_undo: Option<QuickUndo>,
 }
@@ -1259,6 +1261,8 @@ impl SpikeApp {
             switcher_menu: None,
             customize: None,
             part_menu: None,
+            bar_menu: None,
+            bar_shape: BarShape::new(TabBar::default(), 0.0),
             notice_undo: None,
         }
     }
@@ -2265,9 +2269,10 @@ impl SpikeApp {
             self.handle_customize_key(event, cx);
             return;
         }
-        if self.part_menu.is_some() {
+        if self.part_menu.is_some() || self.bar_menu.is_some() {
             if key == "escape" {
                 self.part_menu = None;
+                self.bar_menu = None;
                 cx.notify();
             }
             return;
@@ -2486,13 +2491,12 @@ impl Render for SpikeApp {
         };
         set_light_theme(light);
         let viewport = window.viewport_size();
-        let compact = viewport.width.as_f32() < 1120.0;
-        let sidebar_width = if compact {
-            SIDEBAR_COMPACT_WIDTH
-        } else {
-            SIDEBAR_WIDTH
-        };
-        let available = (viewport.width.as_f32() - sidebar_width - 32.0).max(320.0);
+        let window_width = viewport.width.as_f32();
+        let shape = BarShape::new(self.tab_bar(), window_width);
+        self.bar_shape = shape;
+        let page_width = shape.page_width(window_width);
+        let compact = shape.small_page(window_width);
+        let available = (page_width - 32.0).max(320.0);
         let widths = column_widths(&self.layouts.active().content, available);
         let table_width = widths
             .iter()
@@ -2516,11 +2520,11 @@ impl Render for SpikeApp {
 
         // One row needs room for the title, search, and every button.
         let one_row = if self.switcher == SwitcherPosition::Title {
-            1500.0
+            1304.0
         } else {
-            1320.0
+            1124.0
         };
-        let toolbar = render_toolbar(self, viewport.width.as_f32() < one_row, cx);
+        let toolbar = render_toolbar(self, page_width < one_row, cx);
 
         let mut table_inner = div()
             .flex()
@@ -2675,7 +2679,7 @@ impl Render for SpikeApp {
                     .child(table_inner),
             );
 
-        let sidebar = render_sidebar(self, compact, cx);
+        let tab_bar = render_tab_bar(self, shape, cx);
         let system_snapshot = self
             .snapshot
             .as_ref()
@@ -2733,29 +2737,33 @@ impl Render for SpikeApp {
             }))
             .capture_any_mouse_up(cx.listener(|this, _, _, cx| {
                 this.finish_resize(cx);
-            }))
-            .child(sidebar)
+            }));
+        let page = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .children(switcher_tabs(self, cx))
+            .children(customize_bar(self, cx))
             .child(
                 div()
+                    .relative()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_w(px(0.0))
                     .min_h(px(0.0))
-                    .children(switcher_tabs(self, cx))
-                    .children(customize_bar(self, cx))
-                    .child(
-                        div()
-                            .relative()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .min_h(px(0.0))
-                            .child(main_panel)
-                            .children(page_shield(self)),
-                    ),
+                    .child(main_panel)
+                    .children(page_shield(self)),
             );
+        root = match shape.side {
+            Side::Left => root.flex_row().child(tab_bar).child(page),
+            Side::Right => root.flex_row().child(page).child(tab_bar),
+            Side::Top => root.flex_col().child(tab_bar).child(page),
+            Side::Bottom => root.flex_col().child(page).child(tab_bar),
+        };
+        let (inset_right, inset_bottom) = shape.corner_inset();
 
         if let Some((ok, notice)) = self.notice.clone() {
             let can_undo = self
@@ -2766,8 +2774,8 @@ impl Render for SpikeApp {
                 div()
                     .id("spike-notice")
                     .absolute()
-                    .right(px(16.0))
-                    .bottom(px(16.0))
+                    .right(px(16.0 + inset_right))
+                    .bottom(px(16.0 + inset_bottom))
                     .max_w(px(440.0))
                     .occlude()
                     .px_4()
@@ -2825,6 +2833,7 @@ impl Render for SpikeApp {
 
         root = root
             .children(render_switcher_menu(self, viewport, cx))
+            .children(bar_menu(self, viewport, cx))
             .children(customize_popups(self, viewport, cx));
 
         match modal_state {
@@ -3483,172 +3492,6 @@ impl Render for SpikeApp {
 
         root
     }
-}
-
-fn render_sidebar(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> AnyElement {
-    let view = app.view;
-    let content = &app.layouts.active().content;
-    let width = if compact {
-        SIDEBAR_COMPACT_WIDTH
-    } else {
-        SIDEBAR_WIDTH
-    };
-    let mut sidebar = div()
-        .id("tm-sidebar")
-        .flex()
-        .flex_col()
-        .h_full()
-        .w(px(width))
-        .flex_shrink_0()
-        .bg(rgb(0x171717))
-        .border_r_1()
-        .border_color(rgb(0x343434))
-        .py(px(14.0))
-        .px(px(if compact { 6.0 } else { 12.0 }))
-        .gap_2();
-
-    let badge = div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .w(px(32.0))
-        .h(px(30.0))
-        .bg(rgb(0x2563eb))
-        .text_color(rgb(0xffffff))
-        .font_weight(gpui::FontWeight::BOLD)
-        .text_lg()
-        .child("O");
-    if compact {
-        sidebar = sidebar.child(div().flex().justify_center().mb_2().child(badge));
-    } else {
-        sidebar = sidebar.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .h(px(48.0))
-                .px(px(6.0))
-                .mb_2()
-                .child(badge)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT))
-                                .child("Oxet"),
-                        )
-                        .child(div().text_xs().text_color(rgb(DIM)).child("Task Manager")),
-                ),
-        );
-    }
-
-    if !compact {
-        sidebar = sidebar.child(
-            div()
-                .px(px(8.0))
-                .pt(px(6.0))
-                .pb(px(2.0))
-                .text_xs()
-                .text_color(rgb(DIM))
-                .child("MONITOR"),
-        );
-    }
-
-    let switcher = sidebar_switcher(app, compact, cx);
-    let nav_item = |id: &'static str,
-                    glyph: &'static str,
-                    label: &'static str,
-                    target: View,
-                    active: bool|
-     -> AnyElement {
-        let mut item = div()
-            .id(id)
-            .relative()
-            .flex()
-            .flex_row()
-            .items_center()
-            .h(px(38.0))
-            .w_full()
-            .cursor_pointer()
-            .aria_label(label)
-            .bg(rgb(if active { 0x223247 } else { 0x171717 }))
-            .text_color(rgb(if active { 0xdbeafe } else { MUTED }))
-            .hover(|s| s.bg(rgb(0x222222)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| this.set_view(target, window, cx)),
-            );
-        if compact {
-            item = item.justify_center();
-        } else {
-            item = item.gap_3().px(px(10.0));
-        }
-        item = item.child(
-            div()
-                .font_family("Segoe Fluent Icons")
-                .text_lg()
-                .child(glyph.to_string()),
-        );
-        if !compact {
-            item = item.child(div().child(label.to_string()));
-        }
-        item.into_any_element()
-    };
-
-    let mut tabs = Vec::new();
-    for tab in content.visible(Area::Tabs) {
-        let Some(target) = tab_view(tab.id) else {
-            continue;
-        };
-        let (id, glyph) = match target {
-            View::Processes => ("tm-nav-processes", "\u{E8FD}"),
-            View::Performance => ("tm-nav-performance", "\u{E9D2}"),
-            View::Details => ("tm-nav-details", "\u{E8A5}"),
-            View::Services => ("tm-nav-services", "\u{E90F}"),
-            View::Settings => continue,
-        };
-        tabs.push((tab, nav_item(id, glyph, tab.label, target, view == target)));
-    }
-    let settings_item = nav_item(
-        "tm-nav-settings",
-        "\u{E713}",
-        "Settings",
-        View::Settings,
-        view == View::Settings,
-    );
-    for (tab, item) in tabs {
-        sidebar = sidebar.child(if app.customizing() {
-            let flow = if compact {
-                Flow::IconColumn
-            } else {
-                Flow::Column
-            };
-            editable(app, tab, flow, item, cx).into_any_element()
-        } else {
-            with_part_menu(Area::Tabs, tab.id, div().child(item), cx).into_any_element()
-        });
-    }
-    sidebar = sidebar.child(div().flex_1());
-    if !compact {
-        sidebar = sidebar.child(
-            div()
-                .px(px(8.0))
-                .pb(px(6.0))
-                .text_xs()
-                .text_color(rgb(DIM))
-                .child(shortcut_hints(content)),
-        );
-    }
-    sidebar = sidebar
-        .child(div().h(px(1.0)).w_full().bg(rgb(0x2a2a2a)).mb_1())
-        .children(switcher)
-        .child(settings_item);
-    sidebar.into_any_element()
 }
 
 fn flat_button(
@@ -6092,7 +5935,7 @@ mod tests {
     fn details_columns_match_the_parts_catalog() {
         let parts: Vec<_> = tm_core::catalog()
             .iter()
-            .filter(|part| part.area == Area::DetailsColumns)
+            .filter(|part| part.area == tm_core::Area::DetailsColumns)
             .collect();
         assert_eq!(parts.len(), DetailsColumn::ALL.len());
         for (part, column) in parts.into_iter().zip(DetailsColumn::ALL) {

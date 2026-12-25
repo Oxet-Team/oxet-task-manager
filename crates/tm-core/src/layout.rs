@@ -31,6 +31,88 @@ impl SavedSort {
     }
 }
 
+/// Edge of the window the tabs are on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Side {
+    #[default]
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl Side {
+    pub const ALL: [Self; 4] = [Self::Left, Self::Right, Self::Top, Self::Bottom];
+
+    /// Name used in layout files.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Top => "top",
+            Self::Bottom => "bottom",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Left",
+            Self::Right => "Right",
+            Self::Top => "Top",
+            Self::Bottom => "Bottom",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|side| side.id() == id)
+    }
+
+    /// Tabs stacked above each other, as in a sidebar.
+    pub const fn is_vertical(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TabStyle {
+    #[default]
+    IconsAndText,
+    Icons,
+    Text,
+}
+
+impl TabStyle {
+    pub const ALL: [Self; 3] = [Self::IconsAndText, Self::Icons, Self::Text];
+
+    /// Name used in layout files.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::IconsAndText => "icons_and_text",
+            Self::Icons => "icons",
+            Self::Text => "text",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::IconsAndText => "Icons and text",
+            Self::Icons => "Icons only",
+            Self::Text => "Text only",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|style| style.id() == id)
+    }
+}
+
+/// Where the tabs are and how they look.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TabBar {
+    pub side: Side,
+    pub style: TabStyle,
+}
+
 /// What a layout shows. Part lists may hold IDs this version does not know;
 /// they are ignored for display and kept for newer versions.
 #[derive(Debug, Clone, PartialEq)]
@@ -43,6 +125,7 @@ pub struct LayoutContent {
     pub name_auto_grow: bool,
     pub sort: SavedSort,
     pub details_sort: SavedSort,
+    pub tab_bar: TabBar,
 }
 
 impl LayoutContent {
@@ -81,6 +164,7 @@ impl LayoutContent {
             name_auto_grow: true,
             sort: SavedSort::natural("cpu"),
             details_sort: SavedSort::natural("name"),
+            tab_bar: TabBar::default(),
         }
     }
 
@@ -429,7 +513,8 @@ impl LayoutSet {
     /// parts keep their place after the part before them.
     pub fn move_part(&mut self, area: Area, id: &str, to_visible_index: usize) {
         let layout = self.active_mut();
-        if !layout.content.shows(area, id) {
+        // The extras around the tabs each have a fixed place.
+        if area == Area::Bar || !layout.content.shows(area, id) {
             return;
         }
         let before = layout.content.parts(area).to_vec();
@@ -470,6 +555,10 @@ impl LayoutSet {
 
     pub fn set_details_sort(&mut self, sort: SavedSort) {
         self.active_mut().content.details_sort = sort;
+    }
+
+    pub fn set_tab_bar(&mut self, tab_bar: TabBar) {
+        self.active_mut().content.tab_bar = tab_bar;
     }
 
     /// Change settings that used to be shared by every layout.
@@ -567,6 +656,7 @@ impl LayoutSet {
                 name_auto_grow: layout.content.name_auto_grow,
                 sort: layout.content.sort.clone(),
                 details_sort: layout.content.details_sort.clone(),
+                tab_bar: layout.content.tab_bar,
                 ..current
             };
             layout.content.repair_sort();
@@ -1007,6 +1097,38 @@ mod tests {
         set.reset_active();
         assert!(!set.active().edited);
         assert!(set.active().content.widths.is_empty());
+    }
+
+    #[test]
+    fn extras_around_the_tabs_are_hidden_but_not_moved() {
+        let mut set = LayoutSet::built_ins();
+        let before = set.clone();
+        set.move_part(Area::Bar, "hints", 0);
+        assert_eq!(set, before);
+        set.hide(Area::Bar, "hints").unwrap();
+        assert_eq!(set.active().content.parts(Area::Bar), ["logo", "label"]);
+    }
+
+    #[test]
+    fn the_tab_bar_belongs_to_the_layout() {
+        let bottom = TabBar {
+            side: Side::Bottom,
+            style: TabStyle::Icons,
+        };
+        let mut set = LayoutSet::built_ins();
+        set.set_tab_bar(bottom);
+        assert_eq!(by_id(&set, "simple").content.tab_bar, TabBar::default());
+        // An update must not move the tabs back.
+        set.apply_update(catalog(), NEXT);
+        assert_eq!(set.active().content.tab_bar, bottom);
+        set.reset_active();
+        assert_eq!(set.active().content.tab_bar, TabBar::default());
+        for side in Side::ALL {
+            assert_eq!(Side::from_id(side.id()), Some(side));
+        }
+        for style in TabStyle::ALL {
+            assert_eq!(TabStyle::from_id(style.id()), Some(style));
+        }
     }
 
     #[test]

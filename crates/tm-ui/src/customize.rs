@@ -10,11 +10,12 @@ use gpui::{
     Styled, Window, div, point, px,
 };
 use tm_core::{
-    AppCommand, Area, EditHistory, LayoutContent, LayoutError, LayoutSet, Page, PartSpec, catalog,
-    part,
+    AppCommand, Area, EditHistory, LayoutContent, LayoutError, LayoutSet, Page, PartSpec, Side,
+    TabBar, TabStyle, catalog, part,
 };
 
 use crate::search_box::SearchField;
+use crate::tab_bar::{BarShape, next_of};
 use crate::theme::rgb;
 use crate::{DIM, MUTED, ModalState, SpikeApp, TEXT, View, accent_button, flat_action_button};
 
@@ -113,7 +114,7 @@ impl NameEdit {
 /// Areas that can be edited on a page, in the order Tab visits them, with the
 /// heading each has under + Add.
 fn page_areas(page: Option<Page>) -> Vec<(&'static str, Area)> {
-    let mut areas = vec![("Tabs", Area::Tabs)];
+    let mut areas = vec![("Tabs", Area::Tabs), ("Tab bar", Area::Bar)];
     areas.extend_from_slice(match page {
         Some(Page::Processes) => &[
             ("Toolbar", Area::Toolbar),
@@ -144,13 +145,13 @@ fn page_menu(page: Option<Page>) -> Option<Area> {
 }
 
 /// Hidden parts of the open page, grouped for the + Add panel. Empty groups
-/// are left out, and tabs come last.
+/// are left out, and the tabs and their extras come last.
 fn addable_parts(
     content: &LayoutContent,
     page: Option<Page>,
 ) -> Vec<(&'static str, Vec<&'static PartSpec>)> {
     let mut areas = page_areas(page);
-    areas.rotate_left(1);
+    areas.rotate_left(2);
     areas
         .into_iter()
         .map(|(title, area)| {
@@ -169,6 +170,8 @@ fn addable_parts(
 enum Focus {
     Name,
     Add,
+    Side,
+    Style,
     Undo,
     Reset,
     Delete,
@@ -222,7 +225,11 @@ fn customize_key(key: &str, control: bool, shift: bool, context: KeyContext) -> 
 }
 
 /// Visible parts of the open page in the order Tab visits them.
-fn part_order(content: &LayoutContent, page: Option<Page>) -> Vec<(Area, &'static str)> {
+fn part_order(
+    content: &LayoutContent,
+    page: Option<Page>,
+    shape: BarShape,
+) -> Vec<(Area, &'static str)> {
     page_areas(page)
         .into_iter()
         .flat_map(|(_, area)| {
@@ -231,20 +238,23 @@ fn part_order(content: &LayoutContent, page: Option<Page>) -> Vec<(Area, &'stati
                 .into_iter()
                 .map(move |part| (area, part.id))
         })
+        .filter(|(area, id)| *area != Area::Bar || shape.has_room_for(id))
         .collect()
 }
 
 /// Everything Tab visits: usable controls, then parts.
-fn focus_order(set: &LayoutSet, page: Option<Page>, can_undo: bool) -> Vec<Focus> {
+fn focus_order(set: &LayoutSet, page: Option<Page>, shape: BarShape, can_undo: bool) -> Vec<Focus> {
     let controls = [
         Some(Focus::Name),
         Some(Focus::Add),
+        Some(Focus::Side),
+        Some(Focus::Style),
         can_undo.then_some(Focus::Undo),
         Some(Focus::Reset),
         (set.layouts().len() > 1).then_some(Focus::Delete),
         Some(Focus::Done),
     ];
-    let parts = part_order(&set.active().content, page)
+    let parts = part_order(&set.active().content, page, shape)
         .into_iter()
         .map(|(area, id)| Focus::Part(area, id));
     controls.into_iter().flatten().chain(parts).collect()
@@ -385,6 +395,7 @@ impl SpikeApp {
     fn close_popups(&mut self) {
         self.menu = None;
         self.part_menu = None;
+        self.bar_menu = None;
         self.switcher_menu = None;
     }
 
@@ -629,7 +640,12 @@ impl SpikeApp {
             return;
         };
         let page = self.view.page();
-        let order = focus_order(&self.layouts, page, state.history.can_undo());
+        let order = focus_order(
+            &self.layouts,
+            page,
+            self.bar_shape,
+            state.history.can_undo(),
+        );
         let next = step_focus(&order, state.focus, forward);
         state.focus = Some(next);
         // Menu items are only on screen while the process menu is open.
@@ -729,12 +745,30 @@ impl SpikeApp {
                 state.add_at = Some(point(px(320.0), px(40.0)));
                 state.add_row = Some(0);
             }
+            Some(Focus::Side) => self.next_side(cx),
+            Some(Focus::Style) => self.next_style(cx),
             Some(Focus::Undo) => self.undo_edit(cx),
             Some(Focus::Reset) => self.reset_customized(cx),
             Some(Focus::Delete) => self.edit_layout(cx, LayoutSet::delete_active),
             Some(Focus::Done) => self.finish_customizing(cx),
             Some(Focus::Part(..)) | None => {}
         }
+    }
+
+    fn next_side(&mut self, cx: &mut Context<Self>) {
+        let bar = self.tab_bar();
+        let side = next_of(&Side::ALL, bar.side);
+        self.set_tab_bar(TabBar { side, ..bar }, cx);
+    }
+
+    fn next_style(&mut self, cx: &mut Context<Self>) {
+        let bar = self.tab_bar();
+        let style = next_of(&TabStyle::ALL, bar.style);
+        self.set_tab_bar(TabBar { style, ..bar }, cx);
+    }
+
+    pub(crate) fn part_menu_open(&self) -> bool {
+        self.part_menu.is_some()
     }
 
     fn reset_customized(&mut self, cx: &mut Context<Self>) {
@@ -1008,6 +1042,26 @@ pub(crate) fn customize_bar(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> Optio
                 }),
             ),
         ))
+        .child(focus_ring(
+            state,
+            Focus::Side,
+            flat_action_button(
+                "customize-side",
+                &format!("Tabs: {}", app.tab_bar().side.label()),
+                true,
+                cx.listener(|this, _, _, cx| this.next_side(cx)),
+            ),
+        ))
+        .child(focus_ring(
+            state,
+            Focus::Style,
+            flat_action_button(
+                "customize-style",
+                app.tab_bar().style.label(),
+                true,
+                cx.listener(|this, _, _, cx| this.next_style(cx)),
+            ),
+        ))
         .child(div().flex_1())
         .child(focus_ring(
             state,
@@ -1094,7 +1148,7 @@ pub(crate) fn customize_popups(
     Some(editable_menu(app, at, viewport, cx))
 }
 
-fn popup(
+pub(crate) fn popup(
     at: Point<Pixels>,
     height: f32,
     viewport: gpui::Size<Pixels>,
@@ -1114,6 +1168,7 @@ fn popup(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| {
                 this.part_menu = None;
+                this.bar_menu = None;
                 this.close_layer(cx);
                 cx.notify();
             }),
@@ -1137,7 +1192,7 @@ fn popup(
         .into_any_element()
 }
 
-fn popup_row(id: impl Into<gpui::ElementId>) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn popup_row(id: impl Into<gpui::ElementId>) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .flex()
@@ -1168,11 +1223,26 @@ fn part_menu(
             )
             .child(format!("Hide {label}"))
     });
+    let on_bar = matches!(area, Area::Tabs | Area::Bar);
+    let position = on_bar.then(|| {
+        popup_row("part-menu-position")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.part_menu = None;
+                    this.bar_menu = Some(at);
+                    cx.notify();
+                }),
+            )
+            .child("Tabs position…")
+    });
     let content = div()
         .id("part-menu")
         .children(hide)
+        .children(position)
         .child(customize_row(cx));
-    popup(at, 70.0, viewport, content, cx)
+    popup(at, if on_bar { 100.0 } else { 70.0 }, viewport, content, cx)
 }
 
 /// The "Customize..." entry shared by every menu.
@@ -1455,6 +1525,25 @@ mod tests {
         );
     }
 
+    fn wide() -> BarShape {
+        BarShape::new(TabBar::default(), 1280.0)
+    }
+
+    #[test]
+    fn parts_without_room_are_skipped_by_the_keyboard() {
+        let content = LayoutSet::built_ins().active().content.clone();
+        let small = BarShape::new(TabBar::default(), 840.0);
+        let extras = |shape| -> Vec<&str> {
+            part_order(&content, Some(Page::Services), shape)
+                .into_iter()
+                .filter(|(area, _)| *area == Area::Bar)
+                .map(|(_, id)| id)
+                .collect()
+        };
+        assert_eq!(extras(wide()), ["logo", "label", "hints"]);
+        assert_eq!(extras(small), ["logo"]);
+    }
+
     #[test]
     fn every_visible_part_of_the_open_page_can_be_reached() {
         let set = LayoutSet::built_ins();
@@ -1462,18 +1551,18 @@ mod tests {
         for page in [Page::Processes, Page::Details, Page::Services] {
             let visible: usize = Area::ALL
                 .into_iter()
-                .filter(|area| area.page() == Some(page) || *area == Area::Tabs)
+                .filter(|area| area.page() == Some(page) || matches!(area, Area::Tabs | Area::Bar))
                 .map(|area| content.visible(area).len())
                 .sum();
-            let parts = part_order(content, Some(page));
+            let parts = part_order(content, Some(page), wide());
             assert_eq!(parts.len(), visible, "{page:?}");
-            let order = focus_order(&set, Some(page), false);
+            let order = focus_order(&set, Some(page), wide(), false);
             for (area, id) in parts {
                 assert!(order.contains(&Focus::Part(area, id)));
             }
             assert_eq!(order[0], Focus::Name);
             assert!(!order.contains(&Focus::Undo));
-            assert!(focus_order(&set, Some(page), true).contains(&Focus::Undo));
+            assert!(focus_order(&set, Some(page), wide(), true).contains(&Focus::Undo));
         }
     }
 
