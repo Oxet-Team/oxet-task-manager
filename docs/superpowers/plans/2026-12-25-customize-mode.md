@@ -1,7 +1,5 @@
 # Customize Mode and Layouts Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
-
 **Goal:** Let people hide, move and add back tabs, columns, toolbar parts and process menu items in place, keep several named layouts, and collect less data when less is shown.
 
 **Architecture:** One catalog in `tm-core` describes every part. A layout is an ordered list of part IDs plus widths and sorting, and all rules (hide, move, undo, reset) are plain tested functions in `tm-core`. `tm-ui` draws whatever the active layout lists and saves each layout as its own JSON file. The active layout's combined data needs are passed to the sampler thread, and `tm-win` skips what is not needed.
