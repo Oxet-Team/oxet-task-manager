@@ -292,6 +292,7 @@ pub(crate) fn render_tab_bar(
     if shape.side.is_vertical() {
         let tab_list = div()
             .id("tm-tabs")
+            .track_scroll(&app.part_scrolls.tabs)
             .flex()
             .flex_col()
             .flex_1()
@@ -334,6 +335,7 @@ pub(crate) fn render_tab_bar(
     // The tabs scroll; Settings stays where it can always be reached.
     let tab_list = div()
         .id("tm-tabs")
+        .track_scroll(&app.part_scrolls.tabs)
         .flex()
         .flex_row()
         .flex_1()

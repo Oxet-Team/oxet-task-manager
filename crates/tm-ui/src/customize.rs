@@ -8,8 +8,8 @@ use crate::process_table::text_tooltip;
 use flume::Sender;
 use gpui::{
     AnyElement, AppContext, Context, DragMoveEvent, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, StatefulInteractiveElement,
-    Styled, Window, div, point, px,
+    MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollHandle,
+    StatefulInteractiveElement, Styled, Window, div, point, px,
 };
 use tm_core::{
     AppCommand, Area, DeviceKind, DeviceRef, EditHistory, GraphSize, LayoutContent, LayoutError,
@@ -17,6 +17,7 @@ use tm_core::{
     part,
 };
 
+use crate::reveal::{RevealRequest, reveal_marker};
 use crate::search_box::SearchField;
 use crate::tab_bar::{BarShape, next_of};
 use crate::theme::rgb;
@@ -379,6 +380,8 @@ struct DropTarget {
 pub(crate) struct CustomizeState {
     history: EditHistory,
     focus: Option<Focus>,
+    /// Scroll to what the keyboard is on in the next frame.
+    reveal: RevealRequest,
     /// Highlighted row in the + Add panel, when it is used from the keyboard.
     add_row: Option<usize>,
     name: Option<NameEdit>,
@@ -775,6 +778,15 @@ impl SpikeApp {
         cx.notify();
     }
 
+    /// Open + Add at its first row, wherever it was scrolled to before.
+    fn open_add_panel(&mut self, at: Point<Pixels>) {
+        self.part_scrolls.add_panel.set_offset(Point::default());
+        if let Some(state) = &mut self.customize {
+            state.menu_at = None;
+            state.add_at = Some(at);
+        }
+    }
+
     fn close_layer(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(state) = &mut self.customize else {
             return false;
@@ -826,6 +838,16 @@ impl SpikeApp {
             CustomizeKey::NameInput => self.type_name(event, cx),
             CustomizeKey::Activate => self.activate_focused(cx),
             CustomizeKey::Ignore => {}
+        }
+        if let Some(state) = &self.customize {
+            state.reveal.set(matches!(
+                action,
+                CustomizeKey::Next
+                    | CustomizeKey::Previous
+                    | CustomizeKey::MoveBack
+                    | CustomizeKey::MoveForward
+                    | CustomizeKey::Remove
+            ));
         }
         cx.notify();
     }
@@ -979,9 +1001,10 @@ impl SpikeApp {
                 state.name = Some(NameEdit::selected(&self.layouts.active().name));
             }
             Some(Focus::Add) => {
-                state.menu_at = None;
-                state.add_at = Some(point(px(320.0), px(40.0)));
-                state.add_row = Some(0);
+                self.open_add_panel(point(px(320.0), px(40.0)));
+                if let Some(state) = &mut self.customize {
+                    state.add_row = Some(0);
+                }
             }
             Some(Focus::Side) => self.next_side(cx),
             Some(Focus::Style) => self.next_style(cx),
@@ -1106,6 +1129,38 @@ fn focus_ring(state: &CustomizeState, focus: Focus, control: AnyElement) -> gpui
         .child(control)
 }
 
+/// The scrolling area a part or device is in, if it is in one.
+fn scroll_around(app: &SpikeApp, focus: Focus) -> Option<&ScrollHandle> {
+    let scrolls = &app.part_scrolls;
+    match focus {
+        Focus::Device(_) if app.performance().view_all => Some(&scrolls.tiles),
+        Focus::Device(_) => Some(&scrolls.devices),
+        Focus::Part(Area::Tabs, _) => Some(&scrolls.tabs),
+        Focus::Part(Area::Columns, _) => Some(&app.process_h_scroll),
+        Focus::Part(Area::DetailsColumns, _) => Some(&app.details_h_scroll),
+        Focus::Part(Area::ServicesColumns, _) => Some(&app.services_h_scroll),
+        Focus::Part(Area::Sections(_) | Area::Graphs(_) | Area::Numbers(_), _) => {
+            Some(&scrolls.device_page)
+        }
+        _ => None,
+    }
+}
+
+/// Keeps the part or device in view while the keyboard is on it. Its parent
+/// must be positioned.
+fn keep_in_view(app: &SpikeApp, focus: Focus) -> Option<AnyElement> {
+    let state = app.customize.as_ref()?;
+    if state.focus != Some(focus) {
+        return None;
+    }
+    Some(reveal_marker(&state.reveal, scroll_around(app, focus)?))
+}
+
+/// The same for a part whose block is larger than its editable strip.
+pub(crate) fn keep_block_in_view(app: &SpikeApp, spec: &PartSpec) -> Option<AnyElement> {
+    keep_in_view(app, Focus::Part(spec.area, spec.id))
+}
+
 /// A part in Customize mode: select, drag, or remove it.
 pub(crate) fn editable(
     app: &SpikeApp,
@@ -1223,6 +1278,12 @@ pub(crate) fn editable(
         .child(div().flex_1().min_w(px(0.0)).truncate().child(body))
         .child(remove)
         .children(line)
+        .children(
+            // Sections and graphs show their whole block, not just the strip.
+            (!matches!(area, Area::Sections(_) | Area::Graphs(_)))
+                .then(|| keep_in_view(app, Focus::Part(area, id)))
+                .flatten(),
+        )
 }
 
 /// Bar above the page while customizing.
@@ -1298,10 +1359,7 @@ pub(crate) fn customize_bar(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> Optio
                 true,
                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
                     this.commit_name(cx);
-                    if let Some(state) = &mut this.customize {
-                        state.menu_at = None;
-                        state.add_at = Some(event.position);
-                    }
+                    this.open_add_panel(event.position);
                     cx.notify();
                 }),
             ),
@@ -1590,7 +1648,8 @@ fn add_panel(
     viewport: gpui::Size<Pixels>,
     cx: &mut Context<SpikeApp>,
 ) -> AnyElement {
-    let highlighted = app.customize.as_ref().and_then(|state| state.add_row);
+    let state = app.customize.as_ref();
+    let highlighted = state.and_then(|state| state.add_row);
     let mut row = 0;
     let new_parts = app.layouts.new_parts();
     let groups = app.addable();
@@ -1599,6 +1658,7 @@ fn add_panel(
     let mut content = div()
         .id("customize-add-panel")
         .max_h(px(height))
+        .track_scroll(&app.part_scrolls.add_panel)
         .overflow_y_scroll();
     if groups.is_empty() {
         content = content.child(
@@ -1634,6 +1694,7 @@ fn add_panel(
             };
             content = content.child(
                 popup_row(("add-row", row))
+                    .relative()
                     .bg(rgb(background))
                     .tooltip(text_tooltip(about))
                     .on_mouse_down(
@@ -1641,7 +1702,12 @@ fn add_panel(
                         cx.listener(move |this, _, _, cx| this.add(choice.clone(), cx)),
                     )
                     .child(div().min_w(px(0.0)).truncate().child(label))
-                    .children(new.then(|| div().text_xs().text_color(rgb(0x4c9be8)).child("New"))),
+                    .children(new.then(|| div().text_xs().text_color(rgb(0x4c9be8)).child("New")))
+                    .children(
+                        state
+                            .filter(|_| highlighted == Some(row))
+                            .map(|state| reveal_marker(&state.reveal, &app.part_scrolls.add_panel)),
+                    ),
             );
             row += 1;
         }
@@ -1787,6 +1853,7 @@ pub(crate) fn editable_device(
         .child(body)
         .child(remove)
         .children(drop.map(|(_, after)| flow.drop_line(after)))
+        .children(keep_in_view(app, Focus::Device(index)))
 }
 
 /// Open the hide menu on right-click, outside Customize mode.

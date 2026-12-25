@@ -10,7 +10,8 @@ use tm_core::{
 };
 
 use crate::customize::{
-    Flow, customize_row, editable, editable_device, popup, popup_row, with_part_menu,
+    Flow, customize_row, editable, editable_device, keep_block_in_view, popup, popup_row,
+    with_part_menu,
 };
 use crate::layout_switcher::{page_title, title_switcher};
 use crate::process_parts::editable_toolbar;
@@ -852,7 +853,11 @@ fn block(
         let strip = editable(app, spec, flow, spec.label.into_any_element(), cx)
             .h(px(24.0))
             .text_xs();
-        holder.child(strip).child(body)
+        holder
+            .relative()
+            .child(strip)
+            .child(body)
+            .children(keep_block_in_view(app, spec))
     } else {
         holder.child(body)
     }
@@ -1090,6 +1095,7 @@ fn device_page(
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))
+        .track_scroll(&app.part_scrolls.device_page)
         .overflow_y_scroll()
         .px(px(if small { 16.0 } else { 24.0 }))
         .py(px(16.0))
@@ -1254,6 +1260,7 @@ fn tiles(
         .flex_1()
         .min_w(px(0.0))
         .min_h(px(0.0))
+        .track_scroll(&app.part_scrolls.tiles)
         .overflow_y_scroll()
         .p_4()
         .gap_4();
@@ -1321,6 +1328,7 @@ pub(crate) fn performance_view(
     let stacked = matches!(side, ListSide::Left | ListSide::Right);
     let mut list = div()
         .id("perf-tab-scroll")
+        .track_scroll(&app.part_scrolls.devices)
         .flex()
         .flex_shrink_0()
         .bg(rgb(0x181818))

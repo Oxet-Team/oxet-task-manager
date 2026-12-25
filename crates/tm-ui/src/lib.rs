@@ -9,6 +9,7 @@ mod layout_switcher;
 mod performance_page;
 mod process_parts;
 mod process_table;
+mod reveal;
 mod search_box;
 mod services_page;
 mod tab_bar;
@@ -47,6 +48,7 @@ use process_parts::{render_menu, render_toolbar, shortcut_view, view_after_layou
 use process_table::{
     CellContext, ResizeDrag, column_widths, lead_column, process_sort, render_cell, render_header,
 };
+use reveal::PartScrolls;
 use search_box::{SearchField, search_keeps_focus};
 use serde::{Deserialize, Serialize};
 use services_page::services_view;
@@ -1050,6 +1052,7 @@ struct SpikeApp {
     process_h_scroll: ScrollHandle,
     details_h_scroll: ScrollHandle,
     services_h_scroll: ScrollHandle,
+    part_scrolls: PartScrolls,
     resizing: Option<ResizeDrag>,
     icons: HashMap<Option<String>, Option<Arc<RenderImage>>>,
     preferences: UiPrefs,
@@ -1243,6 +1246,7 @@ impl SpikeApp {
             process_h_scroll: ScrollHandle::new(),
             details_h_scroll: ScrollHandle::new(),
             services_h_scroll: ScrollHandle::new(),
+            part_scrolls: PartScrolls::default(),
             resizing: None,
             icons: HashMap::new(),
             preferences,
