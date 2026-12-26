@@ -78,18 +78,20 @@ Add a program once and use it on any process. This one scans the selected progra
 
 ## AI tools, if you want them
 
-Oxet comes with no AI. If you already use an AI tool that supports MCP, you can connect it and tell it how Oxet should look.
+Every layout is a small JSON file. Change it in a text editor, send it to a friend, or let an AI tool do it. The open Oxet shows the change at once.
 
-![An AI tool hides five columns and moves the tabs to the bottom, and Undo brings everything back](docs/images/ai-tool.gif)
+![A file is changed outside Oxet: five columns are gone and the tabs are at the bottom. Undo brings everything back](docs/images/ai-tool.gif)
 
-| A connected tool can | It cannot |
+Oxet comes with no AI. If you already use a tool such as OpenCode, Claude Code or DeepSeek Harness, **Settings > Files and AI tools** adds a skill that teaches it the files. Then ask it, for example: *"Make an Oxet layout for gaming with only CPU, GPU and RAM."*
+
+| Good to know | |
 |---|---|
-| ✅ Change layouts and the theme | ❌ End apps or control services |
-| ✅ Make a new layout | ❌ Delete a layout |
-| ✅ Suggest a command, which you approve first | ❌ Run a command |
-| ✅ See disks as "Disk 0" | ❌ See what is running on your PC |
+| 🔌 **Off at first** | Oxet only loads changes from outside after you turn it on. |
+| ↩️ **Undo** | Every change shows a notice with Undo, and Oxet keeps a copy from before. |
+| 🧯 **Mistakes are safe** | A broken file changes nothing. Oxet says what is wrong and in which line. |
+| ✋ **Commands wait** | A command from outside does nothing until you have seen it in full and approved it. |
 
-It is **off** until you turn it on, nothing is opened to the network, and every change has **Undo**. See [AI tools](docs/README.md#ai-tools).
+See [Files and AI tools](docs/README.md#files-and-ai-tools).
 
 ## Install
 

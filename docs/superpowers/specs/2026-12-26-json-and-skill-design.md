@@ -1,6 +1,12 @@
 # JSON files and a skill instead of MCP
 
-**Status:** waiting for approval. Replaces "Let AI tools customize Oxet" in [the earlier design](2026-12-25-customize-everything-design.md), before 0.3.0 is released.
+**Status:** approved on 26 December 2026 and built. Replaces "Let AI tools customize Oxet" in [the earlier design](2026-12-25-customize-everything-design.md), before 0.3.0 is released.
+
+**Changed while building:**
+
+- The IDs of devices contain their models. So `this-pc.json` only lists names such as "Disk 0", and layouts can use those.
+- DeepSeek Harness reads the shared `.agents\skills` folder, by its own readme, so it needs no folder of its own.
+- Oxet also stops at 200 files in the folder, and says so.
 
 ## Why
 

@@ -7,7 +7,7 @@
 | [Processes](#processes) | [Customize mode](#customize-mode) | [Settings and files](#settings-and-files) |
 | [Performance](#performance) | [Layouts](#layouts) | [What the numbers mean](#what-the-numbers-mean) |
 | [Details](#details) | [Your own commands](#your-own-commands) | [Install, update, remove](#install-update-remove) |
-| [Services](#services) | [AI tools](#ai-tools) | [Known limits](#known-limits) |
+| [Services](#services) | [Files and AI tools](#files-and-ai-tools) | [Known limits](#known-limits) |
 | [Keyboard shortcuts](#keyboard-shortcuts) | [Replace Windows Task Manager](#replace-windows-task-manager) | [For developers](#for-developers) |
 
 ## Processes
@@ -180,29 +180,73 @@ Put quotes around the ones that can contain spaces, such as `"{path}"`. The exam
 
 - The preview shows exactly what will run.
 - Commands run with normal rights, even when Oxet runs as administrator. Windows allows them at most 1,023 characters then.
+- On PCs where everything runs as administrator, there are no normal rights. Oxet shows the full command and asks every time there.
 - One marked **Run as administrator** always shows the full command and asks.
 - Batch files and shells such as PowerShell can only use `{pid}`, because a program could pick a name that a shell would run.
 
-## AI tools
+## Files and AI tools
 
-![An AI tool changes a layout, and Undo brings it back](images/ai-tool.gif)
+![A layout file is changed outside Oxet, and Undo brings it back](images/ai-tool.gif)
 
-Oxet comes with no AI. If you already use an AI tool that supports MCP, it can customize Oxet for you.
+Oxet keeps everything it shows in JSON files. You can change them in a text editor, or let an AI tool do it.
 
-1. Turn on **Settings > AI tools > Let AI tools customize Oxet**. While it is off, nothing listens.
-2. Pick your tool there, such as OpenCode, Claude Code or DeepSeek Harness, and copy the setup step.
-3. Ask it, for example: *"Make an Oxet layout for gaming with only CPU, GPU and RAM."*
+1. Turn on **Settings > Files and AI tools > Load changes made outside Oxet**. While it is off, Oxet only reads its files when it starts.
+2. Press **Open the folder**, and change a file. Oxet shows it within a second.
 
-| Good to know | What it means |
+### Layouts
+
+Each file in `layouts` is one layout, and a new file is a new layout. Use small letters, numbers and `-` in its name. You can leave out what should stay as it is:
+
+```json
+{
+  "version": 1,
+  "name": "Gaming small",
+  "content": {
+    "tabs": ["processes", "performance"],
+    "columns": ["name", "cpu", "gpu", "ram"],
+    "pages": { "tab_side": "bottom" }
+  }
+}
+```
+
+To share a layout, send its file. The other person puts it in the same folder.
+
+| What happens | What Oxet does |
 |---|---|
-| **Undo** | Every change shows a notice with **Undo**. |
-| **Restore layouts** | Brings back how things were before a round of changes. |
-| **Suggested commands** | Do nothing until you have seen them in full and approved them. |
-| **Your devices** | A tool sees "Disk 0" or "Network 1". Sharing the real names is a separate switch. |
-| **While you work** | A tool cannot change anything while you customize, or while a menu or dialog is open. |
-| **Network** | Nothing is opened to the network. The connection stays on your PC. |
+| A file is changed | Shows it, with **Undo** |
+| A file has a mistake | Keeps the layout as it was, and says what is wrong and in which line |
+| You are customizing, or have a menu or dialog open | Waits until you are done |
+| You changed the same layout in Oxet meanwhile | Keeps yours |
+| A layout file is deleted | Writes it again. You delete layouts in Oxet. |
+| Oxet is closed | Shows the change at the next start |
 
-A tool cannot end apps, control services, run commands, delete layouts or see what is running. See [ADR 0005](adr/0005-ai-tools.md) for how it works.
+**Restore layouts** brings back how things were before a round of changes.
+
+`settings.json` has the theme and the open layout: `{ "theme": "light", "open_layout": "gaming" }`.
+
+### Commands from outside
+
+`commands.json` has [your own commands](#your-own-commands). One that was added or changed outside Oxet is under **Waiting for your OK** in Settings, and in no menu, until you have seen it in full and approved it.
+
+### Let an AI tool do it
+
+Oxet comes with no AI. If you use a tool that can edit files and reads skills, press **Add** next to it in **Settings > Files and AI tools**, and start the tool again.
+
+| Folder | For |
+|---|---|
+| `.agents\skills\oxet` in your user folder | OpenCode, DeepSeek Harness, and other tools that share this folder |
+| `.claude\skills\oxet` in your user folder | Claude Code |
+
+Then ask it, for example: *"Make an Oxet layout for gaming with only CPU, GPU and RAM."*
+
+The skill is a text that explains the files, and a list of every part Oxet can show. Oxet writes both, renews them after an update, and removes them again with **Remove**. It never changes a skill that is not its own.
+
+**Good to know**
+
+- Oxet writes nothing into these files about what is running. What else an AI tool may do on your PC depends on the tool and what you allow it, not on Oxet.
+- A tool sees your disks as "Disk 0" in `this-pc.json`. If a layout has something of its own for one device, its file contains the model of that device.
+
+See [ADR 0005](adr/0005-files-and-ai-tools.md) for how it works.
 
 ## Replace Windows Task Manager
 
@@ -216,10 +260,12 @@ Everything is in `%LOCALAPPDATA%\Oxet\Task Manager`:
 
 | File | What is in it |
 |---|---|
-| `ui-state.json` | Settings and window position |
 | `layouts\` | One file for each layout |
+| `settings.json` | The theme and the open layout |
 | `commands.json` | Your own commands |
-| `before-ai\` | The copy from before a tool changed something |
+| `ui-state.json` | Everything else, such as the window position |
+| `before-change\` | The copy from before something was changed outside Oxet |
+| `last-change.json`, `last-saved.json`, `this-pc.json` | Written by Oxet while it loads changes from outside |
 
 Oxet has no telemetry and no account.
 
@@ -304,7 +350,6 @@ Pushing a `v*` tag that matches the version in `Cargo.toml` publishes a release.
 | `crates/tm-core` | The rules, without Windows or UI: layouts, rates, sorting, commands |
 | `crates/tm-win` | Reading from Windows, and actions such as End task |
 | `crates/tm-net` | Network use per process, and its helper service |
-| `crates/tm-mcp` | The connection for AI tools |
 | `crates/tm-ui` | The window, made with GPUI |
 | `crates/tm-app` | The program that puts it together |
 | `installer`, `scripts` | Installer and packaging |
@@ -315,7 +360,7 @@ flowchart LR
     N[tm-net<br>helper service] --> C
     U -- needs only what is shown --> C
     U -- End task and other actions --> A[tm-win<br>actions] --> W
-    T[AI tool] --> M[tm-mcp] --> U
+    F[JSON files] -- changed by you or an AI tool --> U
 ```
 
 - The window never waits for Windows. Reading and actions have their own threads.
@@ -339,6 +384,6 @@ flowchart LR
 | [0002: Native Win32 UI](adr/0002-native-win32-ui.md) | [Choosing the UI library](measurements/stack-decision.md) |
 | [0003: GPUI](adr/0003-gpui-ui.md) | [Customize mode](measurements/customize-mode.md) |
 | [0004: Network helper](adr/0004-network-helper.md) | [Network helper](measurements/network-helper.md) |
-| [0005: AI tools](adr/0005-ai-tools.md) | [Customize everything](measurements/customize-everything.md) |
+| [0005: Files and AI tools](adr/0005-files-and-ai-tools.md) | [Customize everything](measurements/customize-everything.md) |
 
 Please read [CONTRIBUTING](../CONTRIBUTING.md) before you open a pull request.
