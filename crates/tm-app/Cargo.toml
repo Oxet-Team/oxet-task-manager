@@ -19,6 +19,7 @@ tm-core.workspace = true
 tm-ui.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+tm-mcp.workspace = true
 tm-win.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
