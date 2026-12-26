@@ -18,6 +18,7 @@ mod performance_page;
 mod process_parts;
 mod process_table;
 mod reveal;
+mod scroll_bar;
 mod search_box;
 mod services_page;
 mod settings_store;
@@ -45,15 +46,16 @@ use customize::{
     CommandGate, CustomizeState, GateError, PartMenu, QuickUndo, Spots, Zone, customize_bar,
     customize_popups, header_add_chip, with_zone_menu,
 };
+use data_table::{table_scroll, table_width};
 use details_page::details_view;
 use flume::{Receiver, Sender};
 use gpui::{
-    AnyElement, AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, FocusHandle,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    ParentElement, PathBuilder, Pixels, QuitMode, Render, RenderImage, ScrollHandle,
-    ScrollStrategy, StatefulInteractiveElement, Styled, Subscription, TaskExt, TitlebarOptions,
-    UniformList, UniformListScrollHandle, Window, WindowAppearance, WindowBounds, WindowOptions,
-    canvas, div, point, px, size, uniform_list,
+    AnyElement, AnyWindowHandle, App, AppContext, Axis, Bounds, ClipboardItem, Context,
+    FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement, PathBuilder, Pixels, QuitMode, Render, RenderImage,
+    ScrollHandle, ScrollStrategy, StatefulInteractiveElement, Styled, Subscription, TaskExt,
+    TitlebarOptions, UniformList, UniformListScrollHandle, Window, WindowAppearance, WindowBounds,
+    WindowOptions, canvas, div, point, px, size, uniform_list,
 };
 use gpui_platform::application;
 use hidden_parts::hidden_parts_settings;
@@ -75,6 +77,7 @@ use process_table::{
     CellContext, ResizeDrag, column_widths, lead_column, process_sort, render_cell, render_header,
 };
 use reveal::{PartScrolls, RevealRequest};
+use scroll_bar::{ScrollBarMode, scroll_area, set_scroll_bar_mode};
 use search_box::{SearchField, search_keeps_focus};
 use serde::{Deserialize, Serialize};
 use services_page::services_view;
@@ -851,6 +854,8 @@ struct UiPrefs {
     show_all_adapters: bool,
     #[serde(default = "default_theme")]
     theme: String,
+    #[serde(default = "default_scroll_bars")]
+    scroll_bars: String,
     #[serde(default = "default_true")]
     confirm_end_task: bool,
     #[serde(default = "default_true")]
@@ -884,6 +889,10 @@ fn default_active_layout() -> String {
 
 fn default_switcher() -> String {
     SwitcherPosition::default().pref_value().to_string()
+}
+
+fn default_scroll_bars() -> String {
+    ScrollBarMode::default().pref_value().to_string()
 }
 
 fn default_theme() -> String {
@@ -923,6 +932,7 @@ impl Default for UiPrefs {
             perf_view_all: false,
             show_all_adapters: false,
             theme: default_theme(),
+            scroll_bars: default_scroll_bars(),
             confirm_end_task: true,
             restore_last_page: true,
             refresh_ms: default_refresh_ms(),
@@ -1125,6 +1135,7 @@ struct SpikeApp {
     bounds_subscription: Option<Subscription>,
     appearance_subscription: Option<Subscription>,
     theme_mode: ThemeMode,
+    scroll_bars: ScrollBarMode,
     confirm_end_task: bool,
     restore_last_page: bool,
     refresh_ms: u64,
@@ -1253,6 +1264,7 @@ impl SpikeApp {
 
         let selected_resource = ResourceKey::from_pref(&preferences.perf_resource);
         let theme_mode = ThemeMode::from_pref(&preferences.theme);
+        let scroll_bars = ScrollBarMode::from_pref(&preferences.scroll_bars);
         let confirm_end_task = preferences.confirm_end_task;
         let restore_last_page = preferences.restore_last_page;
         let network_use = preferences.network_use;
@@ -1394,6 +1406,7 @@ impl SpikeApp {
             bounds_subscription: None,
             appearance_subscription: None,
             theme_mode,
+            scroll_bars,
             confirm_end_task,
             restore_last_page,
             refresh_ms,
@@ -1468,6 +1481,7 @@ impl SpikeApp {
         preferences.view = self.view.pref_value();
         preferences.perf_resource = self.selected_resource.pref_value();
         preferences.theme = self.theme_mode.pref_value().to_string();
+        preferences.scroll_bars = self.scroll_bars.pref_value().to_string();
         preferences.confirm_end_task = self.confirm_end_task;
         preferences.restore_last_page = self.restore_last_page;
         preferences.refresh_ms = self.refresh_ms;
@@ -1766,6 +1780,14 @@ impl SpikeApp {
         }
     }
 
+    fn set_scroll_bars(&mut self, mode: ScrollBarMode, cx: &mut Context<Self>) {
+        if self.scroll_bars != mode {
+            self.scroll_bars = mode;
+            self.persist_preferences(cx);
+            cx.notify();
+        }
+    }
+
     fn set_refresh_ms(&mut self, refresh_ms: u64, cx: &mut Context<Self>) {
         if !matches!(refresh_ms, 1000 | 2000 | 5000) || self.refresh_ms == refresh_ms {
             return;
@@ -1808,6 +1830,7 @@ impl SpikeApp {
         };
         self.preferences = defaults;
         self.theme_mode = ThemeMode::Dark;
+        self.scroll_bars = ScrollBarMode::default();
         self.confirm_end_task = true;
         self.restore_last_page = true;
         self.refresh_ms = 1000;
@@ -2627,6 +2650,7 @@ impl Render for SpikeApp {
             ),
         };
         set_light_theme(light);
+        set_scroll_bar_mode(self.scroll_bars);
         self.update_logo(window, cx);
         let viewport = window.viewport_size();
         let window_width = viewport.width.as_f32();
@@ -2652,7 +2676,7 @@ impl Render for SpikeApp {
         let chip_room = self.add_chip_room(Zone::Area(Area::Columns));
         let widths = column_widths(&self.layouts.active().content, available - chip_room);
         let columns_width: f32 = widths.iter().map(|(_, width)| width).sum();
-        let table_width = (columns_width + chip_room).max(available);
+        let table_width = table_width(columns_width + chip_room, available);
         let lead = lead_column(&self.layouts.active().content);
         let collected = self.collected();
 
@@ -2811,19 +2835,12 @@ impl Render for SpikeApp {
             .border_1()
             .border_color(rgb(0x333333))
             .bg(rgb(TABLE_BG))
-            .child(
-                div()
-                    .id("table-scroll")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .min_w(px(0.0))
-                    .track_scroll(&self.process_h_scroll)
-                    .overflow_x_scroll()
-                    .restrict_scroll_to_axis()
-                    .child(table_inner),
-            )
+            .child(table_scroll(
+                "table-scroll",
+                &self.process_h_scroll,
+                (row_count > 0).then_some(&self.list_scroll),
+                table_inner,
+            ))
             .children(header_add_chip(self, Area::Columns, 48.0, cx));
 
         let tab_bar = render_tab_bar(self, shape, cx);
@@ -4051,6 +4068,16 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
         ));
     }
 
+    let mut scroll_bar_buttons = div().flex().flex_row().gap_1();
+    for mode in ScrollBarMode::ALL {
+        scroll_bar_buttons = scroll_bar_buttons.child(flat_button(
+            mode.label(),
+            mode.label(),
+            app.scroll_bars == mode,
+            cx.listener(move |this, _, _, cx| this.set_scroll_bars(mode, cx)),
+        ));
+    }
+
     let mut refresh_buttons = div().flex().flex_row().gap_1();
     for (label, ms, id) in [
         ("1s", 1000u64, "settings-refresh-1"),
@@ -4159,11 +4186,18 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
         .gap_4()
         .child(settings_section(
             "Appearance",
-            vec![settings_row(
-                "Theme",
-                "Choose a dark palette, a light palette, or follow the Windows app theme.",
-                theme_buttons.into_any_element(),
-            )],
+            vec![
+                settings_row(
+                    "Theme",
+                    "Choose a dark palette, a light palette, or follow the Windows app theme.",
+                    theme_buttons.into_any_element(),
+                ),
+                settings_row(
+                    "Scroll bars",
+                    "Automatic ones are thin until you point at them.",
+                    scroll_bar_buttons.into_any_element(),
+                ),
+            ],
         ))
         .child(settings_section("Layouts", layouts))
         .child(settings_section(
@@ -4232,7 +4266,7 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
         .min_w(px(0.0))
         .min_h(px(0.0))
         .child(header)
-        .child(content)
+        .child(scroll_area("settings-bar", Axis::Vertical, content))
         .into_any_element()
 }
 
@@ -4376,7 +4410,7 @@ fn end_task_list(items: &[String]) -> Option<AnyElement> {
                 .child(item.clone()),
         );
     }
-    Some(list.into_any_element())
+    Some(scroll_area("end-list-bar", Axis::Vertical, list).into_any_element())
 }
 
 /// Whether the search on Details shows a process. `query` is in lower case.
@@ -5097,5 +5131,24 @@ mod tests {
         };
         let sort = preferences.shared_settings().details_sort;
         assert_eq!((sort.column.as_str(), sort.descending), ("threads", true));
+    }
+
+    #[test]
+    fn the_scroll_bar_choice_is_saved_and_older_files_still_load() {
+        let old: UiPrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            ScrollBarMode::from_pref(&old.scroll_bars),
+            ScrollBarMode::Automatic
+        );
+        let wide = UiPrefs {
+            scroll_bars: ScrollBarMode::Wide.pref_value().to_string(),
+            ..UiPrefs::default()
+        };
+        let text = serde_json::to_string(&wide).unwrap();
+        let read: UiPrefs = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            ScrollBarMode::from_pref(&read.sanitized().scroll_bars),
+            ScrollBarMode::Wide
+        );
     }
 }

@@ -11,7 +11,9 @@ use tm_core::{
 };
 
 use crate::customize::{Zone, header_add_chip};
-use crate::data_table::{HEADER_HEIGHT, page_columns, page_header, page_toolbar, table_card};
+use crate::data_table::{
+    HEADER_HEIGHT, page_columns, page_header, page_toolbar, table_card, table_width,
+};
 use crate::own_commands::command_button;
 use crate::process_table::{heat_hex, metric_cell};
 use crate::search_box::SearchField;
@@ -112,7 +114,10 @@ pub(crate) fn details_view(
     );
     let columns = page_columns(&app.layouts.active().content, area);
     let columns_width: f32 = columns.iter().map(|(_, width)| width).sum();
-    let table_width = (columns_width + app.add_chip_room(Zone::Area(area))).max(available);
+    let table_width = table_width(
+        columns_width + app.add_chip_room(Zone::Area(area)),
+        available,
+    );
     let (sorted, descending) = app.details_sort();
     let header = page_header(
         app,
@@ -184,6 +189,7 @@ pub(crate) fn details_view(
             "details-scroll",
             table_width,
             &app.details_h_scroll,
+            (count > 0).then_some(&app.details_scroll),
             header,
             body,
             header_add_chip(app, area, HEADER_HEIGHT, cx),

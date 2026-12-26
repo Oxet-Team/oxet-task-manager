@@ -9,7 +9,9 @@ use gpui::{
 use tm_core::{AppCommand, Area, PartSpec, ServiceAction, ServiceSnapshot, ServiceState};
 
 use crate::customize::{Zone, header_add_chip, with_zone_menu};
-use crate::data_table::{HEADER_HEIGHT, page_columns, page_header, page_toolbar, table_card};
+use crate::data_table::{
+    HEADER_HEIGHT, page_columns, page_header, page_toolbar, table_card, table_width,
+};
 use crate::process_table::column_style;
 use crate::search_box::SearchField;
 use crate::theme::rgb;
@@ -89,9 +91,13 @@ pub(crate) fn services_view(
     let services = app.filtered_services();
     let columns = page_columns(&app.layouts.active().content, area);
     let columns_width: f32 = columns.iter().map(|(_, width)| width).sum();
-    let table_width = (columns_width + app.add_chip_room(Zone::Area(area))).max(available);
+    let table_width = table_width(
+        columns_width + app.add_chip_room(Zone::Area(area)),
+        available,
+    );
     let header = page_header(app, area, &columns, table_width, None, |_, _, _| {}, cx);
 
+    let any = !services.is_empty();
     let body = if services.is_empty() {
         div()
             .flex()
@@ -139,6 +145,7 @@ pub(crate) fn services_view(
             "services-scroll",
             table_width,
             &app.services_h_scroll,
+            any.then_some(&app.services_scroll),
             header,
             body,
             header_add_chip(app, area, HEADER_HEIGHT, cx),

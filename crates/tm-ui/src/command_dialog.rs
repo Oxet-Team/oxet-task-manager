@@ -4,14 +4,15 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    AnyElement, ClipboardItem, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement, PathPromptOptions, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, Axis, ClipboardItem, Context, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement, PathPromptOptions, StatefulInteractiveElement, Styled, div, px,
 };
 use tm_core::{
     Approval, Area, CommandError, CommandTarget, OwnCommand, Prepared, ProcessKey, ProcessTarget,
     own_part_id, part, reveal,
 };
 
+use crate::scroll_bar::scroll_area;
 use crate::text_field::{FieldKey, TextField};
 use crate::theme::rgb;
 use crate::{DIM, MUTED, ModalState, SpikeApp, TEXT};
@@ -634,7 +635,7 @@ pub(crate) fn full_command(line: &str, folder: Option<&str>, lines: usize) -> gp
         .flex()
         .flex_col()
         .gap_1()
-        .child(text)
+        .child(scroll_area("full-command-bar", Axis::Vertical, text))
         .children(more.then(|| {
             div()
                 .text_xs()
@@ -790,7 +791,7 @@ pub(crate) fn command_dialog(
             DraftFocus::Admin,
             cx,
         ));
-    div()
+    let card = div()
         .id("command-dialog")
         .occlude()
         .flex()
@@ -824,8 +825,8 @@ pub(crate) fn command_dialog(
         .child(row("Start folder", folder))
         .child(switches)
         .child(runs)
-        .child(buttons)
-        .into_any_element()
+        .child(buttons);
+    scroll_area("command-dialog-bar", Axis::Vertical, card).into_any_element()
 }
 
 #[cfg(test)]

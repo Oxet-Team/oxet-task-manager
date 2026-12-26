@@ -8,7 +8,7 @@
 | [Performance](#performance) | [Layouts](#layouts) | [What the numbers mean](#what-the-numbers-mean) |
 | [Details](#details) | [Your own commands](#your-own-commands) | [Install, update, remove](#install-update-remove) |
 | [Services](#services) | [Files and AI tools](#files-and-ai-tools) | [Known limits](#known-limits) |
-| [Keyboard shortcuts](#keyboard-shortcuts) | [Replace Windows Task Manager](#replace-windows-task-manager) | [For developers](#for-developers) |
+| [Keyboard shortcuts](#keyboard-shortcuts), [Scroll bars](#scroll-bars) | [Replace Windows Task Manager](#replace-windows-task-manager) | [For developers](#for-developers) |
 
 ## Processes
 
@@ -253,6 +253,18 @@ See [ADR 0005](adr/0005-files-and-ai-tools.md) for how it works.
 **Settings > Integration > Replace Windows Task Manager** makes <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Esc</kbd> open Oxet. Windows asks for an administrator once. It is off at first, and turning it off brings Windows Task Manager back.
 
 Oxet uses the `Debugger` value that Windows has for this (`Image File Execution Options\taskmgr.exe`). If another app already set it, Oxet leaves it alone. The screen behind <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Del</kbd> cannot be replaced.
+
+## Scroll bars
+
+Wherever there is more than fits, a scroll bar shows how much there is and where you are. Drag it, or click above or below its handle to move one page.
+
+Choose in **Settings > Appearance > Scroll bars**:
+
+| Choice | How it looks |
+|---|---|
+| **Automatic** | Thin, and wider when you point at it |
+| **Always wide** | Always easy to grab |
+| **Hidden** | No scroll bars. The mouse wheel, touchpad and keyboard still scroll. |
 
 ## Settings and files
 

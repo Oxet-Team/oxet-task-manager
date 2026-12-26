@@ -20,6 +20,7 @@ use tm_core::{
 };
 
 use crate::reveal::{RevealRequest, reveal_marker};
+use crate::scroll_bar::scroll_bars;
 use crate::search_box::SearchField;
 use crate::tab_bar::{BarShape, next_of};
 use crate::theme::rgb;
@@ -2168,6 +2169,8 @@ fn add_list(
             row += 1;
         }
     }
+    let place = Some(&app.part_scrolls.add_panel);
+    let list = scroll_bars("add-list-bar", list, place, None);
     (list.into_any_element(), height)
 }
 

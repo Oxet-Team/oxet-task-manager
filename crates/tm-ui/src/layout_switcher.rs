@@ -1,15 +1,16 @@
 //! Layout switcher in its three positions, and the Layouts section of Settings.
 
 use gpui::{
-    AnyElement, AppContext, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    px,
+    AnyElement, AppContext, Axis, Context, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, px,
 };
 use tm_core::{LayoutSet, Side};
 
 use crate::customize::customize_row;
 use crate::layout_store::SwitcherPosition;
 use crate::process_table::text_tooltip;
+use crate::scroll_bar::scroll_area;
 use crate::tab_bar::{BarShape, bar_item, side_buttons, style_buttons};
 use crate::theme::rgb;
 use crate::{
@@ -233,7 +234,7 @@ pub(crate) fn switcher_tabs(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> Optio
             .flex_shrink_0()
             .h(px(32.0))
             .bg(rgb(0x171717))
-            .child(tabs)
+            .child(scroll_area("tm-switcher-tabs-bar", Axis::Horizontal, tabs))
             .child(
                 div()
                     .id("tm-layout-new")
@@ -341,7 +342,7 @@ pub(crate) fn render_switcher_menu(
         .border_color(rgb(0x3a3a3a))
         .bg(rgb(0x2b2b2b))
         .text_color(rgb(TEXT))
-        .child(list)
+        .child(scroll_area("tm-switcher-bar", Axis::Vertical, list))
         .child(div().h(px(1.0)).w_full().bg(rgb(0x3a3a3a)).my_1())
         .child(
             row("tm-switch-new".into())

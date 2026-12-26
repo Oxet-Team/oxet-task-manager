@@ -12,6 +12,7 @@ use crate::customize::{
 use crate::layout_switcher::bar_switcher;
 use crate::process_parts::{shortcut_hints, tab_view};
 use crate::process_table::text_tooltip;
+use crate::scroll_bar::scroll_bars;
 use crate::theme::rgb;
 use crate::{DIM, MUTED, SpikeApp, TEXT, View, flat_button};
 
@@ -294,6 +295,9 @@ pub(crate) fn render_tab_bar(
             .gap_2()
             .overflow_y_scroll()
             .children(tabs);
+        let padding = if shape.text { 12.0 } else { 6.0 };
+        let tab_list = scroll_bars("tm-tabs-bar", tab_list, Some(&app.part_scrolls.tabs), None)
+            .outside(padding - 2.0);
         let bar = if shape.side == Side::Left {
             bar.border_r_1()
         } else {
@@ -304,7 +308,7 @@ pub(crate) fn render_tab_bar(
             .h_full()
             .w(px(shape.sidebar_width()))
             .py(px(14.0))
-            .px(px(if shape.text { 12.0 } else { 6.0 }))
+            .px(px(padding))
             .gap_2()
             .children(
                 extra(app, shape, "logo", cx)
@@ -338,6 +342,8 @@ pub(crate) fn render_tab_bar(
         .gap_1()
         .overflow_x_scroll()
         .children(tabs);
+    let tab_list =
+        scroll_bars("tm-tabs-bar", tab_list, None, Some(&app.part_scrolls.tabs)).outside(5.0);
     let bar = if shape.side == Side::Top {
         bar.border_b_1()
     } else {
