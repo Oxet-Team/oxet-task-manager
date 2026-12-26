@@ -226,7 +226,7 @@ To share a layout, send its file. The other person puts it in the same folder.
 
 ### Commands from outside
 
-`commands.json` has [your own commands](#your-own-commands). One that was added or changed outside Oxet is under **Waiting for your OK** in Settings, and in no menu, until you have seen it in full and approved it.
+`commands.json` has [your own commands](#your-own-commands). One that was added or changed outside Oxet is under **Waiting for your OK** in Settings, and in no menu, until you have seen it in full and approved it. While one waits, notices about changes from outside have **Look at it** too.
 
 ### Let an AI tool do it
 
@@ -239,7 +239,7 @@ Oxet comes with no AI. If you use a tool that can edit files and reads skills, p
 
 Then ask it, for example: *"Make an Oxet layout for gaming with only CPU, GPU and RAM."*
 
-The skill is a text that explains the files, and a list of every part Oxet can show. Oxet writes both, renews them after an update, and removes them again with **Remove**. It never changes a skill that is not its own.
+The skill is a text that explains the files and says where they are on this PC, and a list of every part Oxet can show. Oxet writes both, renews them after an update, and removes them again with **Remove**. It never changes a skill that is not its own.
 
 **Good to know**
 
