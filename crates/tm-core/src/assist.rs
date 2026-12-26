@@ -318,6 +318,48 @@ pub fn switch_layout(set: &LayoutSet, layout: &str) -> Result<Changed, AssistErr
     })
 }
 
+/// Take back a request: only the layouts it touched, and only if they are
+/// still as it left them. `None` when someone changed them since.
+pub fn take_back(current: &LayoutSet, before: &LayoutSet, after: &LayoutSet) -> Option<LayoutSet> {
+    let layout = |set: &LayoutSet, id: &str| -> Option<Layout> {
+        set.layouts().iter().find(|layout| layout.id == id).cloned()
+    };
+    let mut result = current.clone();
+    for changed in after.layouts() {
+        let old = layout(before, &changed.id);
+        if old.as_ref() == Some(changed) {
+            continue;
+        }
+        if layout(current, &changed.id).as_ref() != Some(changed) {
+            return None;
+        }
+        match old {
+            Some(old) => {
+                let name = old.name.clone();
+                result.restore(old);
+                if layout(&result, &changed.id)?.name != name {
+                    return None; // Someone gave that name to another layout.
+                }
+            }
+            None => {
+                let open = result.active().id.clone();
+                result.switch(&changed.id);
+                result.delete_active().ok()?;
+                if open != changed.id {
+                    result.switch(&open);
+                } else {
+                    result.switch(&before.active().id);
+                }
+            }
+        }
+    }
+    // Someone may have opened another layout by now, which stays open.
+    if before.active().id != after.active().id && current.active().id == after.active().id {
+        result.switch(&before.active().id);
+    }
+    Some(result)
+}
+
 fn rename(set: &mut LayoutSet, name: &str) -> Result<(), AssistError> {
     if name.chars().any(char::is_control) {
         return Err(AssistError::Name("Use a name on one line.".to_string()));
@@ -735,6 +777,48 @@ mod tests {
             assert!(changed.ignored.is_empty());
             assert!(changed.set.active().content.shows(spec.area, spec.id));
         }
+    }
+
+    #[test]
+    fn a_request_can_be_taken_back() {
+        let start = LayoutSet::built_ins();
+        let first = change(&start, &[hide(Area::Columns, "gpu")]).unwrap().set;
+        let second = create_layout(&first, "Work", None, &[], &devices())
+            .unwrap()
+            .set;
+        let third = switch_layout(&second, "work").unwrap().set;
+        let fourth = rename_layout(&third, "simple", "Tiny").unwrap().set;
+        // One after the other, newest first.
+        assert_eq!(take_back(&fourth, &third, &fourth), Some(third.clone()));
+        assert_eq!(take_back(&third, &second, &third), Some(second.clone()));
+        assert_eq!(take_back(&second, &first, &second), Some(first.clone()));
+        assert_eq!(take_back(&first, &start, &first), Some(start));
+        // The new layout goes away also while it is open.
+        let back = take_back(&third, &first, &third).unwrap();
+        assert_eq!(back, first);
+    }
+
+    #[test]
+    fn taking_back_never_discards_later_changes() {
+        let before = LayoutSet::built_ins();
+        let edits = [hide(Area::Columns, "gpu")];
+        let after = change_layout(&before, Some("gaming"), &edits, &devices())
+            .unwrap()
+            .set;
+        // The person changed another layout and opened it. Both stay.
+        let mut current = after.clone();
+        current.switch("simple");
+        current.hide(Area::Columns, "disk").unwrap();
+        let back = take_back(&current, &before, &after).unwrap();
+        assert_eq!(back.active().id, "simple");
+        assert!(!back.active().content.shows(Area::Columns, "disk"));
+        assert_eq!(back.layouts()[2], before.layouts()[2]);
+        // The same layout: nothing is taken back.
+        current.switch("gaming");
+        current.set_width(Area::Columns, "cpu", 99.0);
+        assert_eq!(take_back(&current, &before, &after), None);
+        current.delete_active().unwrap();
+        assert_eq!(take_back(&current, &before, &after), None);
     }
 
     #[test]

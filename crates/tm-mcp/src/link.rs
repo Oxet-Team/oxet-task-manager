@@ -141,7 +141,8 @@ fn owner_sid(pipe: &Pipe) -> Option<String> {
     }
 }
 
-fn pipe_name(sid: &str) -> String {
+/// `room` keeps the pipes of tests apart from the real one, which has none.
+fn pipe_name(sid: &str, room: &str) -> String {
     let mut session = 0u32;
     // SAFETY: `session` is writable.
     let _ = unsafe { ProcessIdToSessionId(std::process::id(), &mut session) };
@@ -150,7 +151,12 @@ fn pipe_name(sid: &str) -> String {
     } else {
         "OxetTaskManager"
     };
-    format!(r"\\.\pipe\{program}-{sid}-{session}")
+    let room = if room.is_empty() {
+        String::new()
+    } else {
+        format!("-{room}")
+    };
+    format!(r"\\.\pipe\{program}-{sid}-{session}{room}")
 }
 
 /// SYSTEM and this user may use the pipe, and programs with reduced rights,
@@ -201,9 +207,9 @@ pub struct Listener {
 
 impl Listener {
     /// Listen for tools of this Windows user.
-    pub fn start(requests: Sender<Incoming>) -> Result<Self, u32> {
+    pub fn start_in(room: &str, requests: Sender<Incoming>) -> Result<Self, u32> {
         let sid = user_sid().ok_or(ERROR_ACCESS_DENIED.0)?;
-        Self::start_as(pipe_name(&sid), pipe_sddl(&sid), requests)
+        Self::start_as(pipe_name(&sid, room), pipe_sddl(&sid), requests)
     }
 
     fn start_as(name: String, sddl: String, requests: Sender<Incoming>) -> Result<Self, u32> {
@@ -335,12 +341,20 @@ fn ask_oxet(
 #[derive(Default)]
 pub struct Link {
     pipe: Option<Pipe>,
+    room: String,
 }
 
 impl Link {
+    pub fn in_room(room: &str) -> Self {
+        Self {
+            pipe: None,
+            room: room.to_string(),
+        }
+    }
+
     pub fn ask(&mut self, from: &str, body: &Value) -> Result<Value, LinkError> {
         let sid = user_sid().ok_or(LinkError::Closed)?;
-        self.ask_at(&pipe_name(&sid), &sid, from, body)
+        self.ask_at(&pipe_name(&sid, &self.room), &sid, from, body)
     }
 
     fn ask_at(
@@ -510,7 +524,7 @@ mod tests {
     fn the_pipe_belongs_to_this_user_only() {
         let sid = user_sid().unwrap();
         assert!(sid.starts_with("S-1-5-"));
-        assert!(pipe_name(&sid).contains(&sid));
+        assert!(pipe_name(&sid, "").contains(&sid));
         let name = name("rights");
         let (_listener, _requests) = listen(&name);
         let pipe = Pipe::open(&name).unwrap();

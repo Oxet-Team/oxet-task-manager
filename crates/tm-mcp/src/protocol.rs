@@ -130,14 +130,19 @@ fn server_info() -> Value {
     })
 }
 
+fn client_name(info: &Value) -> String {
+    let title = info["title"].as_str();
+    client_label(
+        title
+            .filter(|title| !title.trim().is_empty())
+            .or(info["name"].as_str())
+            .unwrap_or_default(),
+    )
+}
+
 /// What a client calls itself, as one short line. It can claim anything, so it
 /// is only good for showing.
-fn client_name(info: &Value) -> String {
-    let name = info["title"]
-        .as_str()
-        .filter(|title| !title.trim().is_empty())
-        .or(info["name"].as_str())
-        .unwrap_or_default();
+pub fn client_label(name: &str) -> String {
     let name: String = one_line(name)
         .trim()
         .chars()

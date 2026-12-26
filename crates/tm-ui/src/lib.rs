@@ -1,5 +1,6 @@
 //! GPUI presentation layer for Oxet Task Manager.
 
+mod ai_tools;
 mod app_logo;
 mod command_dialog;
 mod command_store;
@@ -32,6 +33,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
+use ai_tools::{AiBackup, AiNotice, AiTools, ai_settings, restore_dialog};
 use app_logo::AppLogo;
 use command_dialog::{CommandDraft, command_dialog};
 use command_store::CommandStore;
@@ -75,7 +77,7 @@ use tab_bar::{BarShape, bar_menu, render_tab_bar};
 use theme::{rgb, rgba, set_light_theme};
 use tm_core::{
     ActionResult, AppCommand, Area, DataNeeds, DiskDeviceSnapshot, EndPrompt, GpuDeviceSnapshot,
-    LayoutSet, NetworkAccess, NetworkDeviceSnapshot, Page, ProcessCategory, ProcessKey,
+    Layout, LayoutSet, NetworkAccess, NetworkDeviceSnapshot, Page, ProcessCategory, ProcessKey,
     ProcessSnapshot, ProcessTarget, SavedSort, ServiceAction, ServiceSnapshot, Side, Snapshot,
     SystemSnapshot, TabBar, TaskManagerIntegration, build_process_groups, end_task_prompt,
     filter_processes, format_bytes, format_disk_rate, format_gpu_percent, format_network_rate,
@@ -152,7 +154,7 @@ impl View {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ThemeMode {
     Dark,
     Light,
@@ -849,6 +851,14 @@ struct UiPrefs {
     /// Network use per app, once someone switched it on or off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     network_use: Option<bool>,
+    /// AI tools the person connects may customize Oxet.
+    #[serde(default)]
+    ai_tools: bool,
+    /// They also get the real names of disks and adapters.
+    #[serde(default)]
+    ai_device_names: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ai_backup: Option<AiBackup>,
     #[serde(default)]
     details_sort_column: usize,
     #[serde(default)]
@@ -911,6 +921,9 @@ impl Default for UiPrefs {
             restore_last_page: true,
             refresh_ms: default_refresh_ms(),
             network_use: None,
+            ai_tools: false,
+            ai_device_names: false,
+            ai_backup: None,
             details_sort_column: 0,
             details_sort_descending: false,
             active_layout: default_active_layout(),
@@ -1058,6 +1071,8 @@ enum ModalState {
         id: String,
         name: String,
     },
+    /// Layouts from before an AI tool changed them.
+    RestoreLayouts(Vec<Layout>),
 }
 
 struct SpikeApp {
@@ -1125,6 +1140,12 @@ struct SpikeApp {
     layouts: LayoutSet,
     layout_store: LayoutStore,
     own_commands: CommandStore,
+    ai: AiTools,
+    ai_tools: bool,
+    ai_device_names: bool,
+    ai_backup: Option<AiBackup>,
+    /// What the notice about an AI tool offers.
+    ai_notice: Option<AiNotice>,
     switcher: SwitcherPosition,
     /// The last save failed and the user has been told.
     save_failed: bool,
@@ -1228,6 +1249,20 @@ impl SpikeApp {
         let network_use = preferences.network_use;
         let refresh_ms = preferences.refresh_ms;
         refresh_interval.store(refresh_ms, Ordering::Relaxed);
+        let (mut ai, requests) = AiTools::new("");
+        ai.listen(preferences.ai_tools);
+        cx.spawn(async move |this, cx| {
+            // Ends with the window. Nothing arrives while the switch is off.
+            while let Ok(request) = requests.recv_async().await {
+                let answer = this.update(cx, |this, cx| this.answer_ai(&request, cx));
+                let Ok(answer) = answer else { break };
+                let _ = request.reply.send(answer);
+            }
+        })
+        .detach();
+        let ai_tools = preferences.ai_tools;
+        let ai_device_names = preferences.ai_device_names;
+        let ai_backup = preferences.ai_backup.clone();
         let own_commands = CommandStore::load(UiPrefs::path().with_file_name("commands.json"));
         let mut layout_store = LayoutStore::new(LayoutStore::default_dir());
         let loaded = layout_store.load(
@@ -1331,6 +1366,11 @@ impl SpikeApp {
             layouts: loaded.set,
             layout_store,
             own_commands,
+            ai,
+            ai_tools,
+            ai_device_names,
+            ai_backup,
+            ai_notice: None,
             switcher,
             save_failed: false,
             switcher_menu: None,
@@ -1343,17 +1383,29 @@ impl SpikeApp {
     }
 
     fn show_notice(&mut self, ok: bool, message: &str, cx: &mut Context<Self>) {
+        self.show_notice_for(NOTICE_DURATION, ok, message, cx);
+    }
+
+    /// The person did not ask for this one, so it stays longer.
+    fn show_ai_notice(&mut self, message: &str, offers: AiNotice, cx: &mut Context<Self>) {
+        self.show_notice_for(NOTICE_DURATION * 3, true, message, cx);
+        self.ai_notice = Some(offers);
+    }
+
+    fn show_notice_for(&mut self, time: Duration, ok: bool, message: &str, cx: &mut Context<Self>) {
         self.notice_seq = self.notice_seq.wrapping_add(1);
         let seq = self.notice_seq;
         self.notice = Some((ok, message.to_string()));
         self.notice_undo = None;
+        self.ai_notice = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(NOTICE_DURATION).await;
+            cx.background_executor().timer(time).await;
             let _ = this.update(cx, |this, cx| {
                 if this.notice_seq == seq {
                     this.notice = None;
                     this.notice_undo = None;
+                    this.ai_notice = None;
                     cx.notify();
                 }
             });
@@ -1370,6 +1422,9 @@ impl SpikeApp {
         preferences.restore_last_page = self.restore_last_page;
         preferences.refresh_ms = self.refresh_ms;
         preferences.network_use = self.network_use;
+        preferences.ai_tools = self.ai_tools;
+        preferences.ai_device_names = self.ai_device_names;
+        preferences.ai_backup = self.ai_backup.clone();
         preferences.active_layout = self.layouts.active().id.clone();
         preferences.layout_order = self
             .layouts
@@ -1702,6 +1757,9 @@ impl SpikeApp {
         self.restore_last_page = true;
         self.refresh_ms = 1000;
         self.network_use = None;
+        self.ai.listen(false);
+        self.ai_tools = false;
+        self.ai_device_names = false;
         self.refresh_interval.store(1000, Ordering::Relaxed);
         self.layouts.reset_built_ins();
         self.switcher = SwitcherPosition::default();
@@ -2261,6 +2319,15 @@ impl SpikeApp {
                 cx.notify();
                 return;
             }
+            ModalState::RestoreLayouts(layouts) => {
+                if key == "escape" {
+                    self.modal = ModalState::None;
+                } else if key == "enter" {
+                    self.restore_layouts(layouts, cx);
+                }
+                cx.notify();
+                return;
+            }
             ModalState::DeleteCommand { id, name } => {
                 if key == "escape" {
                     self.modal = ModalState::None;
@@ -2781,6 +2848,9 @@ impl Render for SpikeApp {
                 .notice_undo
                 .as_ref()
                 .is_some_and(|undo| undo.applies_to(&self.layouts));
+            let offers = self.ai_notice.clone().filter(|offers| {
+                *offers != AiNotice::Undo || self.ai.can_undo(&self.layouts, self.theme_mode)
+            });
             root = root.child(
                 div()
                     .id("spike-notice")
@@ -2817,6 +2887,24 @@ impl Render for SpikeApp {
                             cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.undo_quick_hide(cx);
+                            }),
+                        ))
+                    }))
+                    .children(offers.map(|offers| {
+                        let label = match offers {
+                            AiNotice::Undo => "Undo",
+                            AiNotice::Review(_) => "Look at it",
+                        };
+                        div().flex_shrink_0().child(flat_action_button(
+                            "notice-ai",
+                            label,
+                            true,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                match &offers {
+                                    AiNotice::Undo => this.undo_ai(cx),
+                                    AiNotice::Review(id) => this.review_command(id, cx),
+                                }
                             }),
                         ))
                     })),
@@ -2856,6 +2944,10 @@ impl Render for SpikeApp {
             }
             ModalState::RunOwn(ready) => {
                 let card = run_dialog(&ready, cx);
+                root = root.children(modal_layer(card, true, cx));
+            }
+            ModalState::RestoreLayouts(layouts) => {
+                let card = restore_dialog(&layouts, cx);
                 root = root.children(modal_layer(card, true, cx));
             }
             ModalState::DeleteCommand { id, name } => {
@@ -4020,6 +4112,7 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
             "Your commands",
             commands_settings(app, cx),
         ))
+        .child(settings_section("AI tools", ai_settings(app, cx)))
         .child(settings_section(
             "Integration",
             network_settings(app, cx)
@@ -4848,6 +4941,15 @@ mod tests {
         assert!(preferences.layout_order.is_empty());
         assert_eq!(preferences.switcher, "sidebar");
         assert_eq!(preferences.widths[4], 140.0);
+    }
+
+    #[test]
+    fn ai_tools_are_off_until_someone_turns_them_on() {
+        let fresh = UiPrefs::default();
+        assert!(!fresh.ai_tools && !fresh.ai_device_names);
+        // Also after an update from a version that did not have them.
+        let old: UiPrefs = serde_json::from_str("{}").unwrap();
+        assert!(!old.ai_tools && !old.ai_device_names);
     }
 
     #[test]

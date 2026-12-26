@@ -17,7 +17,7 @@ mod tree;
 
 pub use assist::{
     AssistError, Changed, DeviceNames, Edit, MAX_EDITS, MAX_LAYOUTS, NamedDevice, change_layout,
-    create_layout, rename_layout, switch_layout,
+    create_layout, rename_layout, switch_layout, take_back,
 };
 pub use command::{ActionResult, AppCommand, ProcessTarget, ServiceAction};
 pub use devices::{

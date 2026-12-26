@@ -12,6 +12,7 @@ use tm_core::{
     own_part_id, part,
 };
 
+use crate::ai_tools::{APPROVED_PLACE, approve};
 use crate::text_field::{FieldKey, TextField};
 use crate::theme::rgb;
 use crate::{DIM, MUTED, ModalState, SpikeApp, TEXT};
@@ -73,6 +74,15 @@ pub(crate) struct CommandDraft {
     target: CommandTarget,
     /// Whether that process is only an example.
     example: bool,
+    /// Set for a suggestion that waits for the person's OK.
+    suggestion: Option<Suggestion>,
+}
+
+#[derive(Debug, Clone)]
+struct Suggestion {
+    from: String,
+    /// Name of the command it would change.
+    replaces: Option<String>,
 }
 
 impl CommandDraft {
@@ -104,7 +114,26 @@ impl CommandDraft {
                 path: Some(r"C:\Apps\example.exe".to_string()),
             }),
             example,
+            suggestion: None,
         }
+    }
+
+    /// A suggestion to look at. The keyboard starts on "Later", so that
+    /// pressing Enter by accident agrees to nothing.
+    pub(crate) fn review(
+        command: &OwnCommand,
+        replaces: Option<String>,
+        selected: Option<CommandTarget>,
+    ) -> Self {
+        let mut draft = Self::edit(command, selected);
+        if let Approval::Waiting { from, .. } = &command.approval {
+            draft.suggestion = Some(Suggestion {
+                from: from.clone(),
+                replaces,
+            });
+        }
+        draft.set_focus(DraftFocus::Cancel);
+        draft
     }
 
     pub(crate) fn edit(command: &OwnCommand, selected: Option<CommandTarget>) -> Self {
@@ -387,20 +416,32 @@ impl SpikeApp {
             .id
             .clone()
             .unwrap_or_else(|| self.own_commands.new_id());
-        let command = draft.command(id.clone());
+        let mut command = draft.command(id.clone());
         let name = command.name.clone();
+        let mut place = draft.place;
+        if draft.suggestion.is_some() {
+            let (approved, done) = approve(command, &self.own_commands);
+            // One that changes another command is shown where that one is.
+            place = done.is_none().then_some(APPROVED_PLACE);
+            if let Some(done) = done {
+                self.own_commands.delete(&done);
+            }
+            command = approved;
+        }
+        let id = command.id.clone();
         self.own_commands.put(command);
         self.modal = ModalState::None;
         if !self.save_commands(cx) {
             return;
         }
-        let shown = draft.place.filter(|_| new).and_then(|(area, index)| {
+        let shown = place.and_then(|(area, index)| {
             let part = part(area, &own_part_id(&id))?;
             Some((part, index))
         });
         match shown {
             Some((part, index)) => self.add_part(part, index, cx),
             None => {
+                self.after_layout_change();
                 let what = if new { "added" } else { "saved" };
                 self.show_notice(true, &format!("{name} {what}."), cx);
             }
@@ -616,6 +657,23 @@ pub(crate) fn command_dialog(draft: &CommandDraft, cx: &mut Context<SpikeApp>) -
             .child(error.to_string()),
     };
     let new = draft.id.is_none();
+    let suggested = draft.suggestion.is_some();
+    let (title, save) = match (suggested, new) {
+        (true, _) => ("Suggested command", "Approve"),
+        (false, true) => ("New command", "Add"),
+        (false, false) => ("Edit command", "Save"),
+    };
+    let about = draft.suggestion.as_ref().map(|suggestion| {
+        let change = suggestion
+            .replaces
+            .as_ref()
+            .map(|name| format!(" It would change your command {name}."))
+            .unwrap_or_default();
+        div().text_color(rgb(MUTED)).child(format!(
+            "{} suggests this.{change} It only runs once you approve it, so check what it starts.",
+            suggestion.from
+        ))
+    });
     let mut buttons = div().flex().flex_row().items_center().gap_2();
     if !new {
         buttons = buttons.child(dialog_button(
@@ -633,7 +691,7 @@ pub(crate) fn command_dialog(draft: &CommandDraft, cx: &mut Context<SpikeApp>) -
         .child(dialog_button(
             draft,
             "command-cancel",
-            "Cancel",
+            if suggested { "Later" } else { "Cancel" },
             DraftFocus::Cancel,
             false,
             true,
@@ -642,7 +700,7 @@ pub(crate) fn command_dialog(draft: &CommandDraft, cx: &mut Context<SpikeApp>) -
         .child(dialog_button(
             draft,
             "command-save",
-            if new { "Add" } else { "Save" },
+            save,
             DraftFocus::Save,
             true,
             preview.is_ok(),
@@ -738,8 +796,9 @@ pub(crate) fn command_dialog(draft: &CommandDraft, cx: &mut Context<SpikeApp>) -
             div()
                 .text_xl()
                 .font_weight(gpui::FontWeight::BOLD)
-                .child(if new { "New command" } else { "Edit command" }),
+                .child(title),
         )
+        .children(about)
         .child(row("Name", vec![name]))
         .child(row("Program", program))
         .child(row("Options", vec![options]))
@@ -838,6 +897,18 @@ mod tests {
         let mut edit = CommandDraft::edit(&command, None);
         assert_eq!(count(&mut edit).len(), DraftFocus::ALL.len());
         assert_eq!(edit.command("a1".to_string()), command);
+    }
+
+    #[test]
+    fn enter_does_not_approve_a_suggestion_by_accident() {
+        let mut command = draft("cmd", "").command("a1".to_string());
+        command.approval = Approval::Waiting {
+            from: "A tool".to_string(),
+            replaces: None,
+        };
+        let review = CommandDraft::review(&command, None, None);
+        assert_eq!(review.focus, DraftFocus::Cancel);
+        assert!(review.preview().is_ok(), "it is shown in full");
     }
 
     #[test]
