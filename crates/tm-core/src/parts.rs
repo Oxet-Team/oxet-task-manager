@@ -1,6 +1,14 @@
 //! Catalog of every interface part a layout can show, hide, or move.
 //!
 //! Part IDs are saved in layout files, so a published ID never changes.
+//!
+//! The person's own commands are parts too. They are not in the catalog, but
+//! [`part`] finds them like any other.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
+use crate::own_command::MAX_COMMAND_NAME;
 
 /// Kinds of device on the Performance page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1587,7 +1595,89 @@ pub fn catalog() -> &'static [PartSpec] {
     CATALOG
 }
 
+/// Areas that can show the person's own commands.
+pub const COMMAND_AREAS: [Area; 4] = [
+    Area::Menu,
+    Area::DetailsMenu,
+    Area::Toolbar,
+    Area::DetailsToolbar,
+];
+
+const OWN_PREFIX: &str = "command:";
+
+thread_local! {
+    /// The person's own commands, by command ID. Only the interface thread
+    /// works with layouts, so this belongs to a thread.
+    static OWN_PARTS: RefCell<BTreeMap<String, &'static [PartSpec]>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Part ID of an own command, as saved in layouts.
+pub fn own_part_id(command: &str) -> String {
+    format!("{OWN_PREFIX}{command}")
+}
+
+/// Command ID behind a part, if it is an own command.
+pub fn own_command_id(part: &str) -> Option<&str> {
+    part.strip_prefix(OWN_PREFIX)
+}
+
+/// Make an own command available as a part, or give it a new name.
+///
+/// Parts are used everywhere as `&'static`, so each name a command has had is
+/// kept until Oxet closes. That is well under 1 KB.
+pub fn set_own_part(command: &str, name: &str) {
+    let label: String = crate::model::one_line(name)
+        .trim()
+        .chars()
+        .take(MAX_COMMAND_NAME)
+        .collect();
+    OWN_PARTS.with_borrow_mut(|parts| {
+        if parts
+            .get(command)
+            .is_some_and(|known| known[0].label == label)
+        {
+            return;
+        }
+        let id: &'static str = own_part_id(command).leak();
+        let label: &'static str = label.leak();
+        let specs = COMMAND_AREAS.map(|area| {
+            spec(
+                0,
+                area,
+                id,
+                label,
+                "One of your own commands.",
+                NOWHERE,
+                DataNeeds::NONE,
+            )
+        });
+        parts.insert(command.to_string(), Box::leak(Box::new(specs)));
+    });
+}
+
+pub fn forget_own_part(command: &str) {
+    OWN_PARTS.with_borrow_mut(|parts| parts.remove(command));
+}
+
+/// Own commands an area can show, by name.
+pub fn own_parts(area: Area) -> Vec<&'static PartSpec> {
+    let mut own: Vec<&'static PartSpec> = OWN_PARTS.with_borrow(|parts| {
+        parts
+            .values()
+            .filter_map(|specs| specs.iter().find(|part| part.area == area))
+            .collect()
+    });
+    own.sort_by_key(|part| (part.label.to_lowercase(), part.id));
+    own
+}
+
 pub fn part(area: Area, id: &str) -> Option<&'static PartSpec> {
+    if let Some(command) = own_command_id(id) {
+        return OWN_PARTS.with_borrow(|parts| {
+            let specs: &'static [PartSpec] = parts.get(command)?;
+            specs.iter().find(|part| part.area == area)
+        });
+    }
     CATALOG
         .iter()
         .find(|part| part.area == area && part.id == id)

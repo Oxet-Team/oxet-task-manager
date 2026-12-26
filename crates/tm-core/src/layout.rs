@@ -6,7 +6,8 @@ use std::fmt;
 
 use crate::devices::{DeviceRef, DeviceSetup, GraphSize, PerformanceSetup, Scope};
 use crate::parts::{
-    Area, BuiltIn, CATALOG_REVISION, DataNeeds, DeviceKind, Page, PartSpec, catalog, part,
+    Area, BuiltIn, CATALOG_REVISION, COMMAND_AREAS, DataNeeds, DeviceKind, Page, PartSpec, catalog,
+    own_parts, part,
 };
 
 /// Columns that tell rows apart. At least one always stays visible.
@@ -279,7 +280,19 @@ impl LayoutContent {
                 .flat_map(|area| hidden_in(&scope, *area))
                 .collect::<Vec<_>>()
         });
-        shared.chain(own).collect()
+        // A command is only listed when it is nowhere to be found.
+        let commands = own_parts(Area::Menu)
+            .into_iter()
+            .filter(|part| {
+                !COMMAND_AREAS
+                    .into_iter()
+                    .any(|area| self.shows(area, part.id))
+            })
+            .map(|part| HiddenPart {
+                part,
+                scope: Scope::Shared,
+            });
+        shared.chain(own).chain(commands).collect()
     }
 
     /// Data this layout can put on screen. A tab counts even when it is not
@@ -1515,6 +1528,47 @@ mod tests {
                 .iter()
                 .all(|name| name.chars().count() <= MAX_NAME_CHARS)
         );
+    }
+
+    #[test]
+    fn an_own_part_can_be_hidden_moved_and_added_back() {
+        use crate::parts::{own_part_id, set_own_part};
+        set_own_part("one", "Zip it");
+        let id = own_part_id("one");
+        for area in COMMAND_AREAS {
+            let mut set = LayoutSet::built_ins();
+            assert!(!set.active().content.shows(area, &id), "{area:?}");
+            let listed = |set: &LayoutSet| {
+                let hidden = set.active().content.hidden_parts();
+                hidden.into_iter().find(|hidden| hidden.part.id == id)
+            };
+            assert_eq!(listed(&set).unwrap().part.area, Area::Menu);
+            set.show(area, &id);
+            set.move_part(area, &id, 0);
+            assert_eq!(set.active().content.visible(area)[0].label, "Zip it");
+            assert!(set.active().edited);
+            assert_eq!(listed(&set), None, "shown somewhere");
+            set.hide(area, &id).unwrap();
+            set.add_back(&listed(&set).unwrap());
+            assert!(set.active().content.shows(Area::Menu, &id));
+        }
+        // Nowhere else.
+        assert!(part(Area::Columns, &id).is_none());
+        // A new name reaches every layout at once.
+        set_own_part("one", "Pack it");
+        assert_eq!(part(Area::Menu, &id).unwrap().label, "Pack it");
+    }
+
+    #[test]
+    fn reset_hides_commands_but_keeps_them() {
+        use crate::parts::{own_part_id, own_parts, set_own_part};
+        set_own_part("one", "Zip it");
+        let id = own_part_id("one");
+        let mut set = LayoutSet::built_ins();
+        set.show(Area::Toolbar, &id);
+        set.reset_active();
+        assert!(!set.active().content.shows(Area::Toolbar, &id));
+        assert_eq!(own_parts(Area::Toolbar).len(), 1);
     }
 
     #[test]

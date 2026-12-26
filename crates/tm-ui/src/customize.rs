@@ -16,7 +16,7 @@ use std::rc::Rc;
 use tm_core::{
     AppCommand, Area, DeviceKind, DeviceRef, EditHistory, GraphSize, LayoutContent, LayoutError,
     LayoutSet, ListSide, Page, PartSpec, PerformanceSetup, Scope, Side, TabBar, TabStyle, catalog,
-    part,
+    own_parts, part,
 };
 
 use crate::reveal::{RevealRequest, reveal_marker};
@@ -278,7 +278,9 @@ fn addable_parts(
         .map(|(title, area)| {
             let parts = catalog()
                 .iter()
-                .filter(|part| part.area == area && !content.shows_for(area, part.id, &place.scope))
+                .filter(|part| part.area == area)
+                .chain(own_parts(area))
+                .filter(|part| !content.shows_for(area, part.id, &place.scope))
                 .filter(|part| area != Area::Bar || place.shape.has_room_for(part.id))
                 .map(Addable::Part)
                 .collect::<Vec<_>>();
@@ -1440,10 +1442,8 @@ pub(crate) fn editable(
     let drop = state
         .and_then(|state| state.drop.as_ref())
         .filter(|target| target.area == area && target.id == id);
-    let key = catalog()
-        .iter()
-        .position(|part| part.area == area && part.id == id)
-        .unwrap_or_default();
+    // Every part stays at one address, own commands included.
+    let key = std::ptr::from_ref(spec) as usize;
     let line = drop.map(|target| flow.drop_line(target.after));
 
     let mut remove = div()
@@ -2304,6 +2304,7 @@ pub(crate) fn with_zone_menu<E: InteractiveElement>(
 mod tests {
     use super::*;
     use gpui::size;
+    use tm_core::{own_part_id, set_own_part};
 
     #[test]
     fn no_command_reaches_the_worker_while_customizing() {
@@ -2492,6 +2493,26 @@ mod tests {
         };
         assert_eq!(offered(only), 1);
         assert_eq!(offered(Scope::Shared), 0);
+    }
+
+    #[test]
+    fn own_commands_can_be_added_where_they_are_not_shown() {
+        set_own_part("one", "Zip it");
+        let mut set = LayoutSet::built_ins();
+        let offered = |set: &LayoutSet, area: Area| {
+            addable_parts(
+                &set.active().content,
+                &place(Page::Processes),
+                Zone::of(area),
+            )
+            .into_iter()
+            .flat_map(|(_, parts)| parts)
+            .any(|part| part.label() == "Zip it")
+        };
+        assert!(offered(&set, Area::Toolbar) && offered(&set, Area::Menu));
+        assert!(!offered(&set, Area::Columns));
+        set.show(Area::Menu, &own_part_id("one"));
+        assert!(offered(&set, Area::Toolbar) && !offered(&set, Area::Menu));
     }
 
     #[test]

@@ -38,7 +38,8 @@ pub use own_command::{
     Approval, CommandError, CommandTarget, MAX_COMMAND_NAME, OwnCommand, Prepared,
 };
 pub use parts::{
-    Area, BuiltIn, CATALOG_REVISION, DataNeeds, DeviceKind, Page, PartSpec, catalog, part,
+    Area, BuiltIn, CATALOG_REVISION, COMMAND_AREAS, DataNeeds, DeviceKind, Page, PartSpec, catalog,
+    forget_own_part, own_command_id, own_part_id, own_parts, part, set_own_part,
 };
 pub use query::{ProcessSort, ProcessSortColumn, SortDirection, filter_processes, sort_processes};
 pub use tracker::RateTracker;

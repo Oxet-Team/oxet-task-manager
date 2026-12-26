@@ -1,6 +1,7 @@
 //! GPUI presentation layer for Oxet Task Manager.
 
 mod app_logo;
+mod command_store;
 mod customize;
 mod data_table;
 mod details_page;
@@ -29,6 +30,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use app_logo::AppLogo;
+use command_store::CommandStore;
 use customize::{
     CommandGate, CustomizeState, GateError, PartMenu, QuickUndo, Spots, Zone, customize_bar,
     customize_popups, header_add_chip, with_zone_menu,
@@ -1099,6 +1101,8 @@ struct SpikeApp {
     services_selected: Option<String>,
     layouts: LayoutSet,
     layout_store: LayoutStore,
+    #[allow(dead_code)]
+    own_commands: CommandStore,
     switcher: SwitcherPosition,
     /// The last save failed and the user has been told.
     save_failed: bool,
@@ -1202,6 +1206,7 @@ impl SpikeApp {
         let network_use = preferences.network_use;
         let refresh_ms = preferences.refresh_ms;
         refresh_interval.store(refresh_ms, Ordering::Relaxed);
+        let own_commands = CommandStore::load(UiPrefs::path().with_file_name("commands.json"));
         let mut layout_store = LayoutStore::new(LayoutStore::default_dir());
         let loaded = layout_store.load(
             &preferences.layout_order,
@@ -1231,10 +1236,14 @@ impl SpikeApp {
             let _ = this.save_now();
         })
         .detach();
-        if !loaded.damaged.is_empty() {
+        let mut damaged = loaded.damaged;
+        if own_commands.is_damaged() {
+            damaged.push("commands.json".to_string());
+        }
+        if !damaged.is_empty() {
             let message = format!(
-                "Could not read these layouts, so they were skipped: {}",
-                loaded.damaged.join(", ")
+                "Could not read these files, so they were skipped: {}",
+                damaged.join(", ")
             );
             cx.defer(move |cx| {
                 let _ = this_later.update(cx, |this: &mut Self, cx| {
@@ -1299,6 +1308,7 @@ impl SpikeApp {
             services_selected: None,
             layouts: loaded.set,
             layout_store,
+            own_commands,
             switcher,
             save_failed: false,
             switcher_menu: None,
