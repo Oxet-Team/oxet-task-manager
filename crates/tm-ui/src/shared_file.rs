@@ -94,7 +94,9 @@ impl SharedFile {
             Found::Text(now) => self.written.as_deref() == Some(now),
             Found::Unusable(_) | Found::Busy => false,
         };
-        if refused {
+        // Never read, for example because another program had it open.
+        let unknown = there && self.written.is_none() && !self.shared;
+        if refused || unknown {
             set_aside(&self.path)?;
         } else if !seen && self.shared {
             return Ok(false);
@@ -107,5 +109,27 @@ impl SharedFile {
         write_safely(&self.path, &text)?;
         self.accept(text);
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command_store::tests::Folder;
+
+    #[test]
+    fn a_file_nobody_could_read_is_never_written_over() {
+        let folder = Folder::new("unread");
+        let path = folder.0.join("a.json");
+        std::fs::write(&path, "theirs").unwrap();
+        // Another program had it open while Oxet started, so it is unknown.
+        let mut file = SharedFile::new(path.clone());
+        assert!(file.write("mine".to_string()).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
+        let kept = std::fs::read_to_string(folder.0.join("a.json.damaged"));
+        assert_eq!(kept.unwrap(), "theirs");
+        // From here on it is Oxet's own.
+        assert!(file.write("mine 2".to_string()).unwrap());
+        assert!(!folder.0.join("a.json.damaged-2").exists());
     }
 }

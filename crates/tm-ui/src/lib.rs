@@ -1513,6 +1513,9 @@ impl SpikeApp {
             let _ = this.update(cx, |this, cx| {
                 if this.prefs_seq == seq {
                     let saved = this.save_now();
+                    if this.layout_store.has_waiting() {
+                        this.look_later(cx);
+                    }
                     if saved.is_err() && !this.save_failed {
                         this.show_notice(
                             false,

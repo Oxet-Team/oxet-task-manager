@@ -20,6 +20,8 @@ use crate::format::{MAX_FILE, Mistake, check, layout_shape, merge, without_mark}
 const FILE_VERSION: u32 = 1;
 const MAX_NAME_CHARS: usize = 30;
 const MAX_LAYOUTS: usize = 50;
+/// Files that are looked at. Oxet's own layouts are always among them.
+const MAX_FILES: usize = 200;
 
 /// Where the layout switcher is shown. Applies to every layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -519,6 +521,10 @@ pub struct LayoutStore {
     written: HashMap<String, String>,
     /// Texts with a mistake that was already named.
     refused: HashMap<String, String>,
+    /// The folder has too many files, which was already said.
+    crowded: bool,
+    /// A layout was not saved, because someone else changed its file.
+    waiting: bool,
     /// Look for changes by others, and never write over them unseen.
     pub(crate) shared: bool,
 }
@@ -530,6 +536,8 @@ impl LayoutStore {
             known: BTreeSet::new(),
             written: HashMap::new(),
             refused: HashMap::new(),
+            crowded: false,
+            waiting: false,
             shared: false,
         }
     }
@@ -624,9 +632,26 @@ impl LayoutStore {
     /// Each change and each mistake is found once.
     pub(crate) fn outside(&mut self, set: &LayoutSet, present: &[DeviceRef]) -> Outside {
         let mut found = Outside::default();
+        let mut crowd = None;
         // Names of new layouts count too.
         let mut after = set.clone();
-        let stems = layout_files(&self.dir);
+        let mut stems = layout_files(&self.dir);
+        let crowded = stems.len() > MAX_FILES;
+        if crowded {
+            let own = |stem: &String| self.known.contains(stem);
+            stems.sort_by_key(|stem| !own(stem));
+            stems.truncate(MAX_FILES);
+            if !std::mem::replace(&mut self.crowded, true) {
+                crowd = Some((
+                    "layouts".to_string(),
+                    Mistake::new(format!(
+                        "The folder has more than {MAX_FILES} files, so some were not read."
+                    )),
+                ));
+            }
+        } else {
+            self.crowded = false;
+        }
         for stem in &stems {
             let path = self.path(stem);
             let (text, unusable) = match read_file(&path) {
@@ -676,6 +701,7 @@ impl LayoutStore {
                 }
             }
         }
+        found.mistakes.extend(crowd);
         for layout in set.layouts() {
             let gone = !stems.contains(&layout.id) && !self.path(&layout.id).exists();
             if gone && self.written.remove(&layout.id).is_some() {
@@ -683,6 +709,10 @@ impl LayoutStore {
             }
         }
         found
+    }
+
+    pub(crate) fn has_waiting(&self) -> bool {
+        self.waiting
     }
 
     /// Whether a file may be written: nobody else changed it unseen. One with
@@ -710,6 +740,7 @@ impl LayoutStore {
     /// others; the first error is returned at the end.
     pub fn save(&mut self, set: &LayoutSet, prune: bool) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
+        self.waiting = false;
         let mut result = Ok(());
         for layout in set.layouts() {
             if !is_valid_id(&layout.id) || set.reserved_ids().contains(&layout.id) {
@@ -722,7 +753,10 @@ impl LayoutStore {
             match self.may_write(&layout.id) {
                 Ok(true) => {}
                 // Looked at first. A later save writes it.
-                Ok(false) => continue,
+                Ok(false) => {
+                    self.waiting = true;
+                    continue;
+                }
                 Err(error) => {
                     result = result.and(Err(error));
                     continue;
@@ -1541,6 +1575,33 @@ mod tests {
         store.save(&set, true).unwrap();
         assert!(!dir.read("full.json").contains("[\"pid\"]"));
         assert!(store.outside(&set, &[]).kept.is_empty());
+    }
+
+    #[test]
+    fn a_save_that_had_to_wait_is_remembered() {
+        let (dir, mut store, mut set) = shared();
+        assert!(!store.has_waiting());
+        set.hide(Area::Columns, "gpu").unwrap();
+        dir.write("full.json", "{}");
+        store.save(&set, true).unwrap();
+        assert!(store.has_waiting());
+        store.outside(&set, &[]);
+        store.save(&set, true).unwrap();
+        assert!(!store.has_waiting());
+    }
+
+    #[test]
+    fn a_folder_full_of_files_does_not_slow_oxet_down() {
+        let (dir, mut store, set) = shared();
+        for number in 0..MAX_FILES {
+            dir.write(&format!("z{number:03}.json"), "{");
+        }
+        let found = store.outside(&set, &[]);
+        assert_eq!(found.mistakes.len(), MAX_FILES - 3 + 1);
+        let (file, mistake) = found.mistakes.last().unwrap();
+        assert_eq!(file, "layouts");
+        assert!(mistake.message.contains("more than 200 files"), "{mistake}");
+        assert!(store.outside(&set, &[]).mistakes.is_empty(), "said once");
     }
 
     #[test]
