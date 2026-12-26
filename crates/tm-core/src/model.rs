@@ -262,7 +262,7 @@ pub struct ProcessReading {
     /// so it is never used to identify or classify a process.
     pub description: Option<String>,
     pub parent_pid: u32,
-    /// Full executable path, when the process can be opened.
+    /// Full executable path. Parts of Windows itself have none.
     pub executable_path: Option<String>,
     /// True when the executable lives under the Windows directory or is a
     /// known protected system process without a readable image path.

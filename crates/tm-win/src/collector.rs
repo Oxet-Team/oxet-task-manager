@@ -128,7 +128,7 @@ impl WindowsCollector {
     /// Collect system-wide and per-process counters.
     ///
     /// Processes that cannot be opened (protected or elevated processes) still
-    /// have all their numbers, but no path, publisher or command line.
+    /// have their numbers, path and publisher, but no command line or user.
     ///
     /// Data outside `needs` is not collected at all, and is left empty rather
     /// than zero.
@@ -251,7 +251,8 @@ impl WindowsCollector {
             None => {
                 let path = opened
                     .as_ref()
-                    .and_then(|handle| query_full_image_path(handle.0));
+                    .and_then(|handle| query_full_image_path(handle.0))
+                    .or_else(|| process_list::image_path(pid));
                 self.path_by_key.insert(key, path.clone());
                 path
             }
@@ -980,6 +981,22 @@ mod tests {
             assert!(process.working_set_bytes.is_some(), "{}", process.name);
             assert!(process.private_working_set_bytes.is_some());
             assert!(process.key.start_time_100ns > 0, "{}", process.name);
+        }
+    }
+
+    #[test]
+    fn windows_own_processes_are_known_without_access() {
+        let mut collector = WindowsCollector::new(DataNeeds::NONE);
+        let processes = collector.collect(DataNeeds::NONE).unwrap().processes;
+        // A normal user cannot open any of these.
+        for name in ["smss.exe", "csrss.exe", "services.exe"] {
+            let process = processes.iter().find(|p| p.name == name).unwrap();
+            let path = process.executable_path.as_deref().expect(name);
+            assert!(std::path::Path::new(path).is_file(), "{path}");
+            assert!(path.ends_with(name), "{path}");
+            assert!(process.is_windows_image, "{name}");
+            assert!(process.publisher.is_some(), "{name}");
+            assert!(process.description.is_some(), "{name}");
         }
     }
 

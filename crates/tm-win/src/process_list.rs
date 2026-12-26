@@ -6,8 +6,22 @@
 use std::mem::{offset_of, size_of};
 use std::ptr;
 
-use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
+use windows::Wdk::System::SystemInformation::{
+    NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS, SystemProcessInformation,
+};
 use windows::Win32::Foundation::{NTSTATUS, STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING};
+use windows::Win32::Storage::FileSystem::{GetLogicalDrives, QueryDosDeviceW};
+use windows::core::{PCWSTR, PWSTR};
+
+/// `SystemProcessIdInformation`.
+const SYSTEM_PROCESS_ID_INFORMATION: SYSTEM_INFORMATION_CLASS = SYSTEM_INFORMATION_CLASS(88);
+
+/// `SYSTEM_PROCESS_ID_INFORMATION`: the process ID goes in, the name comes out.
+#[repr(C)]
+struct ImageName {
+    pid: usize,
+    name: UNICODE_STRING,
+}
 
 /// One process. Times and byte counts are totals since it started.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -105,6 +119,62 @@ pub fn read() -> windows::core::Result<Vec<ListedProcess>> {
     }
 }
 
+/// The program file of a process, without opening the process.
+pub fn image_path(pid: u32) -> Option<String> {
+    let mut buffer = [0u16; 1024];
+    let mut request = ImageName {
+        pid: pid as usize,
+        name: UNICODE_STRING {
+            Length: 0,
+            MaximumLength: size_of_val(&buffer) as u16,
+            Buffer: PWSTR(buffer.as_mut_ptr()),
+        },
+    };
+    let mut returned = 0u32;
+    // SAFETY: `request` has the layout Windows expects, and the text buffer it
+    // points to is writable for `MaximumLength` bytes.
+    let status = unsafe {
+        NtQuerySystemInformation(
+            SYSTEM_PROCESS_ID_INFORMATION,
+            (&raw mut request).cast(),
+            size_of::<ImageName>() as u32,
+            &mut returned,
+        )
+    };
+    status.ok().ok()?;
+    let units = usize::from(request.name.Length) / 2;
+    let internal = String::from_utf16_lossy(buffer.get(..units)?);
+    drive_path(&internal, &drives())
+}
+
+/// Drive letters with the internal name of the volume behind each.
+fn drives() -> Vec<(char, String)> {
+    // SAFETY: Takes no arguments.
+    let present = unsafe { GetLogicalDrives() };
+    ('A'..='Z')
+        .enumerate()
+        .filter(|(index, _)| present & (1 << index) != 0)
+        .filter_map(|(_, letter)| {
+            let drive = [letter as u16, u16::from(b':'), 0];
+            let mut target = [0u16; 512];
+            // SAFETY: `drive` is NUL-terminated and `target` is writable.
+            let length = unsafe { QueryDosDeviceW(PCWSTR(drive.as_ptr()), Some(&mut target)) };
+            let text = target.get(..length as usize)?;
+            let end = text.iter().position(|&unit| unit == 0)?;
+            (end > 0).then(|| (letter, String::from_utf16_lossy(&text[..end])))
+        })
+        .collect()
+}
+
+/// The path as people know it, from the form Windows uses internally.
+fn drive_path(internal: &str, drives: &[(char, String)]) -> Option<String> {
+    drives.iter().find_map(|(letter, volume)| {
+        let rest = internal.strip_prefix(volume.as_str())?;
+        // Volume 1 is not the start of volume 12.
+        rest.starts_with('\\').then(|| format!("{letter}:{rest}"))
+    })
+}
+
 /// Read the entries in the first `length` bytes.
 fn parse(buffer: &[u64], length: usize) -> Vec<ListedProcess> {
     let start = buffer.as_ptr().cast::<u8>();
@@ -184,6 +254,36 @@ mod tests {
         let processes = parse(&buffer, usize::MAX);
         assert_eq!(processes.len(), 1);
         assert_eq!((processes[0].pid, processes[0].name.as_str()), (77, ""));
+    }
+
+    #[test]
+    fn internal_paths_get_their_drive_letter() {
+        let drives = [
+            ('C', r"\Device\HarddiskVolume1".to_string()),
+            ('D', r"\Device\HarddiskVolume12".to_string()),
+        ];
+        let path = |internal| drive_path(internal, &drives);
+        assert_eq!(
+            path(r"\Device\HarddiskVolume12\Tools\a.exe").as_deref(),
+            Some(r"D:\Tools\a.exe")
+        );
+        assert_eq!(
+            path(r"\Device\HarddiskVolume1\Windows\b.exe").as_deref(),
+            Some(r"C:\Windows\b.exe")
+        );
+        // No drive letter, another PC, and a name that is no path at all.
+        assert_eq!(path(r"\Device\HarddiskVolume3\c.exe"), None);
+        assert_eq!(path(r"\Device\Mup\server\share\d.exe"), None);
+        assert_eq!(path("MemCompression"), None);
+        assert_eq!(path(""), None);
+    }
+
+    #[test]
+    fn this_program_has_the_path_it_was_started_from() {
+        let own = std::env::current_exe().unwrap();
+        let path = image_path(std::process::id()).unwrap();
+        assert!(path.eq_ignore_ascii_case(own.to_str().unwrap()), "{path}");
+        assert_eq!(image_path(4), None);
     }
 
     #[test]

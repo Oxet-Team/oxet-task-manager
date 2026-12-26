@@ -165,7 +165,7 @@ These are our own clearly stated definitions, not exact Windows Task Manager par
 - **Efficiency mode:** `ProcessPowerThrottling` state has `PROCESS_POWER_THROTTLING_EXECUTION_SPEED`; blank otherwise.
 - **Publisher:** `CompanyName` from the executable's version resource; `—` when unavailable or access is denied.
 
-CPU, RAM, disk, threads and handles come from one list Windows keeps for every process, so they are also right for protected processes and those of other users. Processes that cannot be opened have no path, publisher or command line.
+CPU, RAM, disk, threads and handles come from one list Windows keeps for every process, so they are also right for protected processes and those of other users. Their path, icon and publisher are known too. Only the command line, user name, priority and architecture need access to the process.
 
 ## Initial resource targets
 
