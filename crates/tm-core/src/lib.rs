@@ -8,6 +8,7 @@ mod format;
 mod group;
 mod layout;
 mod model;
+mod own_command;
 mod parts;
 mod query;
 mod tracker;
@@ -32,6 +33,9 @@ pub use model::{
     IntegrationStatus, NetworkAccess, NetworkDeviceSnapshot, ProcessDetails, ProcessKey,
     ProcessReading, ProcessSnapshot, ServiceSnapshot, ServiceState, Snapshot, SystemReading,
     SystemSnapshot, TaskManagerIntegration, clean_description, one_line,
+};
+pub use own_command::{
+    Approval, CommandError, CommandTarget, MAX_COMMAND_NAME, OwnCommand, Prepared,
 };
 pub use parts::{
     Area, BuiltIn, CATALOG_REVISION, DataNeeds, DeviceKind, Page, PartSpec, catalog, part,
