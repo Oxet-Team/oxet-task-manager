@@ -4681,6 +4681,18 @@ name = "tm-core"
 version = "0.2.0"
 
 [[package]]
+name = "tm-mcp"
+version = "0.2.0"
+dependencies = [
+ "flume",
+ "log",
+ "serde_json",
+ "tm-core",
+ "tm-net",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "tm-net"
 version = "0.2.0"
 dependencies = [

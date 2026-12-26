@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/tm-core",
+    "crates/tm-mcp",
     "crates/tm-net",
     "crates/tm-win",
     "crates/tm-ui",
@@ -18,6 +19,7 @@ authors = ["Oxet Team"]
 
 [workspace.dependencies]
 tm-core = { path = "crates/tm-core" }
+tm-mcp = { path = "crates/tm-mcp" }
 tm-net = { path = "crates/tm-net" }
 tm-win = { path = "crates/tm-win" }
 tm-ui = { path = "crates/tm-ui" }

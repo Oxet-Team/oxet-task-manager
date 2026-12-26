@@ -4,34 +4,19 @@
 //! totals. Oxet trusts the answer only from the service's own process, and
 //! never waits for it longer than a second.
 
-use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED,
-    ERROR_REVISION_MISMATCH, GENERIC_READ, GetLastError, HANDLE, HLOCAL, LocalFree, WAIT_OBJECT_0,
+    ERROR_ACCESS_DENIED, ERROR_PIPE_CONNECTED, ERROR_REVISION_MISMATCH,
 };
-use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-};
-use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_SHARE_NONE, FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
-    SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT, WriteFile,
-};
-use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
-};
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows::core::PCWSTR;
+use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
+use windows::Win32::System::Pipes::{ConnectNamedPipe, DisconnectNamedPipe};
 
 use crate::Totals;
+use crate::pipe_io::{Instance, Owned, Pipe, Until, code, create_instance, wide};
 use crate::protocol::{ENTRY_LEN, HEADER_LEN, MAGIC, decode_entries, decode_header, encode};
 
 pub const PIPE_NAME: &str = r"\\.\pipe\OxetNetworkHelper";
@@ -41,27 +26,6 @@ const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;0x12019b;;;IU)";
 /// Oxet needs one connection; the rest is for other signed-in users.
 const MAX_CLIENTS: u32 = 8;
 const PATIENCE: Duration = Duration::from_secs(1);
-
-/// A Windows handle that closes itself.
-struct Owned(HANDLE);
-
-// SAFETY: Pipe and event handles may be used from any thread.
-unsafe impl Send for Owned {}
-
-impl Drop for Owned {
-    fn drop(&mut self) {
-        // SAFETY: The handle was opened by this module and is closed once.
-        let _ = unsafe { CloseHandle(self.0) };
-    }
-}
-
-pub(crate) fn wide(value: &str) -> Vec<u16> {
-    value.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn code(error: windows::core::Error) -> u32 {
-    error.code().0 as u32 & 0xFFFF
-}
 
 /// Answers clients until the process ends.
 pub struct Server {
@@ -80,7 +44,7 @@ impl Server {
         let name = wide(name);
         let sddl = sddl.map(str::to_string);
         let answer = Arc::new(answer);
-        let mut next = create_instance(&name, sddl.as_deref(), true)?;
+        let mut next = instance(&name, sddl.as_deref(), true)?;
         let connected = clients.clone();
         thread::Builder::new()
             .name("net-accept".into())
@@ -89,7 +53,7 @@ impl Server {
                     let ready = wait_for_client(&next);
                     // Open the next one first, so the name is never free.
                     let following = loop {
-                        match create_instance(&name, sddl.as_deref(), false) {
+                        match instance(&name, sddl.as_deref(), false) {
                             Ok(pipe) => break pipe,
                             Err(_) => thread::sleep(Duration::from_millis(250)),
                         }
@@ -127,54 +91,15 @@ impl Server {
     }
 }
 
-fn create_instance(name: &[u16], sddl: Option<&str>, first: bool) -> Result<Owned, u32> {
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    if let Some(sddl) = sddl {
-        let sddl = wide(sddl);
-        // SAFETY: `sddl` is NUL-terminated and `descriptor` is writable.
-        unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                PCWSTR(sddl.as_ptr()),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                None,
-            )
-        }
-        .map_err(code)?;
-    }
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor.0,
-        bInheritHandle: false.into(),
-    };
-    let mut open_mode = PIPE_ACCESS_DUPLEX;
-    if first {
-        open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
-    }
-    // SAFETY: The name is NUL-terminated and the attributes outlive the call.
-    let pipe = unsafe {
-        CreateNamedPipeW(
-            PCWSTR(name.as_ptr()),
-            open_mode,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            MAX_CLIENTS,
-            16 * 1024,
-            64,
-            0,
-            Some(&attributes),
-        )
-    };
-    // SAFETY: Reads this thread's last error, set by the call above.
-    let error = unsafe { GetLastError() };
-    if !descriptor.0.is_null() {
-        // SAFETY: Allocated by the conversion above and freed once.
-        unsafe { LocalFree(Some(HLOCAL(descriptor.0))) };
-    }
-    if pipe.is_invalid() {
-        Err(error.0)
-    } else {
-        Ok(Owned(pipe))
-    }
+/// The service answers on threads of its own, so plain blocking reads do.
+fn instance(name: &[u16], sddl: Option<&str>, first: bool) -> Result<Owned, u32> {
+    create_instance(&Instance {
+        name,
+        sddl,
+        first,
+        overlapped: false,
+        most: MAX_CLIENTS,
+    })
 }
 
 fn wait_for_client(pipe: &Owned) -> bool {
@@ -232,103 +157,32 @@ fn write_blocking(pipe: &Owned, mut bytes: &[u8]) -> bool {
 
 /// Oxet's side of the pipe.
 pub struct Client {
-    pipe: Owned,
-    event: Owned,
+    pipe: Pipe,
 }
 
 impl Client {
     /// Connect to the pipe if `server_pid` is the process behind it.
     pub fn connect(name: &str, server_pid: u32) -> Result<Self, u32> {
-        let name = wide(name);
-        // SAFETY: The name is NUL-terminated. The flags keep the server from
-        // acting as this user.
-        let pipe = unsafe {
-            CreateFileW(
-                PCWSTR(name.as_ptr()),
-                GENERIC_READ.0 | FILE_WRITE_DATA.0,
-                FILE_SHARE_NONE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED
-                    | FILE_FLAGS_AND_ATTRIBUTES(SECURITY_SQOS_PRESENT.0 | SECURITY_ANONYMOUS.0),
-                None,
-            )
-        }
-        .map(Owned)
-        .map_err(code)?;
-        let mut owner = 0u32;
-        // SAFETY: `pipe` is a live pipe handle and `owner` is writable.
-        unsafe { GetNamedPipeServerProcessId(pipe.0, &mut owner) }.map_err(code)?;
-        if owner != server_pid {
+        let pipe = Pipe::open(name)?;
+        if pipe.server_pid()? != server_pid {
             return Err(ERROR_ACCESS_DENIED.0);
         }
-        // SAFETY: No pointers are passed; the event is manual-reset.
-        let event = unsafe { CreateEventW(None, true, false, None) }
-            .map(Owned)
-            .map_err(code)?;
-        Ok(Self { pipe, event })
+        Ok(Self { pipe })
     }
 
     /// Ask for the totals. After an error the connection is not usable.
     pub fn totals(&self) -> Result<Totals, u32> {
-        let deadline = Instant::now() + PATIENCE;
-        let mut request = MAGIC;
-        self.transfer(&mut request, true, deadline)?;
+        let until = Until::within(PATIENCE);
+        self.pipe.write(&MAGIC, until)?;
         let mut header = [0u8; HEADER_LEN];
-        self.transfer(&mut header, false, deadline)?;
+        self.pipe.read(&mut header, until)?;
         let header = decode_header(&header).ok_or(ERROR_REVISION_MISMATCH.0)?;
         let mut entries = vec![0u8; header.entries * ENTRY_LEN];
-        self.transfer(&mut entries, false, deadline)?;
+        self.pipe.read(&mut entries, until)?;
         match header.error {
             0 => Ok(decode_entries(&entries)),
             error => Err(error),
         }
-    }
-
-    /// Send or fill the whole buffer, giving up at the deadline.
-    fn transfer(&self, buffer: &mut [u8], send: bool, deadline: Instant) -> Result<(), u32> {
-        let mut done = 0;
-        while done < buffer.len() {
-            let mut overlapped = OVERLAPPED {
-                hEvent: self.event.0,
-                ..Default::default()
-            };
-            let state: *mut OVERLAPPED = &mut overlapped;
-            let rest = &mut buffer[done..];
-            // SAFETY: `rest` and `overlapped` stay alive until the operation
-            // has finished or been cancelled, both of which are waited for.
-            let started = unsafe {
-                if send {
-                    WriteFile(self.pipe.0, Some(rest), None, Some(state))
-                } else {
-                    ReadFile(self.pipe.0, Some(rest), None, Some(state))
-                }
-            };
-            let mut timed_out = false;
-            if let Err(error) = started {
-                let error = code(error);
-                if error != ERROR_IO_PENDING.0 {
-                    return Err(error);
-                }
-                let left = deadline.saturating_duration_since(Instant::now());
-                // SAFETY: The event is live; the operation is cancelled when
-                // the wait ends without it.
-                unsafe {
-                    if WaitForSingleObject(self.event.0, left.as_millis() as u32) != WAIT_OBJECT_0 {
-                        timed_out = true;
-                        let _ = CancelIoEx(self.pipe.0, Some(state));
-                    }
-                }
-            }
-            let mut moved = 0u32;
-            // SAFETY: Waits until Windows no longer uses `rest` or `state`.
-            unsafe { GetOverlappedResult(self.pipe.0, state, &mut moved, true) }.map_err(code)?;
-            if timed_out || moved == 0 {
-                return Err(windows::Win32::Foundation::ERROR_TIMEOUT.0);
-            }
-            done += moved as usize;
-        }
-        Ok(())
     }
 }
 
@@ -336,6 +190,7 @@ impl Client {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
 
     fn name(test: &str) -> String {
         format!(r"\\.\pipe\OxetTest-{}-{test}", std::process::id())

@@ -26,7 +26,7 @@ use windows::Win32::System::Services::{
 use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::core::{PCWSTR, PWSTR};
 
-use crate::pipe::wide;
+use crate::pipe_io::wide;
 
 pub const SERVICE_NAME: &str = "OxetNetworkHelper";
 pub const HELPER_EXE: &str = "oxet-network-helper.exe";
