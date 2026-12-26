@@ -31,3 +31,18 @@ CPU, RAM, disk, threads and handles now come from one list that Windows keeps, i
 |---|---|---|---|---|
 | Full | 8.42% | 3.84% | 27.7 MB | 28.0 MB |
 | Gaming | 3.92% | 3.65% | 24.4 MB | 24.8 MB |
+
+## Own commands and AI tools
+
+Median of three rounds, 25 seconds after the start, 35 seconds each, on the same PC. "Before" is the last build without them.
+
+| Layout | Build | CPU of one core | Private RAM | Threads |
+|---|---|---|---|---|
+| Full | Before | 3.4% | 28.5 MB | 32 to 33 |
+| Full | AI tools off | 3.6% | 29.6 MB | 32 to 33 |
+| Full | AI tools on | 3.6% | 27.8 MB | 33 |
+| Gaming | Before | 3.0% | 25.7 MB | 32 to 33 |
+| Gaming | AI tools off | 3.0% | 25.9 MB | 32 to 33 |
+| Gaming | AI tools on | 3.1% | 25.0 MB | 33 |
+
+Single runs of the same build differ by more than these rows do. The program an AI tool starts (`--mcp`) uses 1.6 MB of private RAM and no CPU while it waits. The executable grew from 17.0 to 18.2 MB.
