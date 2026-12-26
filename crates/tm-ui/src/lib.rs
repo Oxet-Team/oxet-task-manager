@@ -84,12 +84,13 @@ pub use shortcuts::create_desktop_shortcut;
 use tab_bar::{BarShape, bar_menu, render_tab_bar};
 use theme::{rgb, rgba, set_light_theme};
 use tm_core::{
-    ActionResult, AppCommand, Area, DataNeeds, DiskDeviceSnapshot, EndPrompt, GpuDeviceSnapshot,
-    Layout, LayoutSet, NetworkAccess, NetworkDeviceSnapshot, Page, ProcessCategory, ProcessKey,
-    ProcessSnapshot, ProcessTarget, SavedSort, ServiceAction, ServiceSnapshot, Side, Snapshot,
-    SystemSnapshot, TabBar, TaskManagerIntegration, build_process_groups, end_task_prompt,
-    filter_processes, format_bytes, format_disk_rate, format_gpu_percent, format_network_rate,
-    format_percent, format_percent_header, own_command_id, process_tree,
+    ActionResult, AppCommand, Approval, Area, DataNeeds, DiskDeviceSnapshot, EndPrompt,
+    GpuDeviceSnapshot, Layout, LayoutSet, NetworkAccess, NetworkDeviceSnapshot, Page,
+    ProcessCategory, ProcessKey, ProcessSnapshot, ProcessTarget, SavedSort, ServiceAction,
+    ServiceSnapshot, Side, Snapshot, SystemSnapshot, TabBar, TaskManagerIntegration,
+    build_process_groups, end_task_prompt, filter_processes, format_bytes, format_disk_rate,
+    format_gpu_percent, format_network_rate, format_percent, format_percent_header, own_command_id,
+    process_tree,
 };
 use toolbar::icons_only;
 
@@ -1149,7 +1150,7 @@ struct SpikeApp {
     load_outside: bool,
     backup: Option<Backup>,
     /// What the notice about an AI tool offers.
-    outside_notice: Option<OutsideNotice>,
+    outside_notice: OutsideNotice,
     switcher: SwitcherPosition,
     /// The last save failed and the user has been told.
     save_failed: bool,
@@ -1413,7 +1414,7 @@ impl SpikeApp {
             outside,
             load_outside,
             backup,
-            outside_notice: None,
+            outside_notice: OutsideNotice::default(),
             switcher,
             save_failed: false,
             switcher_menu: None,
@@ -1434,7 +1435,7 @@ impl SpikeApp {
         &mut self,
         ok: bool,
         message: &str,
-        offers: Option<OutsideNotice>,
+        offers: OutsideNotice,
         cx: &mut Context<Self>,
     ) {
         self.show_notice_for(NOTICE_DURATION * 3, ok, message, cx);
@@ -1446,7 +1447,7 @@ impl SpikeApp {
         let seq = self.notice_seq;
         self.notice = Some((ok, message.to_string()));
         self.notice_undo = None;
-        self.outside_notice = None;
+        self.outside_notice = OutsideNotice::default();
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(time).await;
@@ -1454,7 +1455,7 @@ impl SpikeApp {
                 if this.notice_seq == seq {
                     this.notice = None;
                     this.notice_undo = None;
-                    this.outside_notice = None;
+                    this.outside_notice = OutsideNotice::default();
                     cx.notify();
                 }
             });
@@ -2900,9 +2901,12 @@ impl Render for SpikeApp {
                 .notice_undo
                 .as_ref()
                 .is_some_and(|undo| undo.applies_to(&self.layouts));
-            let offers = self.outside_notice.clone().filter(|offers| {
-                *offers != OutsideNotice::Undo
-                    || self.outside.can_undo(&self.layouts, self.theme_mode)
+            let undo_outside =
+                self.outside_notice.undo && self.outside.can_undo(&self.layouts, self.theme_mode);
+            // It may have been approved or deleted in the meantime.
+            let review = self.outside_notice.review.clone().filter(|id| {
+                let command = self.own_commands.get(id);
+                command.is_some_and(|command| command.approval == Approval::Waiting)
             });
             root = root.child(
                 div()
@@ -2943,21 +2947,25 @@ impl Render for SpikeApp {
                             }),
                         ))
                     }))
-                    .children(offers.map(|offers| {
-                        let label = match offers {
-                            OutsideNotice::Undo => "Undo",
-                            OutsideNotice::Review(_) => "Look at it",
-                        };
+                    .children(review.map(|id| {
                         div().flex_shrink_0().child(flat_action_button(
-                            "notice-ai",
-                            label,
+                            "notice-review",
+                            "Look at it",
                             true,
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                match &offers {
-                                    OutsideNotice::Undo => this.undo_outside(cx),
-                                    OutsideNotice::Review(id) => this.review_command(id, cx),
-                                }
+                                this.review_command(&id, cx);
+                            }),
+                        ))
+                    }))
+                    .children(undo_outside.then(|| {
+                        div().flex_shrink_0().child(flat_action_button(
+                            "notice-undo-outside",
+                            "Undo",
+                            true,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.undo_outside(cx);
                             }),
                         ))
                     })),
