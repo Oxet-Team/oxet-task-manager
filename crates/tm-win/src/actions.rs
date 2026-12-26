@@ -49,6 +49,13 @@ pub fn execute(command: AppCommand) -> ActionResult {
         AppCommand::SetUpNetworkHelper => network_helper(true),
         AppCommand::RemoveNetworkHelper => network_helper(false),
         AppCommand::RelaunchElevated => relaunch_elevated(),
+        AppCommand::RunOwn {
+            name,
+            prepared,
+            target,
+            admin,
+            confirmed,
+        } => crate::own_command::run(&name, &prepared, target.as_ref(), admin, confirmed),
     }
 }
 

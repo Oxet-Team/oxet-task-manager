@@ -119,6 +119,13 @@ pub fn read() -> windows::core::Result<Vec<ListedProcess>> {
     }
 }
 
+/// When a process started, or `None` when it is not running.
+pub fn start_time(pid: u32) -> Option<u64> {
+    let listed = read().ok()?;
+    let process = listed.iter().find(|process| process.pid == pid)?;
+    Some(process.start_time_100ns)
+}
+
 /// The program file of a process, without opening the process.
 pub fn image_path(pid: u32) -> Option<String> {
     let mut buffer = [0u16; 1024];

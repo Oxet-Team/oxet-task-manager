@@ -349,14 +349,23 @@ impl Prepared {
         is_batch(&self.program)
     }
 
-    /// The whole command as Windows gets it, and as people see it.
-    pub fn command_line(&self) -> String {
-        let mut line = format!("\"{}\"", self.program);
+    /// The options as one text, quoted where needed.
+    pub fn parameters(&self) -> String {
+        let mut line = String::new();
         for argument in &self.arguments {
-            line.push(' ');
+            if !line.is_empty() {
+                line.push(' ');
+            }
             push_quoted(&mut line, argument);
         }
         line
+    }
+
+    /// The whole command as Windows gets it, and as people see it.
+    pub fn command_line(&self) -> String {
+        format!("\"{}\" {}", self.program, self.parameters())
+            .trim_end()
+            .to_string()
     }
 }
 

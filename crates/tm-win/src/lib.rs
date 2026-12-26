@@ -18,6 +18,8 @@ mod integration;
 #[cfg(windows)]
 mod network;
 #[cfg(windows)]
+mod own_command;
+#[cfg(windows)]
 mod pdh;
 mod process_list;
 #[cfg(windows)]
@@ -33,3 +35,5 @@ pub use integration::{
     remove_task_manager_replacement_for_current_exe, set_task_manager_replacement,
     write_integration_result,
 };
+#[cfg(windows)]
+pub use own_command::find_program;
