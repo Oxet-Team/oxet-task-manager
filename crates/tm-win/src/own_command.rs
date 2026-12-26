@@ -506,8 +506,10 @@ mod tests {
         let options = r#"{pid} "two&echo.ran>second.tmp""#;
         let mut command = prepared_for(&file.display().to_string(), options, "a.exe");
         command.folder = Some(folder.0.display().to_string());
-        let result = run("Batch", &command, None, false, false);
-        assert!(result.ok, "{}", result.message);
+        // With the rights of the test. On a build server that is an
+        // administrator, and there may be no normal rights to change to.
+        check(&command, None, false, false).unwrap();
+        start(&Start::new(&command), Rights::Same).unwrap();
         let written = folder.0.join("done.txt");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !written.is_file() && std::time::Instant::now() < deadline {

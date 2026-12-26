@@ -16,16 +16,16 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_TIMEOUT, HANDLE, HLOCAL, LocalFree,
 };
 use windows::Win32::Security::Authorization::{
-    ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW, GetSecurityInfo,
-    SDDL_REVISION_1, SE_KERNEL_OBJECT,
+    ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, GetAce, GetSecurityDescriptorOwner,
+    GetSecurityDescriptorSacl, GetTokenInformation, INHERIT_ONLY_ACE, LABEL_SECURITY_INFORMATION,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows::core::PWSTR;
+use windows::core::{BOOL, PWSTR};
 
 /// Largest message in either direction.
 pub const MAX_MESSAGE: usize = 1024 * 1024;
@@ -39,6 +39,10 @@ const MAX_CLIENTS: u32 = 32;
 const IDLE: Duration = Duration::from_secs(60);
 /// Programs with less than normal rights may not write.
 const LABEL: &str = "(ML;;NW;;;ME)";
+/// The same three parts, as Windows stores them.
+const LABEL_ENTRY: u8 = 0x11; // SYSTEM_MANDATORY_LABEL_ACE_TYPE
+const NO_WRITE_UP: u32 = 0x1; // SYSTEM_MANDATORY_LABEL_NO_WRITE_UP
+const NORMAL_RIGHTS: &str = "S-1-16-8192";
 const PATIENCE: Duration = Duration::from_secs(5);
 /// Longest wait for a pipe while another tool is connecting.
 const BUSY: Duration = Duration::from_millis(500);
@@ -121,48 +125,80 @@ fn sid_text(sid: PSID) -> Option<String> {
     }
 }
 
+/// Who made something and how it is protected. Windows allocates it.
+struct Descriptor(PSECURITY_DESCRIPTOR);
+
+impl Drop for Descriptor {
+    fn drop(&mut self) {
+        // SAFETY: Allocated by Windows for this value and freed once.
+        unsafe { LocalFree(Some(HLOCAL(self.0.0))) };
+    }
+}
+
 /// Whether a pipe was made by this user, in a program with full rights. For
 /// something an administrator made, Windows would name the group instead of
 /// the person, which is why Oxet sets the owner. A program with reduced rights,
 /// such as the inside of a browser, cannot set the label.
 fn is_trusted(pipe: &Pipe, sid: &str) -> bool {
-    owner_and_label(pipe)
-        .is_some_and(|text| text.starts_with(&format!("O:{sid}S:")) && text.ends_with(LABEL))
-}
-
-/// Both as text, such as `O:S-1-5-21-…S:(ML;;NW;;;ME)`.
-fn owner_and_label(pipe: &Pipe) -> Option<String> {
-    let about = OWNER_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    let mut text = PWSTR::null();
-    // SAFETY: The handle is live and the pointers are writable. Windows
-    // allocates the descriptor and the text, which are each freed once.
-    unsafe {
-        let read = GetSecurityInfo(
+    // SAFETY: The handle is live and the pointer is writable.
+    let read = unsafe {
+        GetSecurityInfo(
             pipe.raw(),
             SE_KERNEL_OBJECT,
-            about,
+            OWNER_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
             None,
             None,
             None,
             None,
             Some(&mut descriptor),
-        );
-        if read.is_err() {
-            return None;
+        )
+    };
+    read.is_ok() && is_from(&Descriptor(descriptor), sid)
+}
+
+/// Compares the IDs themselves. As text, Windows writes some accounts as a
+/// short code, such as `LA` for the built-in Administrator.
+fn is_from(descriptor: &Descriptor, sid: &str) -> bool {
+    let mut owner = PSID::default();
+    let mut labels = std::ptr::null_mut();
+    let (mut present, mut defaulted) = (BOOL::default(), BOOL::default());
+    // SAFETY: The descriptor is live, and the pointers are writable. What they
+    // point to afterwards lies inside the descriptor.
+    unsafe {
+        if GetSecurityDescriptorOwner(descriptor.0, &mut owner, &mut defaulted).is_err()
+            || owner.is_invalid()
+            || sid_text(owner).as_deref() != Some(sid)
+        {
+            return false;
         }
-        let written = ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            descriptor,
-            SDDL_REVISION_1,
-            about,
-            &mut text,
-            None,
-        );
-        LocalFree(Some(HLOCAL(descriptor.0)));
-        written.ok()?;
-        let owned = text.to_string().ok();
-        LocalFree(Some(HLOCAL(text.0.cast())));
-        owned
+        GetSecurityDescriptorSacl(descriptor.0, &mut present, &mut labels, &mut defaulted).is_ok()
+            && present.as_bool()
+            && !labels.is_null()
+            && (0..u32::from((*labels).AceCount)).any(|index| is_label(labels, index))
+    }
+}
+
+/// Whether an entry says that programs with less than normal rights may not
+/// write to the pipe.
+///
+/// # Safety
+/// `list` must point to a valid list.
+unsafe fn is_label(list: *const ACL, index: u32) -> bool {
+    let mut entry = std::ptr::null_mut();
+    // SAFETY: The list is valid, so an entry is as long as its header says. A
+    // label has the same shape as an entry that allows something.
+    unsafe {
+        if GetAce(list, index, &mut entry).is_err() {
+            return false;
+        }
+        let header = *entry.cast::<ACE_HEADER>();
+        if header.AceType != LABEL_ENTRY || u32::from(header.AceFlags) & INHERIT_ONLY_ACE.0 != 0 {
+            return false;
+        }
+        let label = entry.cast::<ACCESS_ALLOWED_ACE>();
+        let level = PSID((&raw mut (*label).SidStart).cast());
+        (*label).Mask & NO_WRITE_UP != 0 && sid_text(level).as_deref() == Some(NORMAL_RIGHTS)
     }
 }
 
@@ -451,6 +487,10 @@ fn connect(name: &str, sid: &str, from: &str) -> Result<Pipe, LinkError> {
 mod tests {
     use super::*;
     use flume::Receiver;
+    use windows::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows::core::PCWSTR;
 
     fn name(test: &str) -> String {
         format!(r"\\.\pipe\OxetLinkTest-{}-{test}", std::process::id())
@@ -585,7 +625,7 @@ mod tests {
         let name = name("rights");
         let (_listener, _requests) = listen(&name);
         let pipe = Pipe::open(&name).unwrap();
-        assert!(is_trusted(&pipe, &sid), "{:?}", owner_and_label(&pipe));
+        assert!(is_trusted(&pipe, &sid));
         // One without the label could be from a program with reduced rights.
         let plain = format!("{name}-plain");
         let sddl = format!("O:{sid}D:P(A;;GA;;;{sid})");
@@ -594,6 +634,47 @@ mod tests {
         // The name is taken, so nobody can stand in for Oxet.
         let sddl = pipe_sddl(&user_sid().unwrap());
         assert!(Pipe::listen(&name, &sddl, true, MAX_CLIENTS).is_err());
+    }
+
+    fn descriptor(sddl: &str) -> Descriptor {
+        let sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `sddl` is NUL-terminated and the pointer is writable.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(sddl.as_ptr()),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                None,
+            )
+        }
+        .unwrap();
+        Descriptor(descriptor)
+    }
+
+    /// Windows writes some accounts as a short code, such as the built-in
+    /// Administrator, so comparing text would turn them away.
+    #[test]
+    fn an_account_with_a_short_code_can_connect() {
+        let system = "S-1-5-18";
+        for label in [LABEL, "AI(ML;;NW;;;ME)", "(ML;;NWNR;;;ME)"] {
+            let made = descriptor(&format!("O:{system}S:{label}"));
+            assert!(is_from(&made, system), "{label}");
+            assert!(!is_from(&made, "S-1-5-19"), "someone else");
+            assert!(!is_from(&made, "S-1-5-1"), "only the start is the same");
+        }
+        for wrong in [
+            "",                      // No label.
+            "S:(ML;;NW;;;LW)",       // Reduced rights.
+            "S:(ML;;NR;;;ME)",       // Programs with reduced rights may write.
+            "S:(ML;IOOICI;NW;;;ME)", // Not for the pipe itself.
+            "S:(AU;SA;GA;;;WD)",     // Something else than a label.
+        ] {
+            assert!(
+                !is_from(&descriptor(&format!("O:{system}{wrong}")), system),
+                "{wrong}"
+            );
+        }
     }
 
     #[test]
