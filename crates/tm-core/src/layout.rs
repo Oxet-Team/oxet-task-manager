@@ -858,6 +858,26 @@ impl LayoutSet {
         }
     }
 
+    /// Bring a layout back as it was, also when it was deleted since.
+    pub fn restore(&mut self, mut layout: Layout) {
+        let index = self.layouts.iter().position(|known| known.id == layout.id);
+        if let Some(index) = index {
+            // Its own current name does not count as taken.
+            self.layouts[index].name.clear();
+        }
+        let mut name = self.free_name(&layout.name);
+        if name.chars().count() > MAX_NAME_CHARS {
+            // Leave room for the number.
+            let base: String = layout.name.chars().take(MAX_NAME_CHARS - 4).collect();
+            name = self.free_name(base.trim_end());
+        }
+        layout.name = name;
+        match index {
+            Some(index) => self.layouts[index] = layout,
+            None => self.layouts.push(layout),
+        }
+    }
+
     /// Return every built-in layout to its original form. Layouts the user
     /// made are kept.
     pub fn reset_built_ins(&mut self) {

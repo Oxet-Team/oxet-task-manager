@@ -1,6 +1,7 @@
 //! Framework-free domain model, rate calculations, and query helpers for Oxet
 //! Task Manager.
 
+mod assist;
 mod command;
 mod devices;
 mod end_prompt;
@@ -14,6 +15,10 @@ mod query;
 mod tracker;
 mod tree;
 
+pub use assist::{
+    AssistError, Changed, DeviceNames, Edit, MAX_EDITS, MAX_LAYOUTS, NamedDevice, change_layout,
+    create_layout, rename_layout, switch_layout,
+};
 pub use command::{ActionResult, AppCommand, ProcessTarget, ServiceAction};
 pub use devices::{
     DeviceRef, DeviceSetup, GraphSize, ListSide, PerformanceSetup, Scope, device_refs,
