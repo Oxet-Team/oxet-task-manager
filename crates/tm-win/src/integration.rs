@@ -23,31 +23,28 @@ const DEBUGGER_VALUE: &str = "Debugger";
 
 /// Current status for the Settings integration rows.
 pub fn integration_status() -> IntegrationStatus {
-    let error = crate::network::last_error_code();
+    let elevated = process_is_elevated();
     IntegrationStatus {
-        network_access: network_access_status(),
-        network_error_code: (error != 0).then_some(error),
+        network_access: if elevated || tm_net::setup::is_installed() {
+            NetworkAccess::Ready
+        } else {
+            NetworkAccess::NeedsSetup
+        },
+        network_error_code: None,
+        elevated,
+        everything_elevated: elevated && crate::own_command::everything_is_elevated(),
         task_manager: task_manager_status(),
     }
 }
 
-pub fn network_access_status() -> NetworkAccess {
-    if crate::network::is_active() {
-        return NetworkAccess::Active;
-    }
-    if process_is_elevated() {
-        return NetworkAccess::Ready;
-    }
-    // The system network trace requires administrator access. Performance Log
-    // Users membership does not activate it in Oxet, so signing out cannot help.
-    NetworkAccess::NeedsSetup
+pub(crate) fn process_is_elevated() -> bool {
+    elevation().unwrap_or(false)
 }
 
-fn process_is_elevated() -> bool {
+/// Whether Oxet runs as administrator, or `None` when Windows does not say.
+pub(crate) fn elevation() -> Option<bool> {
     let mut token = HANDLE::default();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
-        return false;
-    }
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.ok()?;
     let mut elevation = TOKEN_ELEVATION::default();
     let mut returned = 0u32;
     let result = unsafe {
@@ -60,7 +57,8 @@ fn process_is_elevated() -> bool {
         )
     };
     let _ = unsafe { CloseHandle(token) };
-    result.is_ok() && elevation.TokenIsElevated != 0
+    result.ok()?;
+    Some(elevation.TokenIsElevated != 0)
 }
 
 pub fn task_manager_status() -> TaskManagerIntegration {

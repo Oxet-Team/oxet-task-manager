@@ -5,11 +5,12 @@ use gpui::{
     ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled, Window, div,
     px,
 };
-use tm_core::LayoutSet;
+use tm_core::{LayoutSet, Side};
 
 use crate::customize::customize_row;
 use crate::layout_store::SwitcherPosition;
 use crate::process_table::text_tooltip;
+use crate::tab_bar::{BarShape, bar_item, side_buttons, style_buttons};
 use crate::theme::rgb;
 use crate::{
     DIM, MUTED, ModalState, SpikeApp, TEXT, accent_button, flat_action_button, flat_button,
@@ -69,21 +70,26 @@ impl SpikeApp {
         self.update_layouts(cx, |layouts| layouts.move_layout(id, to_index));
     }
 
-    fn open_switcher(&mut self, event: &MouseDownEvent, upward: bool, cx: &mut Context<Self>) {
+    /// Open the switcher's menu. `bar` is the side of the tab bar it was opened
+    /// from, so the menu does not cover its own button.
+    fn open_switcher(&mut self, event: &MouseDownEvent, bar: Option<Side>, cx: &mut Context<Self>) {
         self.menu = None;
-        // The sidebar menu sits above its button, so the button stays visible.
-        self.switcher_menu = Some(if upward {
-            SwitcherMenu {
-                x: px(12.0),
-                y: event.position.y - px(26.0),
-                upward,
-            }
-        } else {
-            SwitcherMenu {
-                x: event.position.x,
-                y: event.position.y,
-                upward,
-            }
+        let at = event.position;
+        let above = |x: Pixels| SwitcherMenu {
+            x,
+            y: at.y - px(26.0),
+            upward: true,
+        };
+        self.switcher_menu = Some(match bar {
+            Some(Side::Left) => above(px(12.0)),
+            // Kept inside the window when it is drawn.
+            Some(Side::Right) => above(px(f32::MAX)),
+            Some(Side::Bottom) => above(at.x - px(MENU_WIDTH / 2.0)),
+            Some(Side::Top) | None => SwitcherMenu {
+                x: at.x,
+                y: at.y,
+                upward: false,
+            },
         });
         cx.notify();
     }
@@ -141,7 +147,7 @@ pub(crate) fn title_switcher(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> Opti
             .hover(|s| s.bg(rgb(0x303030)))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event, _, cx| this.open_switcher(event, false, cx)),
+                cx.listener(|this, event, _, cx| this.open_switcher(event, None, cx)),
             )
             .child(div().min_w(px(0.0)).truncate().child(name))
             .child(div().flex_shrink_0().text_color(rgb(MUTED)).child("▾"))
@@ -149,45 +155,36 @@ pub(crate) fn title_switcher(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> Opti
     )
 }
 
-pub(crate) fn sidebar_switcher(
+/// The switcher as an entry of the tab bar.
+pub(crate) fn bar_switcher(
     app: &SpikeApp,
-    compact: bool,
+    shape: BarShape,
     cx: &mut Context<SpikeApp>,
 ) -> Option<AnyElement> {
     if app.switcher != SwitcherPosition::Sidebar {
         return None;
     }
     let label = format!("Layout: {}", app.layouts.active().name);
-    let mut item = div()
-        .id("tm-switcher-sidebar")
-        .flex()
-        .flex_row()
-        .items_center()
-        .h(px(38.0))
-        .w_full()
-        .cursor_pointer()
-        .aria_label(label.clone())
-        .text_color(rgb(MUTED))
-        .hover(|s| s.bg(rgb(0x222222)))
-        .on_mouse_down(
+    let mut item = bar_item(shape, "tm-switcher-bar", "\u{E8A9}", label, false);
+    if shape.text {
+        let arrow = if shape.side == Side::Top {
+            "▾"
+        } else {
+            "▴"
+        };
+        item = item
+            .max_w(px(200.0))
+            .child(div().flex_shrink_0().child(arrow));
+    }
+    Some(
+        item.on_mouse_down(
             MouseButton::Left,
-            cx.listener(|this, event, _, cx| this.open_switcher(event, true, cx)),
+            cx.listener(move |this, event, _, cx| {
+                this.open_switcher(event, Some(shape.side), cx);
+            }),
         )
-        .child(
-            div()
-                .font_family("Segoe Fluent Icons")
-                .text_lg()
-                .child("\u{E8A9}"),
-        );
-    item = if compact {
-        item.justify_center().tooltip(text_tooltip(label))
-    } else {
-        item.gap_3()
-            .px(px(10.0))
-            .child(div().flex_1().min_w(px(0.0)).truncate().child(label))
-            .child(div().flex_shrink_0().child("▴"))
-    };
-    Some(item.into_any_element())
+        .into_any_element(),
+    )
 }
 
 /// One tab per layout, across the top of every page.
@@ -402,7 +399,7 @@ pub(crate) fn layouts_settings(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> Ve
         (
             SwitcherPosition::Sidebar,
             "settings-switcher-sidebar",
-            "Sidebar",
+            "With the tabs",
         ),
         (
             SwitcherPosition::Title,
@@ -434,6 +431,16 @@ pub(crate) fn layouts_settings(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> Ve
                 true,
                 cx.listener(|this, _, window, cx| this.start_customizing(window, cx)),
             ),
+        ),
+        settings_row(
+            "Tabs position",
+            "Which side of the window the tabs are on, in the current layout.",
+            side_buttons(app, cx),
+        ),
+        settings_row(
+            "Tab style",
+            "What each tab shows, in the current layout.",
+            style_buttons(app, cx),
         ),
         settings_row(
             "Switcher position",

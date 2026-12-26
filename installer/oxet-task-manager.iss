@@ -8,6 +8,8 @@
 #define AppName "Oxet Task Manager"
 #define AppPublisher "Oxet Team"
 #define AppExeName "oxet-task-manager.exe"
+#define HelperExeName "oxet-network-helper.exe"
+#define HelperService "OxetNetworkHelper"
 #define AppURL "https://github.com/Oxet-Team/oxet-task-manager"
 
 [Setup]
@@ -36,6 +38,8 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=admin
+; The personal shortcuts Oxet makes are removed for the user who uninstalls.
+UsedUserAreasWarning=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=no
@@ -48,21 +52,36 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "networkhelper"; Description: "Set up the helper for network use per app, so Oxet never has to ask for an administrator. It only runs while you use it."; GroupDescription: "Network:"
 
 [Files]
 Source: "{#AppSourceDir}\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#AppSourceDir}\{#HelperExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
+
+[InstallDelete]
+; Earlier versions made a shared desktop icon, which cannot follow the accent
+; color of each user.
+Type: files; Name: "{autodesktop}\{#AppName}.lnk"; Tasks: desktopicon
+
+[UninstallDelete]
+Type: files; Name: "{userprograms}\{#AppName}.lnk"
+Type: files; Name: "{userdesktop}\{#AppName}.lnk"
+Type: files; Name: "{localappdata}\Oxet\Task Manager\logo-*.ico"
 
 [Run]
+Filename: "{app}\{#HelperExeName}"; Parameters: "--install"; StatusMsg: "Setting up the network helper..."; Flags: runhidden waituntilterminated; Tasks: networkhelper
+Filename: "{app}\{#HelperExeName}"; Parameters: "--uninstall"; Flags: runhidden waituntilterminated; Tasks: not networkhelper
+Filename: "{app}\{#AppExeName}"; Parameters: "--desktop-shortcut"; Flags: runasoriginaluser; Tasks: desktopicon
 Filename: "{app}\{#AppExeName}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
+Filename: "{app}\{#HelperExeName}"; Parameters: "--uninstall"; RunOnceId: "RemoveNetworkHelper"; Flags: runhidden waituntilterminated skipifdoesntexist
 Filename: "{app}\{#AppExeName}"; Parameters: "--remove-task-manager-replacement"; RunOnceId: "RemoveTaskManagerReplacement"; Flags: runhidden waituntilterminated skipifdoesntexist
 
 [Code]
@@ -84,6 +103,29 @@ begin
   { Make sure any lingering helper or unresponsive window releases the exe. }
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM {#AppExeName} /F', '', SW_HIDE,
     ewWaitUntilTerminated, ResultCode);
+  { The helper stops its trace when it is stopped properly. Only a helper that
+    does not react is ended. }
+  if Exec(ExpandConstant('{sys}\sc.exe'), 'stop {#HelperService}', '', SW_HIDE,
+    ewWaitUntilTerminated, ResultCode) and (ResultCode = 0) then
+    Sleep(1500);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM {#HelperExeName} /F', '', SW_HIDE,
+    ewWaitUntilTerminated, ResultCode);
+end;
+
+var
+  HelperTaskChecked: Boolean;
+
+{ Setup remembers the choice from last time, but the helper may have been set
+  up in the app since then. An update must not remove it unasked. }
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpSelectTasks) and not HelperTaskChecked then
+  begin
+    HelperTaskChecked := True;
+    if RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\{#HelperService}') and
+      (ExpandConstant('{param:TASKS|}') = '') then
+      WizardSelectTasks('networkhelper');
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

@@ -24,7 +24,7 @@ try {
     New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
     if (-not $SkipBuild) {
-        & cargo build --release --locked --bin oxet-task-manager
+        & cargo build --release --locked --bin oxet-task-manager --bin oxet-network-helper
         if ($LASTEXITCODE -ne 0) {
             throw "cargo build failed with exit code $LASTEXITCODE."
         }
@@ -33,6 +33,11 @@ try {
     $exe = Join-Path $repoRoot 'target\release\oxet-task-manager.exe'
     if (-not (Test-Path -LiteralPath $exe)) {
         throw "Release executable not found at $exe."
+    }
+
+    $helper = Join-Path $repoRoot 'target\release\oxet-network-helper.exe'
+    if (-not (Test-Path -LiteralPath $helper)) {
+        throw "Release helper not found at $helper."
     }
 
     $isccCandidates = @()
@@ -74,6 +79,7 @@ try {
     New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
     foreach ($file in @(
             $exe,
+            $helper,
             (Join-Path $repoRoot 'README.md'),
             (Join-Path $repoRoot 'LICENSE-APACHE'),
             (Join-Path $repoRoot 'LICENSE-MIT')

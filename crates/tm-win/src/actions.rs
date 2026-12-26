@@ -15,6 +15,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::BOOL;
 
+use crate::integration::process_is_elevated;
+
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const ERROR_ACCESS_DENIED_WIN32: u32 = 5;
 
@@ -44,7 +46,16 @@ pub fn execute(command: AppCommand) -> ActionResult {
             },
             "Task Manager integration updated.",
         ),
+        AppCommand::SetUpNetworkHelper => network_helper(true),
+        AppCommand::RemoveNetworkHelper => network_helper(false),
         AppCommand::RelaunchElevated => relaunch_elevated(),
+        AppCommand::RunOwn {
+            name,
+            prepared,
+            target,
+            admin,
+            confirmed,
+        } => crate::own_command::run(&name, &prepared, target.as_ref(), admin, confirmed),
     }
 }
 
@@ -313,7 +324,58 @@ fn open_services() -> ActionResult {
     }
 }
 
+/// Set up or remove the network service, with one administrator prompt.
+fn network_helper(install: bool) -> ActionResult {
+    let helper = std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name(tm_net::setup::HELPER_EXE))
+        .filter(|helper| helper.is_file());
+    let Some(helper) = helper else {
+        return ActionResult::error(format!(
+            "{} is missing from Oxet's folder. Install Oxet again to get it back.",
+            tm_net::setup::HELPER_EXE
+        ));
+    };
+    let (argument, done, failed) = if install {
+        (
+            "--install",
+            "Network use per app is on. You won't be asked again.",
+            "Could not set up the network helper",
+        )
+    } else {
+        (
+            "--uninstall",
+            "The network helper was removed.",
+            "Could not remove the network helper",
+        )
+    };
+    match run_as_administrator(&helper, argument) {
+        Ok(0) => ActionResult::success(done),
+        Ok(code) => ActionResult::error(format!("{failed} (Windows error {code}).")),
+        Err(result) => result,
+    }
+}
+
 fn run_elevated_helper(arguments: &str, success_message: &str) -> ActionResult {
+    let Ok(exe) = std::env::current_exe() else {
+        return ActionResult::error("Could not locate the Oxet executable.");
+    };
+    crate::clear_integration_result();
+    let exit_code = match run_as_administrator(&exe, arguments) {
+        Ok(exit_code) => exit_code,
+        Err(result) => return result,
+    };
+    let result = crate::read_integration_result();
+    crate::clear_integration_result();
+    match result {
+        Some(result) => result,
+        None if exit_code == 0 => ActionResult::success(success_message),
+        None => ActionResult::error(format!("Elevated helper failed (exit code {exit_code}).")),
+    }
+}
+
+/// Run a program as administrator, wait for it, and return its exit code.
+fn run_as_administrator(exe: &std::path::Path, arguments: &str) -> Result<u32, ActionResult> {
     use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
     use windows::Win32::UI::Shell::{
         SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -321,10 +383,6 @@ fn run_elevated_helper(arguments: &str, success_message: &str) -> ActionResult {
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
     use windows::core::PCWSTR;
 
-    let Ok(exe) = std::env::current_exe() else {
-        return ActionResult::error("Could not locate the Oxet executable.");
-    };
-    crate::clear_integration_result();
     let exe_wide = wide_string(&exe.to_string_lossy());
     let params_wide = wide_string(arguments);
     let verb_wide = wide_string("runas");
@@ -341,14 +399,16 @@ fn run_elevated_helper(arguments: &str, success_message: &str) -> ActionResult {
     // strings for the duration of the call.
     if let Err(error) = unsafe { ShellExecuteExW(&mut info as *mut SHELLEXECUTEINFOW) } {
         let code = error.code().0 as u32 & 0xFFFF;
-        return if code == 1223 || is_access_denied(&error) {
+        return Err(if code == 1223 || is_access_denied(&error) {
             ActionResult::error("Elevation was cancelled or denied.")
         } else {
             ActionResult::error(format!("Could not start elevated helper (error {code})."))
-        };
+        });
     }
     if info.hProcess.0.is_null() {
-        return ActionResult::error("Elevated helper did not return a process handle.");
+        return Err(ActionResult::error(
+            "Elevated helper did not return a process handle.",
+        ));
     }
     // SAFETY: hProcess is owned until closed below.
     let wait = unsafe { WaitForSingleObject(info.hProcess, INFINITE) };
@@ -356,15 +416,11 @@ fn run_elevated_helper(arguments: &str, success_message: &str) -> ActionResult {
     let _ = unsafe { GetExitCodeProcess(info.hProcess, &mut exit_code) };
     let _ = unsafe { CloseHandle(info.hProcess) };
     if wait.0 != 0 {
-        return ActionResult::error("Timed out waiting for the elevated helper.");
+        return Err(ActionResult::error(
+            "Timed out waiting for the elevated helper.",
+        ));
     }
-    let result = crate::read_integration_result();
-    crate::clear_integration_result();
-    match result {
-        Some(result) => result,
-        None if exit_code == 0 => ActionResult::success(success_message),
-        None => ActionResult::error(format!("Elevated helper failed (exit code {exit_code}).")),
-    }
+    Ok(exit_code)
 }
 
 fn end_task(targets: &[ProcessTarget]) -> ActionResult {
@@ -628,7 +684,20 @@ fn open_for_action(
         })
 }
 
+/// Windows reuses process IDs, so the start time must match as well.
 fn validate_identity(handle: HANDLE, target: &ProcessTarget) -> Result<(), String> {
+    if target.key.start_time_100ns == 0 {
+        let hint = if process_is_elevated() {
+            ""
+        } else {
+            " Try running Oxet Task Manager as administrator."
+        };
+        return Err(format!(
+            "Windows did not say when {} (PID {}) started, so Oxet cannot be sure it is still the same process.{hint}",
+            target.name, target.key.pid
+        ));
+    }
+
     let mut creation = FILETIME::default();
     let mut exit = FILETIME::default();
     let mut kernel = FILETIME::default();
@@ -655,7 +724,7 @@ fn validate_identity(handle: HANDLE, target: &ProcessTarget) -> Result<(), Strin
     })?;
 
     let actual_creation = ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64;
-    if target.key.start_time_100ns != 0 && actual_creation != target.key.start_time_100ns {
+    if actual_creation != target.key.start_time_100ns {
         return Err(format!(
             "{} (PID {}) has exited or changed; refresh and try again.",
             target.name, target.key.pid
@@ -726,6 +795,30 @@ mod tests {
             ended_message(&[browser, other.clone(), other]),
             "Ended browser.exe and 2 more processes."
         );
+    }
+
+    #[test]
+    fn a_process_without_a_known_start_time_is_not_ended() {
+        // `pause` waits for input that never arrives on the open pipe.
+        let mut child = Command::new("cmd.exe")
+            .args(["/c", "pause"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("cmd.exe should start");
+        let result = execute(AppCommand::EndTask {
+            targets: vec![target(child.id(), 0, "cmd.exe")],
+        });
+        // An ended process needs a moment before it reports as exited.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let still_running = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        child.wait().unwrap();
+
+        assert!(!result.ok, "{}", result.message);
+        assert!(result.message.contains("start"), "{}", result.message);
+        assert!(still_running);
     }
 
     #[test]

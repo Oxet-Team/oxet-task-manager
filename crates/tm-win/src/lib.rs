@@ -18,7 +18,10 @@ mod integration;
 #[cfg(windows)]
 mod network;
 #[cfg(windows)]
+mod own_command;
+#[cfg(windows)]
 mod pdh;
+mod process_list;
 #[cfg(windows)]
 mod services;
 

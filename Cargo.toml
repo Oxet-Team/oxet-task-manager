@@ -2,13 +2,14 @@
 resolver = "3"
 members = [
     "crates/tm-core",
+    "crates/tm-net",
     "crates/tm-win",
     "crates/tm-ui",
     "crates/tm-app",
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
@@ -17,6 +18,7 @@ authors = ["Oxet Team"]
 
 [workspace.dependencies]
 tm-core = { path = "crates/tm-core" }
+tm-net = { path = "crates/tm-net" }
 tm-win = { path = "crates/tm-win" }
 tm-ui = { path = "crates/tm-ui" }
 

@@ -165,13 +165,16 @@ pub struct ServiceSnapshot {
     pub accepts_pause: bool,
 }
 
-/// One-time per-process network access state.
+/// Per-process network data: what it takes to turn it on, or that it is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NetworkAccess {
     #[default]
     Unavailable,
+    /// Needs one approval by an administrator.
     NeedsSetup,
+    /// Can be on without asking anyone.
     Ready,
+    /// Data is coming in.
     Active,
 }
 
@@ -207,6 +210,11 @@ impl TaskManagerIntegration {
 pub struct IntegrationStatus {
     pub network_access: NetworkAccess,
     pub network_error_code: Option<u32>,
+    /// Oxet itself runs as administrator.
+    pub elevated: bool,
+    /// Oxet and the desktop both run as administrator, so there are no normal
+    /// rights to start a command with.
+    pub everything_elevated: bool,
     pub task_manager: TaskManagerIntegration,
 }
 
@@ -257,7 +265,7 @@ pub struct ProcessReading {
     /// so it is never used to identify or classify a process.
     pub description: Option<String>,
     pub parent_pid: u32,
-    /// Full executable path, when the process can be opened.
+    /// Full executable path. Parts of Windows itself have none.
     pub executable_path: Option<String>,
     /// True when the executable lives under the Windows directory or is a
     /// known protected system process without a readable image path.
@@ -372,6 +380,46 @@ fn is_direction_mark(c: char) -> bool {
         c,
         '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
     )
+}
+
+/// Characters nobody can see, or that change how the text around them looks.
+pub(crate) fn is_hidden(c: char) -> bool {
+    is_direction_mark(c)
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200D}'
+                | '\u{2028}'..='\u{2029}'
+                | '\u{2060}'..='\u{2065}'
+                | '\u{206A}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF0}'..='\u{FFFB}'
+                | '\u{E0000}'..='\u{E0FFF}'
+        )
+}
+
+/// Text as it really is: hidden characters are written out, such as
+/// `\u{202E}`. For anything a person agrees to.
+pub fn reveal(raw: &str) -> Cow<'_, str> {
+    if !raw.chars().any(|c| c.is_control() || is_hidden(c)) {
+        return Cow::Borrowed(raw);
+    }
+    let mut shown = String::with_capacity(raw.len() + 16);
+    for c in raw.chars() {
+        if c.is_control() || is_hidden(c) {
+            shown.extend(c.escape_unicode());
+        } else {
+            shown.push(c);
+        }
+    }
+    Cow::Owned(shown)
 }
 
 /// Text that stays on one line and cannot reorder or break the text around

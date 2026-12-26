@@ -46,6 +46,14 @@ fn main() -> ExitCode {
         Some("--remove-task-manager-replacement") => {
             helper_mode(tm_win::remove_task_manager_replacement_for_current_exe())
         }
+        // The installer runs this as the user, for an icon in their color.
+        Some("--desktop-shortcut") => {
+            if tm_ui::create_desktop_shortcut() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         // Image File Execution Options launches the debugger with the target
         // image path appended. Ignore that path and start the normal UI.
         Some("--replace-task-manager") => run_gui(),
@@ -157,17 +165,19 @@ fn acquire_single_instance() -> bool {
     };
     use windows::core::PCWSTR;
 
-    let name: Vec<u16> = "Local\\OxetTaskManagerSingleInstance"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let name = if cfg!(debug_assertions) {
+        "Local\\OxetTaskManagerDeveloperInstance"
+    } else {
+        "Local\\OxetTaskManagerSingleInstance"
+    };
+    let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: `name` is a NUL-terminated wide string for the duration of the call.
     let Ok(mutex) = (unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }) else {
         return true;
     };
     // SAFETY: `GetLastError` reads the calling thread's last error code.
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        let title: Vec<u16> = "Oxet Task Manager"
+        let title: Vec<u16> = tm_ui::WINDOW_TITLE
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
@@ -324,10 +334,12 @@ fn dump_snapshot() -> Result<(), String> {
     };
 
     let mut tracker = RateTracker::new();
-    let mut collector = tm_win::WindowsCollector::new(DataNeeds::ALL);
+    // The network service is only for people who switched it on in the app.
+    let needs = DataNeeds::ALL.without(DataNeeds::PROCESS_NETWORK);
+    let mut collector = tm_win::WindowsCollector::new(needs);
 
     let first = collector
-        .collect(DataNeeds::ALL)
+        .collect(needs)
         .map_err(|error| error.to_string())?;
     let _baseline = tracker.ingest(first.system, first.processes, 0.0, first.collected);
 
@@ -335,7 +347,7 @@ fn dump_snapshot() -> Result<(), String> {
     thread::sleep(interval);
 
     let second = collector
-        .collect(DataNeeds::ALL)
+        .collect(needs)
         .map_err(|error| error.to_string())?;
     let snapshot = tracker.ingest(
         second.system,

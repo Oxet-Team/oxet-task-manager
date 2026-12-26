@@ -1,0 +1,389 @@
+# Oxet Task Manager guide
+
+[← Back to the start page](../README.md)
+
+| Using Oxet | Making it yours | Good to know |
+|---|---|---|
+| [Processes](#processes) | [Customize mode](#customize-mode) | [Settings and files](#settings-and-files) |
+| [Performance](#performance) | [Layouts](#layouts) | [What the numbers mean](#what-the-numbers-mean) |
+| [Details](#details) | [Your own commands](#your-own-commands) | [Install, update, remove](#install-update-remove) |
+| [Services](#services) | [Files and AI tools](#files-and-ai-tools) | [Known limits](#known-limits) |
+| [Keyboard shortcuts](#keyboard-shortcuts) | [Replace Windows Task Manager](#replace-windows-task-manager) | [For developers](#for-developers) |
+
+## Processes
+
+![The Processes tab](images/processes-dark.png)
+
+Processes are listed in three groups: **Apps**, **Background processes** and **Windows processes**. Click the arrow of an app, or double-click its row, to see the processes that belong to it.
+
+| Column | What it shows |
+|---|---|
+| **Name** | The name the software gives itself |
+| **Process name** | The name of the program file. Hidden at first. |
+| **Status** | `Efficiency mode` when Windows saves power on it |
+| **Publisher** | The company named in the program file |
+| **PID** | The number Windows gives the process |
+| **CPU, RAM, Disk, Network, GPU** | What it uses now. The top row shows the whole PC. |
+| **RAM (full)** | All its memory, including memory shared with others. Hidden at first. |
+| **Command line** | The full command that started it. Can contain passwords. Hidden at first. |
+
+Click a column header to sort. Drag its edge to change the width.
+
+**Actions**, in the toolbar or with a right-click:
+
+| Action | What it does |
+|---|---|
+| **Run new task** | Starts a program, as administrator if you want |
+| **End task** | Ends the process after you confirm |
+| **End process tree** | Also ends the processes it started |
+| **Efficiency mode** | Tells Windows to save power on it |
+| **Pause** | Stops the updates so you can read |
+| **Details**, **Open in Details** | Shows more about the process |
+| **Open file location** | Opens the folder of the program |
+| **Copy details** | Copies everything as text |
+
+Oxet checks that it is still the same process before it ends one, and it refuses to end itself or a process Windows needs. If Windows denies access, Oxet says so. **Settings > Integration > Run as administrator** restarts it with more rights.
+
+### Network use per app
+
+Windows only lets administrators see how much each app sends and receives. Oxet uses a small service for it, so you approve it once and Oxet itself stays a normal app.
+
+- Turn it on with **Network: activate** in the toolbar or in **Settings > Integration**. The installer can set it up too.
+- The service only counts bytes per process. It starts when Oxet needs it and stops 10 seconds after.
+- **Remove helper** in Settings, or uninstalling Oxet, removes it.
+- While it runs, anyone signed in on the PC can read those counts.
+
+See [ADR 0004](adr/0004-network-helper.md) for how it works.
+
+## Performance
+
+![The Performance tab](images/performance.png)
+
+Every disk, active network adapter and GPU has its own page, next to CPU and RAM.
+
+| Device | Graphs | Numbers |
+|---|---|---|
+| **CPU** | Total, every core | Use, speed, base speed, sockets, cores, logical processors, virtualization, processes, threads, handles, uptime |
+| **RAM** | Use, what it is made of | In use, available, committed, cached, modified, standby |
+| **Disk** | Active time, reading, writing | Capacity, free space, model, type |
+| **Network** | Total, sending, receiving | Link speed, adapter, status |
+| **GPU** | Use, dedicated and shared memory | Driver, adapter |
+
+- **View all** shows every graph at once.
+- **Show all adapters** also lists virtual and disconnected ones.
+- Right-click a device, graph or number to hide it.
+- One disk, adapter or GPU can have its own setup.
+
+## Details
+
+One flat table with every process: name, PID, status, user name, CPU, RAM, commit size, paged and non-paged pool, priority, CPU time, threads, handles, platform, architecture, start time, path and command line. A `-` means that Windows does not let Oxet read that value.
+
+## Services
+
+All Windows services with their PID, description, status and group. **Start**, **Stop** and **Restart** are in the toolbar. Stop and Restart ask first, and most services need Oxet to run as administrator.
+
+## Keyboard shortcuts
+
+| Keys | What they do |
+|---|---|
+| <kbd>Ctrl</kbd>+<kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd> | Processes, Performance, Details, Services |
+| <kbd>Ctrl</kbd>+<kbd>,</kbd> | Settings |
+| <kbd>Ctrl</kbd>+<kbd>E</kbd> | Customize mode |
+| <kbd>Ctrl</kbd>+<kbd>F</kbd>, or just type | Search |
+| <kbd>↑</kbd> <kbd>↓</kbd> <kbd>Home</kbd> <kbd>End</kbd> <kbd>PgUp</kbd> <kbd>PgDn</kbd> | Select a row |
+| <kbd>Enter</kbd> | Open or close a group |
+| <kbd>Delete</kbd> | End task, after you confirm |
+| <kbd>Ctrl</kbd>+<kbd>C</kbd> | Copy the details of the selected process |
+| <kbd>Esc</kbd> | Clear the search, or close what is open |
+
+| In Performance | What they do |
+|---|---|
+| <kbd>↑</kbd> <kbd>↓</kbd> or <kbd>[</kbd> <kbd>]</kbd> | Next or previous device |
+| <kbd>1</kbd> … <kbd>9</kbd> | Open a device |
+| <kbd>V</kbd> | View all |
+| <kbd>A</kbd> | Show all adapters |
+
+| In Customize mode | What they do |
+|---|---|
+| <kbd>Tab</kbd> | Next part |
+| <kbd>←</kbd> <kbd>→</kbd> | Move the part |
+| <kbd>Delete</kbd> | Remove the part |
+| <kbd>Enter</kbd> on a **+** | Add a part |
+| <kbd>Ctrl</kbd>+<kbd>Z</kbd> | Undo |
+| <kbd>Esc</kbd> | Done |
+
+## Customize mode
+
+![Customize mode](images/customize-mode.png)
+
+Press <kbd>Ctrl</kbd>+<kbd>E</kbd>, or right-click almost anything and choose **Customize…**
+
+| To | Do this |
+|---|---|
+| Move a part | Drag it |
+| Remove a part | Press its **×** |
+| Bring one back | Press **+** in the same place |
+| Move the tabs | Press **Tabs: Left** at the top. They can be left, right, at the top or at the bottom. |
+| Show only icons, or only text | Press **Icons and text** at the top |
+| Take back a change | Press **Undo** |
+
+While you customize, no task can be ended and no service changed by accident. Oxet keeps **Settings**, at least one tab, and at least one of Name, Process name and PID, so you can always find your way.
+
+You don't need Customize mode for small changes: right-click a tab, button, column, graph or device to hide it, or to add something right there.
+
+### Hidden parts
+
+![Hidden parts in Settings](images/hidden-parts.png)
+
+**Settings > Hidden parts** lists everything the current layout hides, with a search and **Add back** for each part.
+
+## Layouts
+
+![The layout menu](images/layout-menu.png)
+
+A layout is a complete setup: tabs, columns, toolbars, menus and the Performance page.
+
+| Layout | Tabs | Columns |
+|---|---|---|
+| **Full** | Processes, Performance, Details, Services | Name, Status, Publisher, PID, CPU, RAM, Disk, Network, GPU |
+| **Simple** | Processes, Performance | Name, CPU, RAM |
+| **Gaming** | Processes, Performance | Name, CPU, GPU, RAM |
+
+- **New layout from this one** makes a copy you can change.
+- Drag layouts in **Settings > Layouts** to change their order, and choose where the switcher is.
+- **Reset layout** brings back how the layout was at first. **Restore built-in layouts** brings back ones you deleted.
+- Oxet only collects what the open layout shows, so a small layout is lighter.
+
+## Your own commands
+
+<img src="images/own-command.png" width="620" alt="The New command dialog">
+
+Add a program to the right-click menus and toolbars of Processes and Details: press **+ > New command…** while customizing, or use **Settings > Your commands**.
+
+Options can use these parts of the selected process:
+
+| Text | Becomes | Example |
+|---|---|---|
+| `{pid}` | Its number | `1234` |
+| `{name}` | The name of its program file | `notepad.exe` |
+| `{path}` | The full path of the program | `C:\Windows\System32\notepad.exe` |
+| `{folder}` | The folder of the program | `C:\Windows\System32` |
+
+Put quotes around the ones that can contain spaces, such as `"{path}"`. The example in the picture scans the selected program with Windows Defender:
+
+| Field | Value |
+|---|---|
+| Program | `C:\Program Files\Windows Defender\MpCmdRun.exe` |
+| Options | `-Scan -ScanType 3 -File "{path}"` |
+
+**Safety**
+
+- The preview shows exactly what will run.
+- Commands run with normal rights, even when Oxet runs as administrator. Windows allows them at most 1,023 characters then.
+- On PCs where everything runs as administrator, there are no normal rights. Oxet shows the full command and asks every time there.
+- One marked **Run as administrator** always shows the full command and asks.
+- Batch files and shells such as PowerShell can only use `{pid}`, because a program could pick a name that a shell would run.
+
+## Files and AI tools
+
+![A layout file is changed outside Oxet, and Undo brings it back](images/ai-tool.gif)
+
+Oxet keeps everything it shows in JSON files. You can change them in a text editor, or let an AI tool do it.
+
+1. Turn on **Settings > Files and AI tools > Load changes made outside Oxet**. While it is off, Oxet only reads its files when it starts.
+2. Press **Open the folder**, and change a file. Oxet shows it within a second.
+
+### Layouts
+
+Each file in `layouts` is one layout, and a new file is a new layout. Use small letters, numbers and `-` in its name. You can leave out what should stay as it is:
+
+```json
+{
+  "version": 1,
+  "name": "Gaming small",
+  "content": {
+    "tabs": ["processes", "performance"],
+    "columns": ["name", "cpu", "gpu", "ram"],
+    "pages": { "tab_side": "bottom" }
+  }
+}
+```
+
+To share a layout, send its file. The other person puts it in the same folder.
+
+| What happens | What Oxet does |
+|---|---|
+| A file is changed | Shows it, with **Undo** |
+| A file has a mistake | Keeps the layout as it was, and says what is wrong and in which line |
+| You are customizing, or have a menu or dialog open | Waits until you are done |
+| You changed the same layout in Oxet meanwhile | Keeps yours |
+| A layout file is deleted | Writes it again. You delete layouts in Oxet. |
+| Oxet is closed | Shows the change at the next start |
+
+**Restore layouts** brings back how things were before a round of changes.
+
+`settings.json` has the theme and the open layout: `{ "theme": "light", "open_layout": "gaming" }`.
+
+### Commands from outside
+
+`commands.json` has [your own commands](#your-own-commands). One that was added or changed outside Oxet is under **Waiting for your OK** in Settings, and in no menu, until you have seen it in full and approved it.
+
+### Let an AI tool do it
+
+Oxet comes with no AI. If you use a tool that can edit files and reads skills, press **Add** next to it in **Settings > Files and AI tools**, and start the tool again.
+
+| Folder | For |
+|---|---|
+| `.agents\skills\oxet` in your user folder | OpenCode, DeepSeek Harness, and other tools that share this folder |
+| `.claude\skills\oxet` in your user folder | Claude Code |
+
+Then ask it, for example: *"Make an Oxet layout for gaming with only CPU, GPU and RAM."*
+
+The skill is a text that explains the files, and a list of every part Oxet can show. Oxet writes both, renews them after an update, and removes them again with **Remove**. It never changes a skill that is not its own.
+
+**Good to know**
+
+- Oxet writes nothing into these files about what is running. What else an AI tool may do on your PC depends on the tool and what you allow it, not on Oxet.
+- A tool sees your disks as "Disk 0" in `this-pc.json`. If a layout has something of its own for one device, its file contains the model of that device.
+
+See [ADR 0005](adr/0005-files-and-ai-tools.md) for how it works.
+
+## Replace Windows Task Manager
+
+**Settings > Integration > Replace Windows Task Manager** makes <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Esc</kbd> open Oxet. Windows asks for an administrator once. It is off at first, and turning it off brings Windows Task Manager back.
+
+Oxet uses the `Debugger` value that Windows has for this (`Image File Execution Options\taskmgr.exe`). If another app already set it, Oxet leaves it alone. The screen behind <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Del</kbd> cannot be replaced.
+
+## Settings and files
+
+Everything is in `%LOCALAPPDATA%\Oxet\Task Manager`:
+
+| File | What is in it |
+|---|---|
+| `layouts\` | One file for each layout |
+| `settings.json` | The theme and the open layout |
+| `commands.json` | Your own commands |
+| `ui-state.json` | Everything else, such as the window position |
+| `before-change\` | The copy from before something was changed outside Oxet |
+| `last-change.json`, `last-saved.json`, `this-pc.json` | Written by Oxet while it loads changes from outside |
+
+Oxet has no telemetry and no account.
+
+## Install, update, remove
+
+| Download | What it does |
+|---|---|
+| `OxetTaskManager-Setup-<version>-x64.exe` | Installs for everyone on the PC, in `Program Files`. Adds a Start menu shortcut, a desktop shortcut if you want, and can set up the network helper. Windows asks for an administrator once. |
+| `OxetTaskManager-<version>-x64-portable.zip` | Extract it and run `oxet-task-manager.exe`. Keep the two programs in the same folder. |
+| `SHA256SUMS.txt` | Checksums of both files |
+
+To check a download, compare this with the line in `SHA256SUMS.txt`:
+
+```powershell
+Get-FileHash .\OxetTaskManager-Setup-*-x64.exe
+```
+
+- **Update:** run the new installer. Settings and layouts stay.
+- **Remove:** uninstall it in Windows Settings. This also removes the network helper, brings back Windows Task Manager, and removes the shortcuts Oxet made for you. Your settings stay. Delete the folder above to remove them too.
+
+## What the numbers mean
+
+These are our own definitions. They are close to Windows Task Manager, but not always the same.
+
+| Number | For a process | In the top row |
+|---|---|---|
+| **CPU** | Its share of the time of all logical processors | How busy the whole CPU is |
+| **RAM** | Private working set, like the Memory column in Windows Task Manager | Share of all RAM in use |
+| **Disk** | Bytes read and written per second | Share of time the disks are busy, at most 100% |
+| **Network** | Bytes sent and received, without traffic inside the PC, as Mbps | How busy the busiest adapter is |
+| **GPU** | All GPU engines it uses together, at most 100% | The busiest engine |
+
+- `—` means that Windows gave no value.
+- CPU, RAM, disk, threads and handles are also right for protected processes and those of other users. Only their command line, user name, priority and architecture can be missing.
+- Graphs show the last 60 updates. That is one minute with an update every second, and you can choose 1, 2 or 5 seconds.
+
+## Known limits
+
+- The downloads are not signed yet, and Oxet does not update itself.
+- You can select one process at a time.
+- There are no pages yet for startup apps, users and app history.
+- Oxet has not been fully tested with Narrator, and the switches in Settings need a mouse.
+- Groups can differ from Windows Task Manager.
+
+The [roadmap](https://github.com/Oxet-Team/oxet-task-manager/issues/34) shows what comes next.
+
+## For developers
+
+### Rules we keep
+
+- **Native only.** No web view, browser engine or language runtime.
+- **Light.** At most 50 MB of private working set, no constant redrawing, and nothing left running after you close it. The network helper stops within 10 seconds.
+- **One app, one repository.**
+
+### Build and check
+
+You need Windows 10 or 11 (x64), Rust (`rustup` picks the version from `rust-toolchain.toml`) and the Visual Studio Build Tools with **Desktop development with C++**.
+
+```powershell
+cargo run --bin oxet-task-manager             # open the app
+cargo run --bin oxet-task-manager -- --dump   # print one reading and exit
+
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+A developer build runs next to an installed Oxet. Both use the same settings folder.
+
+To build the installer and the portable zip into `dist/`, with Inno Setup 6 installed:
+
+```powershell
+pwsh ./scripts/package.ps1
+```
+
+Pushing a `v*` tag that matches the version in `Cargo.toml` publishes a release. Running the Release workflow by hand from a branch builds the same files without publishing them.
+
+### How it is built up
+
+| Folder | What is in it |
+|---|---|
+| `crates/tm-core` | The rules, without Windows or UI: layouts, rates, sorting, commands |
+| `crates/tm-win` | Reading from Windows, and actions such as End task |
+| `crates/tm-net` | Network use per process, and its helper service |
+| `crates/tm-ui` | The window, made with GPUI |
+| `crates/tm-app` | The program that puts it together |
+| `installer`, `scripts` | Installer and packaging |
+
+```mermaid
+flowchart LR
+    W[Windows] --> C[tm-win<br>collects] --> R[tm-core<br>works out rates] --> U[tm-ui<br>shows]
+    N[tm-net<br>helper service] --> C
+    U -- needs only what is shown --> C
+    U -- End task and other actions --> A[tm-win<br>actions] --> W
+    F[JSON files] -- changed by you or an AI tool --> U
+```
+
+- The window never waits for Windows. Reading and actions have their own threads.
+- A process is known by its PID and start time, so a reused PID never gets the history of another process.
+
+### Where the numbers come from
+
+| Data | Source |
+|---|---|
+| CPU, memory, disk, threads, handles | One list for all processes (`NtQuerySystemInformation`) |
+| Private working set, disk activity, adapters, GPU | Windows performance counters (PDH) |
+| Network per process | Windows event tracing (ETW), through the helper |
+| Efficiency mode | `ProcessPowerThrottling` |
+| Name and publisher | Version information of the program file |
+
+### Decisions and measurements
+
+| Decision | Measurement |
+|---|---|
+| [0001: Native UI and collector](adr/0001-native-ui-and-collector.md) | [First baseline](measurements/m0-baseline.md) |
+| [0002: Native Win32 UI](adr/0002-native-win32-ui.md) | [Choosing the UI library](measurements/stack-decision.md) |
+| [0003: GPUI](adr/0003-gpui-ui.md) | [Customize mode](measurements/customize-mode.md) |
+| [0004: Network helper](adr/0004-network-helper.md) | [Network helper](measurements/network-helper.md) |
+| [0005: Files and AI tools](adr/0005-files-and-ai-tools.md) | [Customize everything](measurements/customize-everything.md) |
+
+Please read [CONTRIBUTING](../CONTRIBUTING.md) before you open a pull request.

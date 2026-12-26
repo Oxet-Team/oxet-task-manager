@@ -1,6 +1,7 @@
 //! Commands sent from the UI to the native action worker.
 
 use crate::model::ProcessKey;
+use crate::own_command::Prepared;
 
 /// A process targeted by an action. The UI only knows snapshots; the native
 /// worker revalidates the key before acting.
@@ -47,7 +48,21 @@ pub enum AppCommand {
     SetTaskManagerReplacement {
         enabled: bool,
     },
+    /// Set up the service that counts network bytes per process. Windows asks
+    /// for an administrator once.
+    SetUpNetworkHelper,
+    RemoveNetworkHelper,
     RelaunchElevated,
+    /// One of the person's own commands.
+    RunOwn {
+        name: String,
+        prepared: Prepared,
+        /// The process its options were filled in from.
+        target: Option<ProcessTarget>,
+        admin: bool,
+        /// The person saw the full command and agreed to this run.
+        confirmed: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

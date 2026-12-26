@@ -1,189 +1,142 @@
+<div align="center">
+
+<img src="docs/images/logo.svg" width="112" alt="Oxet logo">
+
 # Oxet Task Manager
 
-A fast Windows process monitor built in Rust with a GPUI interface and native Win32 collectors.
+**A light, native task manager for Windows that you can rearrange completely.**
 
-> Status: **public preview** — GPUI process table with live CPU, RAM, disk, network, and GPU columns, grouped categories, search, custom dark context menu and dialogs, keyboard navigation, and process actions.
+[![CI](https://github.com/Oxet-Team/oxet-task-manager/actions/workflows/ci.yml/badge.svg)](https://github.com/Oxet-Team/oxet-task-manager/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Oxet-Team/oxet-task-manager?include_prereleases&color=e05a2b)](https://github.com/Oxet-Team/oxet-task-manager/releases)
+![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4)
+![Rust](https://img.shields.io/badge/Rust-native-b7410e)
+[![License](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-blue)](#license)
 
-## Non-negotiables
+[**Download**](https://github.com/Oxet-Team/oxet-task-manager/releases) ·
+[**Docs**](docs/README.md) ·
+[**Customize**](#make-it-yours) ·
+[**AI tools**](#ai-tools-if-you-want-them) ·
+[**Build it**](#build-it-yourself)
 
-- **No webview, browser engine, or embedded language runtime.** Every Oxet app is a native Rust binary using GPUI for GPU-rendered UI.
-- **GPUI for visible windows.** The UI uses custom-drawn GPUI primitives and the Win32 collector/action worker stays native. Chosen in ADR 0003 after four parity spikes: GPUI and native Win32 passed the ≤50 MB private working set gate; Slint and egui failed.
-- **Low resource use is a feature.** No busy redraw loop, no background process after exit, no telemetry. Current dark-theme release baseline: **~70 MB working set / ~25 MB private working set**, 35 threads, 13 MB executable — under the 50 MB private working set ceiling.
-- **Dark, Task Manager-style presentation:** custom rounded header with total `%` above each metric label, grouped sections, blue heatmap metric cells, process icons, green Efficiency mode text, custom dark menus/dialogs, and success/error toasts.
-- **One app = one repository = one folder.** Shared libraries are extracted into their own repositories only after their interfaces are proven.
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/processes-light.png">
+  <img src="docs/images/processes-dark.png" alt="The Processes tab, with apps, background processes and Windows processes, and columns for CPU, RAM, disk, network and GPU">
+</picture>
 
-## What works now
+</div>
 
-- GPUI 0.3 window (`tm-ui`) with live collector snapshots and a separate native action worker thread.
-- **Sidebar navigation:** Processes, Performance, Details, and Services views (collapses to an icon rail on narrow windows; Ctrl+1 / Ctrl+2 / Ctrl+3 / Ctrl+4 switch views). Settings opens from the bottom-left gear or Ctrl+, and is not a tab.
-- **Layouts:** several named layouts, starting with **Full**, **Simple** and **Gaming**. Each one has its own tabs, Processes columns (order, width and sorting), toolbar and process menu. The switcher sits in the sidebar, next to the page title, or as tabs along the top (**Settings > Layouts**).
-- **Customize mode (Ctrl+E):** change the app in place. Drag parts to move them, press **×** to remove them, and use **+ Add** to bring them back. Undo covers every change until you press **Done**. No task can be ended and no service changed while customizing. Right-click a column, tab or toolbar button to hide it quickly.
-  - By keyboard: Tab moves between parts, arrow keys move the selected part, Delete removes it, Ctrl+Z undoes, Esc finishes.
-  - Settings, one tab, and one of Name, Process name or PID always stay.
-  - The contents of Performance, Details and Services cannot be customized yet.
-- **Less shown, less collected:** Oxet only collects per-process network and GPU use, private RAM, services and Details fields when the current layout shows them.
-- **Performance tab:** flat Task Manager-style layout with continuous 60-sample line/area graphs (60 seconds at the default `1s` refresh) and a dynamic resource list covering every physical disk, active network adapter, and hardware GPU plus CPU and RAM.
-  - Each resource has its own tab: **CPU** (speed, base speed, sockets/cores/logical processors, virtualization, uptime, per-core graphs), **RAM** (usage graph, composition bar, cached/modified/standby/commit stats), **Disk N** (active-time + read/write graphs, model, type such as `SSD (NVMe)` / `HDD (SATA)`, letters, capacity, free space), **Network** (auto-scaled throughput graph, send/receive subgraphs, link speed, adapter description, status), **GPU N** (utilization + dedicated/shared RAM graphs, adapter name, driver version).
-  - Default network list mirrors Task Manager (active Ethernet/Wi-Fi adapters such as Realtek and VMware VMnet); **Show all adapters** in the header reveals disconnected/tunnel/virtual adapters (Wi-Fi, Bluetooth, Tailscale, Hyper-V, Wi-Fi Direct).
-  - **Tab view / View all** toggle with adaptive flat grid; vertical list with mini sparklines on wide windows, horizontal tab strip when compact.
-  - Selected resource, View all mode, and Show all adapters persist. Keyboard: `[`/`]`, Up/Down, number keys, `V`, `A`, Pause/Resume.
-- **Details tab:** flat sortable/searchable process table with Name, PID, Status, User name, CPU, RAM, Commit size, Paged pool, NP pool, Priority, CPU time, Threads, Handles, Platform, Architecture, Start time, Path, and Command line. Right-click actions reuse End task, End process tree, Efficiency mode, Details, Open file location, and Copy details. Protected processes show `-` for unavailable fields.
-- **Services tab:** SCM service table with Name, PID, Description, Status, and Group, live state polling, search, **Start**, **Stop**, **Restart**, and **Open Services**. Stop/Restart confirm first; access-denied errors are reported without auto-elevation or force-stopping dependencies.
-- **Settings:** flat rows opened from the bottom-left gear. Includes **Theme** (Dark / Light / System, following Windows appearance), restart-as-administrator for per-process network access, Windows Task Manager replacement, refresh interval (`1s` / `2s` / `5s`), confirm-before-ending tasks, restore last page/window, reset layout, reset all settings, and About.
-- Dense, virtualized process table modeled on modern Task Manager:
-  - **Name** (the software's own description), **Process name**, **PID** and **Command line**. End-task confirmations always show the real process name and PID.
-  - **Status** (`Efficiency mode` when Windows EcoQoS is active), **Publisher**
-  - **CPU %** with total CPU percentage in the column header
-  - **RAM** (private working set) with total RAM percentage in the header, and **RAM (full)** for the full working set
-  - **Disk** throughput with system disk-active percentage in the header
-  - **Network** Mbps with busiest-adapter link percentage in the header
-  - **GPU %** with overall GPU percentage in the header
-- Clickable column headers for sorting; the table updates at the selected refresh interval (`1s` / `2s` / `5s`, default `1s`). Tables scroll vertically with the wheel, and horizontally with `Shift`+wheel or a horizontal trackpad gesture; vertical and horizontal scrolling never move together.
-- No title banner, summary cards, or footer chrome — the toolbar and table fill the window.
-- **Processes toolbar:** title, search box (`name`, `publisher`, or PID, with clear button), **Run new task**, **End task**, **Efficiency mode**, and **Pause/Resume** actions.
-- **Keyboard:** Arrow keys select rows (Home/End/PageUp/PageDown jump), Enter expands a group, Delete opens End task, Ctrl+F focuses search, Ctrl+C copies selected details, Escape clears or closes.
-- **Persistence:** window size/position/maximized state, sort column/direction, column widths, view, theme, settings, Performance resource/layout, and Details sorting restore from `%LOCALAPPDATA%\Oxet\Task Manager\ui-state.json`. Each layout is saved in its own file in the `layouts` folder beside it. Second instances focus the running window; saved windows restore on their previous monitor.
-- **Grouped categories:** `Apps (N)`, `Background processes (N)`, and `Windows processes (N)` sections. Packaged apps group processes that share an AppUserModelID under the app row; classic apps group same-executable-name descendants only. Different-name helpers stay separate `Background processes` or `Windows processes` rows; child rows indent underneath and the group row shows an aggregate. Children of Explorer are deliberately not absorbed into Explorer.
-- **Selection and expansion:** click a row to select it; click the `▾`/`▸` area (or double-click / press Space/Enter on a group row) to expand or collapse it. Category headers are not selectable.
-- **Context menu:** custom dark menu with Expand/Collapse, End task, End process tree, Efficiency mode / Turn off efficiency mode, Details, Open file location, and Copy details. Actions resolve the target by PID + creation time, never by row index.
-- **End task flow:** custom dark confirmation dialog; revalidates PID + creation time before terminating; blocks PID 0/4, self, and processes Windows marks critical; reports access-denied errors without auto-elevating. End process tree includes descendants found in the live snapshot.
-- **Details dialog:** name, PID, publisher, status, CPU, private working set, working set, private commit, disk, network, GPU, start time, and path, with Copy details.
-- **Run new task:** custom dark dialog with optional UAC elevation (`runas`) and Enter/Escape handling.
-- **Efficiency mode toggle:** uses `SetProcessInformation(ProcessPowerThrottling)`; group rows apply it to every process in the group. Action results appear in auto-hiding toasts.
-- Collectors:
-  - Toolhelp + per-process handles for CPU, memory, I/O, and image path
-  - `GetProcessInformation(ProcessPowerThrottling)` for Efficiency Mode
-  - Executable version resources (`CompanyName`) for Publisher, cached per process/path
-  - PDH counters for system disk, network link utilization, overall GPU, and per-PID GPU
-  - `GetProcessIoCounters` deltas for per-process disk throughput
-  - ETW system TCP/IP network events for per-process network bytes
-- Headless collector check: `oxet-task-manager --dump`.
+> [!NOTE]
+> Oxet is a **public preview**. The downloads are not signed yet, so Windows SmartScreen may warn you. Only download it from the [official releases](https://github.com/Oxet-Team/oxet-task-manager/releases).
 
-### Per-process network access
+## What you get
 
-Windows requires administrator access for the system TCP/IP ETW trace used to account per-process network bytes. Performance Log Users membership is not enough, so signing out and back in does not activate per-process data. The Network **header** percentage always works through PDH, but per-process Network cells stay unknown until the ETW monitor is active.
+| Oxet is | What that means |
+|---|---|
+| 🪶 **Light** | About 30 MB of RAM. No web page inside, no telemetry, nothing left running after you close it. |
+| 🧩 **Yours to change** | Move, hide and add back tabs, columns, buttons, menu items, graphs and numbers. |
+| 📊 **Complete** | CPU, RAM, disk, network and GPU for every process, plus every disk, adapter and GPU in your PC. |
+| 🛠️ **Extendable** | Put any program in the right-click menu or the toolbar. |
+| 🛡️ **Careful** | Asks before it ends something, and never ends a process Windows needs. |
+| 🎨 **Good-looking** | Dark, light or like Windows. The logo follows your accent color. |
 
-To turn on per-process Network in the normal app, choose **Network: activate** in the Processes toolbar or restart Oxet as administrator from **Settings > Integration > Per-process network access**. Oxet requests elevation, closes the normal window, and reopens the same session as administrator. No Windows sign-out is needed. If elevation or the ETW session fails, Oxet shows the error and keeps per-process Network unavailable; it does not leave a hidden helper running.
+## Make it yours
 
-### Replace Windows Task Manager
+Press <kbd>Ctrl</kbd>+<kbd>E</kbd>. Drag parts to move them, press **×** to remove them, and press **+** to bring them back.
 
-**Settings → Integration → Replace Windows Task Manager** sets the standard `Image File Execution Options\taskmgr.exe` `Debugger` redirect to Oxet. It requires one UAC approval and is off by default. Oxet refuses to overwrite or remove a debugger installed by another app, and restores Windows Task Manager when turned off. The redirect covers `taskmgr.exe` launches such as `Ctrl+Shift+Esc`; it cannot replace the secure `Ctrl+Alt+Del` screen controls.
+![Customize mode: two columns are removed, GPU is dragged to the front, PID is added back, and the tabs move to the right side](docs/images/customize.gif)
 
-### Not yet
+Nothing is gone for good: **Settings > Hidden parts** lists everything you hid, with a way back for each part. More in [Customize mode](docs/README.md#customize-mode).
 
-- Multi-select in processes/Details; Startup apps, Users, and App history pages
-- Explicit Narrator/UI Automation validation pass
-- Code signing and auto-updates
-- Bulk `NtQuerySystemInformation` sampling (the current collector opens processes individually)
-- Grouping is best-effort: packaged apps group by shared AppUserModelID, and classic apps group same-executable-name descendants. Different-name helpers stay separate, and grouping may still differ from Windows Task Manager
+### Layouts
+
+Keep several setups and switch between them. Oxet starts with three, and you can add your own.
+
+| Simple | Gaming |
+|---|---|
+| ![The Simple layout with only CPU and RAM](docs/images/layout-simple.png) | ![The Gaming layout with CPU, GPU and RAM](docs/images/layout-gaming.png) |
+| Only what most people need | CPU, GPU and RAM, and nothing else |
+
+A layout that shows less also collects less, so a small one is lighter on your PC.
+
+## Performance
+
+![The Performance tab with a CPU graph, one small graph per core, and a list of the disks, network adapter and GPU](docs/images/performance.png)
+
+| Device | What it shows |
+|---|---|
+| **CPU** | Use, speed, every core, processes, threads, uptime |
+| **RAM** | In use, available, cached, committed, and what it is made of |
+| **Disks** | Active time, reading and writing, type, model, free space |
+| **Network** | Sending, receiving, link speed, for each adapter |
+| **GPUs** | Use, dedicated and shared memory, driver |
+
+## Your own commands
+
+<img src="docs/images/own-command.png" width="620" alt="The New command dialog. It scans the selected program with Windows Defender and shows exactly what will run.">
+
+Add a program once and use it on any process. This one scans the selected program with Windows Defender. Before you save it, Oxet shows exactly what will run. See [Your own commands](docs/README.md#your-own-commands).
+
+## AI tools, if you want them
+
+Every layout is a small JSON file. Change it in a text editor, send it to a friend, or let an AI tool do it. The open Oxet shows the change at once.
+
+![A file is changed outside Oxet: five columns are gone and the tabs are at the bottom. Undo brings everything back](docs/images/ai-tool.gif)
+
+Oxet comes with no AI. If you already use a tool such as OpenCode, Claude Code or DeepSeek Harness, **Settings > Files and AI tools** adds a skill that teaches it the files. Then ask it, for example: *"Make an Oxet layout for gaming with only CPU, GPU and RAM."*
+
+| Good to know | |
+|---|---|
+| 🔌 **Off at first** | Oxet only loads changes from outside after you turn it on. |
+| ↩️ **Undo** | Every change shows a notice with Undo, and Oxet keeps a copy from before. |
+| 🧯 **Mistakes are safe** | A broken file changes nothing. Oxet says what is wrong and in which line. |
+| ✋ **Commands wait** | A command from outside does nothing until you have seen it in full and approved it. |
+
+See [Files and AI tools](docs/README.md#files-and-ai-tools).
 
 ## Install
 
-Download release assets from [GitHub Releases](https://github.com/Oxet-Team/oxet-task-manager/releases):
-
-- `OxetTaskManager-Setup-<version>-x64.exe` — per-machine installer (recommended). Installs under `Program Files`, adds Start Menu and optional desktop shortcuts, and requires one UAC approval.
-- `OxetTaskManager-<version>-x64-portable.zip` — portable executable, README, and license files. Extract and run `oxet-task-manager.exe`.
-- `SHA256SUMS.txt` — SHA-256 checksums for the release assets.
-
-Upgrades replace the installed files and preserve settings in `%LOCALAPPDATA%\Oxet\Task Manager`. The uninstaller restores Oxet's `taskmgr.exe` redirect only if it still points at the installed Oxet executable. User settings are kept on uninstall; delete `%LOCALAPPDATA%\Oxet\Task Manager` manually to remove them.
-
-Release builds are currently unsigned, so Windows SmartScreen may warn about downloaded binaries. Download releases only from the official repository and verify `SHA256SUMS.txt`.
-
-## Build and run
-
-Requirements:
-
-- Windows 10/11 x64
-- Rust `1.100.1` (installed automatically by `rustup` from `rust-toolchain.toml`)
-- Visual Studio Build Tools with the **Desktop development with C++** workload (MSVC linker and Windows SDK)
-
-```powershell
-cargo run --bin oxet-task-manager
-cargo run --bin oxet-task-manager -- --dump
-cargo run --bin oxet-task-manager -- --help
-```
-
-Checks:
-
-```powershell
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-```
-
-Build the installer and portable zip locally (requires Inno Setup 6):
-
-```powershell
-pwsh ./scripts/package.ps1
-```
-
-Outputs are written to `dist/`. Pushing a `v*` tag that matches the workspace version runs `.github/workflows/release.yml` and publishes a GitHub Release. Running the Release workflow manually from a branch builds and uploads the same assets as workflow artifacts without publishing a release; a manual dispatch from a release tag publishes the release.
-
-## Workspace
-
-```text
-oxet-task-manager/
-├─ crates/
-│  ├─ tm-core/      # pure domain model, rate math, sorting/filtering, formatting
-│  ├─ tm-win/       # Windows data collection and action worker
-│  ├─ tm-ui/        # GPUI table, dialogs, menus, icons and keyboard UI
-│  └─ tm-app/       # executable, sampler thread, CLI modes
-├─ installer/       # Inno Setup installer definition
-├─ scripts/         # release packaging script
-├─ docs/adr/        # architecture decisions
-└─ .github/         # CI and release workflows
-```
-
-Data flow:
-
-```text
-tm-win collector → tm-core RateTracker → bounded snapshot channel → tm-ui → GPUI window
-```
-
-- The UI thread never calls Win32 process APIs.
-- The sampler thread produces snapshots at the selected refresh interval (default once per second).
-- `RateTracker` keys processes by `(PID, creation_time)`, so PID reuse cannot inherit CPU history.
-- Process CPU is normalized across all logical processors (`delta_process / delta_system_capacity`).
-
-## Metric definitions
-
-These are our own clearly stated definitions, not exact Windows Task Manager parity:
-
-- **CPU:** per-process CPU time delta divided by total system CPU capacity delta across all logical processors; header is system busy percentage.
-- **RAM:** private working set from PDH (`\Process(*)\Working Set - Private` mapped by `ID Process`), matching Windows Task Manager's Memory column. The header is `(physical total - available) / physical total`. Full working set and private commit remain available in `Copy details`. If PDH cannot supply a process's private working set, it falls back to `GetProcessMemoryInfo` working set.
-- **Disk:** per-process bytes read plus written per second (`GetProcessIoCounters` deltas). Header is `\PhysicalDisk(_Total)\% Disk Time` via PDH, capped at 100%.
-- **Network:** per-process TCP/UDP payload bytes from elevated ETW system TCP/IP events, excluding loopback, converted to Mbps. Header is the busiest adapter's link utilization from PDH (`Bytes Total/sec` vs `Current Bandwidth`).
-- **GPU:** per-process sum of `\GPU Engine(*)\Utilization Percentage` across engines for its PID, capped at 100%. Header is the busiest engine's summed utilization, capped at 100%. Missing counters show `—`.
-- **Efficiency mode:** `ProcessPowerThrottling` state has `PROCESS_POWER_THROTTLING_EXECUTION_SPEED`; blank otherwise.
-- **Publisher:** `CompanyName` from the executable's version resource; `—` when unavailable or access is denied.
-
-Processes that cannot be opened are still listed, with zero counters and no publisher. CPU sampling currently opens each process on every refresh (default once per second); bulk collection via `NtQuerySystemInformation` is a planned optimization.
-
-## Initial resource targets
-
-> **GPUI UI baseline:** the full-feature GPUI release build measured **~25 MB private working set / ~70 MB working set**, 35–36 threads, ~650 handles, and a **13 MB** executable, under the 50 MB private working set gate. Native Win32 reached ~10 MB private working set; Slint (57.2 MB) and egui (95.5 MB) failed the gate. See [`docs/measurements/stack-decision.md`](docs/measurements/stack-decision.md) and [`docs/adr/0003-gpui-ui.md`](docs/adr/0003-gpui-ui.md). Idle CPU and VM/RDP/low-end hardware measurements are still pending.
-
-These targets are calibrated after the first measurements and are enforced during M2/M3 hardening.
-
-| Metric | Target |
+| Download | For |
 |---|---|
-| Time to interactive | ≤200 ms warm, ≤500 ms cold |
-| Idle CPU, visible and unfocused | <0.5% |
-| Idle CPU, minimized | ~0%; sampling paused (M1) |
-| Private working set, idle | ≤50 MB target |
-| GPU activity between updates | No continuous redraw loop |
-| Background processes after exit | Zero |
-| Process list | 1,500+ rows, smooth scrolling and sorting |
+| **`OxetTaskManager-Setup-…-x64.exe`** | Most people. Adds Oxet to the Start menu and can set up network use per app. |
+| **`OxetTaskManager-…-x64-portable.zip`** | Running it from any folder. Keep the two programs in it together. |
+| `SHA256SUMS.txt` | Checking that a download is complete and unchanged. |
 
-## Roadmap
+**[Go to the downloads](https://github.com/Oxet-Team/oxet-task-manager/releases)**. An update keeps your settings and layouts.
 
-- **M0 — Foundation (done):** repo, CI, GPUI 0.3 window, collector, process table, baseline metrics.
-- **M1 — Vertical slice (in progress):** table with full metric columns, categories/groups, selection, search, toolbar actions, context menu, safe end-task flow, Efficiency mode toggle, icons, and explicit elevation flow for network (done); pause when minimized remains.
-- **M2 — V1 feature complete (in progress):** settings and private-working-set Memory column (done); accuracy tests, UIA/Narrator validation passes, and idle CPU/VM/low-end hardware baselines remain.
-- **M3 — Beta (in progress):** installer and docs (done); hardening, soak tests, signing, and update manifest remain.
+Want <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Esc</kbd> to open Oxet? Turn on **Settings > Integration > Replace Windows Task Manager**. You can turn it off again at any time.
 
-See [`docs/adr/0003-gpui-ui.md`](docs/adr/0003-gpui-ui.md) for the current architecture decision.
+## How light is it?
+
+| | CPU of one core | RAM |
+|---|---:|---:|
+| **Full** layout | 4.1% | 28.1 MB |
+| **Gaming** layout | 3.3% | 24.3 MB |
+| Network helper, only while in use | – | 2.4 MB |
+
+Measured on an AMD Ryzen 5 3400G with one update per second. RAM is the private working set, the same number Windows Task Manager shows. Here is [how it was measured](docs/measurements/customize-everything.md).
+
+## Docs
+
+| Page | What is in it |
+|---|---|
+| 📖 [**Guide**](docs/README.md) | Every tab, setting and shortcut |
+| ⌨️ [**Keyboard shortcuts**](docs/README.md#keyboard-shortcuts) | All keys in one table |
+| 🔢 [**What the numbers mean**](docs/README.md#what-the-numbers-mean) | How each value is measured |
+| 🏗️ [**For developers**](docs/README.md#for-developers) | How the code is built up |
+| 🗺️ [**Roadmap**](https://github.com/Oxet-Team/oxet-task-manager/issues/34) | What comes next |
+| 🤝 [**Contributing**](CONTRIBUTING.md) | Rules for changes |
+| 🔒 [**Security**](SECURITY.md) | How to report a problem privately |
+
+## Build it yourself
+
+You need Windows 10 or 11 (x64), [Rust](https://rustup.rs) and the Visual Studio Build Tools with **Desktop development with C++**.
+
+```powershell
+git clone https://github.com/Oxet-Team/oxet-task-manager
+cd oxet-task-manager
+cargo run --release --bin oxet-task-manager
+```
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT) at your option.
+Your choice of the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE).

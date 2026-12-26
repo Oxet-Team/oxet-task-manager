@@ -1,34 +1,27 @@
 //! Processes toolbar and context menu, drawn from the active layout, plus the
 //! rules for tabs a layout hides.
 
-use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled, div,
-    px,
+use gpui::{AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Styled, div, px};
+use tm_core::{
+    AppCommand, Area, CommandTarget, LayoutContent, ProcessTarget, own_command_id, part,
 };
-use tm_core::{AppCommand, Area, LayoutContent, NetworkAccess};
 
-use crate::customize::{Flow, customize_row, editable, with_part_menu};
+use crate::customize::customize_row;
 use crate::layout_switcher::{page_title, title_switcher};
+use crate::network_switch::NetworkSwitch;
+use crate::own_commands::command_button;
+use crate::search_box::{SearchField, search_box};
 use crate::theme::rgb;
+use crate::toolbar::{
+    ButtonLook, ToolButton, editable_toolbar, part_icon, tool_button, toolbar_row,
+};
 use crate::{
-    DIM, MUTED, MenuSource, MenuState, ModalState, SpikeApp, TEXT, View, flat_action_button,
-    menu_item, menu_item_disabled, toolbar_button,
+    MenuSource, MenuState, ModalState, SpikeApp, TEXT, View, menu_item, menu_item_disabled,
 };
 
 const MENU_WIDTH: f32 = 230.0;
 const MENU_ITEM_HEIGHT: f32 = 30.0;
 const MENU_DIVIDER_HEIGHT: f32 = 9.0;
-
-/// The Details tab's own menu, which layouts do not change.
-const DETAILS_MENU: [&str; 7] = [
-    "end",
-    "end_tree",
-    "efficiency",
-    "details",
-    "open_in_details",
-    "open_location",
-    "copy_details",
-];
 
 pub(crate) fn tab_view(id: &str) -> Option<View> {
     match id {
@@ -76,15 +69,10 @@ pub(crate) fn view_after_layout_change(current: View, content: &LayoutContent) -
     tabs.first().copied().unwrap_or(View::Processes)
 }
 
-/// A search box the layout hides goes away again once it is empty.
-pub(crate) fn search_keeps_focus(content: &LayoutContent, query: &str) -> bool {
-    !query.is_empty() || content.shows(Area::Toolbar, "search")
-}
-
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ToolbarState {
     pub paused: bool,
-    /// Per-process network data still needs activation.
+    /// Network use per app is off or does not work.
     pub network_inactive: bool,
     /// The search box has text or focus.
     pub searching: bool,
@@ -121,6 +109,7 @@ fn menu_group(id: &str) -> u8 {
     match id {
         "expand" => 0,
         "end" | "end_tree" | "efficiency" => 1,
+        id if own_command_id(id).is_some() => 3,
         _ => 2,
     }
 }
@@ -150,265 +139,98 @@ pub(crate) fn menu_item_available(id: &str, has_children: bool, content: &Layout
 }
 
 impl SpikeApp {
-    fn network_access(&self) -> (NetworkAccess, bool) {
-        let (access, error) = self
-            .snapshot
-            .as_ref()
-            .map(|snapshot| {
-                let integration = &snapshot.system.integration;
-                (integration.network_access, integration.network_error_code)
-            })
-            .unwrap_or((NetworkAccess::Unavailable, None));
-        let inactive = match access {
-            NetworkAccess::Active => false,
-            NetworkAccess::Ready => error.is_some(),
-            _ => true,
-        };
-        (access, inactive)
-    }
-
     pub(crate) fn toolbar_state(&self) -> ToolbarState {
         ToolbarState {
             paused: self.paused,
-            network_inactive: self.network_access().1,
-            searching: self.query_focused || !self.query.is_empty(),
+            network_inactive: matches!(
+                self.network_switch(),
+                NetworkSwitch::Off { .. } | NetworkSwitch::Failed(_)
+            ),
+            searching: self.searching(SearchField::Processes),
         }
     }
 }
 
-pub(crate) fn render_toolbar(
-    app: &SpikeApp,
-    two_rows: bool,
-    cx: &mut Context<SpikeApp>,
-) -> AnyElement {
+pub(crate) fn render_toolbar(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> AnyElement {
     let title = page_title("Processes", title_switcher(app, cx));
     if app.customizing() {
-        return editable_toolbar(app, title, cx);
+        return editable_toolbar(app, Area::Toolbar, title, cx);
     }
-    let ids = toolbar_ids(&app.layouts.active().content, &app.toolbar_state());
-    let has_search = ids.contains(&"search");
-
-    if two_rows {
-        // Buttons wrap rather than run off the edge of a small window.
-        let mut buttons = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .flex_1()
-            .min_w(px(0.0))
-            .justify_end()
-            .items_center()
-            .gap_2();
-        for id in ids.into_iter().filter(|id| *id != "search") {
-            let part = toolbar_part(app, id, cx);
-            buttons = buttons.child(with_part_menu(Area::Toolbar, id, div().child(part), cx));
-        }
-        return div()
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .gap_3()
-            .px_4()
-            .py_3()
-            .bg(rgb(0x202020))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_3()
-                    .child(title.flex_shrink_0())
-                    .child(buttons),
-            )
-            .children(has_search.then(|| {
-                let search = search_box(app, cx).w_full();
-                with_part_menu(Area::Toolbar, "search", div().child(search), cx)
-            }))
-            .into_any_element();
-    }
-
-    let mut toolbar = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .h(px(64.0))
-        .px_5()
-        .flex_shrink_0()
-        .bg(rgb(0x202020))
-        .child(title);
-    if !has_search {
-        toolbar = toolbar.child(div().flex_1());
-    }
-    for id in ids {
-        toolbar = toolbar.child(if id == "search" {
-            let search = search_box(app, cx).w(px(310.0));
-            div()
-                .flex()
-                .flex_1()
-                .justify_center()
-                .px_2()
-                .child(with_part_menu(Area::Toolbar, id, div().child(search), cx))
-                .into_any_element()
-        } else {
-            let part = toolbar_part(app, id, cx);
-            with_part_menu(Area::Toolbar, id, div().child(part), cx).into_any_element()
-        });
-    }
-    toolbar.into_any_element()
+    let parts = toolbar_ids(&app.layouts.active().content, &app.toolbar_state())
+        .into_iter()
+        .map(|id| (id, toolbar_part(app, id, cx)))
+        .collect();
+    toolbar_row(app, Area::Toolbar, title, parts, cx)
 }
 
-/// Every toolbar part of the layout as a movable chip, in its real order.
-fn editable_toolbar(app: &SpikeApp, title: gpui::Div, cx: &mut Context<SpikeApp>) -> AnyElement {
-    let mut toolbar = div()
-        .flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap_2()
-        .min_h(px(64.0))
-        .px_5()
-        .py_2()
-        .flex_shrink_0()
-        .bg(rgb(0x202020))
-        .child(title)
-        .child(div().flex_1());
-    for spec in app.layouts.active().content.visible(Area::Toolbar) {
-        let width = if spec.id == "search" { 220.0 } else { 0.0 };
-        toolbar = toolbar.child(
-            editable(app, spec, Flow::Row, spec.label.into_any_element(), cx)
-                .h(px(32.0))
-                .min_w(px(width)),
-        );
-    }
-    toolbar.into_any_element()
-}
-
-fn toolbar_part(app: &SpikeApp, id: &str, cx: &mut Context<SpikeApp>) -> AnyElement {
+fn toolbar_part(app: &SpikeApp, id: &'static str, cx: &mut Context<SpikeApp>) -> AnyElement {
     let has_selection = app.selected_row().is_some();
+    let icon = part_icon(Area::Toolbar, id).unwrap_or_default();
+    let plain = |id, label, enabled| ToolButton {
+        id,
+        icon,
+        label,
+        enabled,
+        look: ButtonLook::Plain,
+    };
     match id {
-        "run" => toolbar_button(
-            "tm-run",
-            "\u{E710}",
-            "Run new task",
-            true,
+        "search" => search_box(app, SearchField::Processes, cx)
+            .w_full()
+            .into_any_element(),
+        "run" => tool_button(
+            app,
+            plain("tm-run", "Run new task", true),
             cx.listener(|this, _, window, cx| this.open_run_dialog(window, cx)),
-        )
-        .into_any_element(),
-        "end" => toolbar_button(
-            "tm-end",
-            "\u{E733}",
-            "End task",
-            has_selection,
+        ),
+        "end" => tool_button(
+            app,
+            plain("tm-end", "End task", has_selection),
             cx.listener(|this, _, window, cx| this.request_end_selected(window, cx)),
-        )
-        .into_any_element(),
-        "efficiency" => toolbar_button(
-            "tm-eff",
-            "\u{F1E8}",
-            "Efficiency mode",
-            has_selection,
+        ),
+        "efficiency" => tool_button(
+            app,
+            plain("tm-eff", "Efficiency mode", has_selection),
             cx.listener(|this, _, _, cx| this.toggle_selected_efficiency(cx)),
-        )
-        .into_any_element(),
-        "pause" => toolbar_button(
-            "tm-pause",
-            if app.paused { "\u{E768}" } else { "\u{E769}" },
-            if app.paused { "Resume" } else { "Pause" },
-            true,
+        ),
+        "pause" => tool_button(
+            app,
+            ToolButton {
+                icon: if app.paused { "\u{E768}" } else { icon },
+                ..plain(
+                    "tm-pause",
+                    if app.paused { "Resume" } else { "Pause" },
+                    true,
+                )
+            },
             cx.listener(|this, _, _, cx| {
                 this.paused = !this.paused;
                 cx.notify();
             }),
-        )
-        .into_any_element(),
+        ),
         "network_activate" => {
-            let access = app.network_access().0;
-            let label = match access {
-                NetworkAccess::NeedsSetup => "Network: activate",
-                NetworkAccess::Ready => "Network: error",
-                NetworkAccess::Unavailable => "Network unavailable",
-                NetworkAccess::Active => "Network data",
+            let failed = matches!(app.network_switch(), NetworkSwitch::Failed(_));
+            let label = if failed {
+                "Network: error"
+            } else {
+                "Network: activate"
             };
-            let open_activation_modal = access == NetworkAccess::NeedsSetup;
-            flat_action_button(
-                "tm-network-setup",
-                label,
-                true,
+            tool_button(
+                app,
+                ToolButton {
+                    look: ButtonLook::Framed,
+                    ..plain("tm-network-setup", label, true)
+                },
                 cx.listener(move |this, _, window, cx| {
-                    if open_activation_modal {
-                        this.modal = ModalState::NetworkActivation;
-                        window.focus(&this.focus, cx);
-                        cx.notify();
-                    } else {
+                    if failed {
                         this.set_view(View::Settings, window, cx);
+                    } else {
+                        this.toggle_network(window, cx);
                     }
                 }),
             )
-            .into_any_element()
         }
-        _ => div().into_any_element(),
+        _ => command_button(app, id, cx).unwrap_or_else(|| div().into_any_element()),
     }
-}
-
-fn search_box(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> gpui::Stateful<gpui::Div> {
-    let empty = app.query.is_empty();
-    let focused = app.query_focused;
-    let text = if empty {
-        "Type a name, publisher, or PID to search".to_string()
-    } else {
-        format!("{}{}", app.query, if focused { "|" } else { "" })
-    };
-    let mut search = div()
-        .id("tm-search")
-        .flex()
-        .flex_row()
-        .items_center()
-        .h(px(32.0))
-        .pl(px(12.0))
-        .pr(px(6.0))
-        .rounded_md()
-        .border_1()
-        .border_color(rgb(if focused { 0x4c7fb8 } else { 0x383838 }))
-        .bg(rgb(0x282828))
-        .text_color(rgb(if empty { DIM } else { TEXT }))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, window, cx| {
-                this.query_focused = true;
-                window.focus(&this.focus, cx);
-                cx.notify();
-            }),
-        )
-        .child(div().flex_1().min_w(px(0.0)).truncate().child(text));
-    if !empty {
-        search = search.child(
-            div()
-                .id("tm-search-clear")
-                .ml(px(4.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(22.0))
-                .h(px(22.0))
-                .rounded_sm()
-                .text_color(rgb(MUTED))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(0x3a3a3a)).text_color(rgb(TEXT)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        this.query.clear();
-                        this.query_focused = search_keeps_focus(&this.layouts.active().content, "");
-                        this.rebuild_rows();
-                        window.focus(&this.focus, cx);
-                        cx.notify();
-                    }),
-                )
-                .child("×"),
-        );
-    }
-    search
 }
 
 /// Context menu for a process, kept inside the window.
@@ -419,21 +241,15 @@ pub(crate) fn render_menu(
     cx: &mut Context<SpikeApp>,
 ) -> AnyElement {
     let content = &app.layouts.active().content;
-    let rows = match menu.source {
-        MenuSource::Processes => {
-            let ids: Vec<&'static str> = content
-                .visible(Area::Menu)
-                .iter()
-                .map(|part| part.id)
-                .collect();
-            menu_rows(&ids, |id| {
-                menu_item_available(id, menu.has_children, content)
-            })
-        }
-        MenuSource::Details => menu_rows(&DETAILS_MENU, |_| true),
+    let area = match menu.source {
+        MenuSource::Processes => Area::Menu,
+        MenuSource::Details => Area::DetailsMenu,
     };
-    let can_customize = menu.source == MenuSource::Processes;
-    let height: f32 = if can_customize { 49.0 } else { 10.0 }
+    let ids: Vec<&'static str> = content.visible(area).iter().map(|part| part.id).collect();
+    let rows = menu_rows(&ids, |id| {
+        menu_item_available(id, menu.has_children, content)
+    });
+    let height: f32 = 49.0
         + rows
             .iter()
             .map(|row| match row {
@@ -469,15 +285,13 @@ pub(crate) fn render_menu(
             MenuRow::Item(id) => menu_part(id, menu, cx),
         });
     }
-    if can_customize {
-        element = element
-            .child(div().h(px(1.0)).w_full().bg(rgb(0x3a3a3a)).my_1())
-            .child(customize_row(cx));
+    if !ids.is_empty() {
+        element = element.child(div().h(px(1.0)).w_full().bg(rgb(0x3a3a3a)).my_1());
     }
-    element.into_any_element()
+    element.child(customize_row(cx)).into_any_element()
 }
 
-fn menu_part(id: &str, menu: &MenuState, cx: &mut Context<SpikeApp>) -> AnyElement {
+fn menu_part(id: &'static str, menu: &MenuState, cx: &mut Context<SpikeApp>) -> AnyElement {
     match id {
         "expand" => {
             let root = menu.group_root;
@@ -601,13 +415,38 @@ fn menu_part(id: &str, menu: &MenuState, cx: &mut Context<SpikeApp>) -> AnyEleme
             )
             .into_any_element()
         }
-        _ => div().into_any_element(),
+        _ => {
+            let area = match menu.source {
+                MenuSource::Processes => Area::Menu,
+                MenuSource::Details => Area::DetailsMenu,
+            };
+            let (Some(command), Some(spec)) = (own_command_id(id), part(area, id)) else {
+                return div().into_any_element();
+            };
+            let target = CommandTarget {
+                process: ProcessTarget {
+                    key: menu.process.key,
+                    name: menu.process.name.clone(),
+                    efficiency_mode: menu.process.efficiency_mode,
+                },
+                path: menu.path.clone(),
+            };
+            menu_item(
+                id,
+                spec.label,
+                cx.listener(move |this, _, window, cx| {
+                    this.run_own(command, Some(target.clone()), window, cx);
+                }),
+            )
+            .into_any_element()
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search_box::search_keeps_focus;
     use tm_core::BuiltIn;
 
     /// Item IDs in order, with `|` for dividers.
@@ -620,8 +459,25 @@ mod tests {
             .collect()
     }
 
+    fn remove(content: &mut LayoutContent, area: Area, id: &str) {
+        content
+            .lists
+            .get_mut(&area)
+            .unwrap()
+            .retain(|shown| shown != id);
+    }
+
     fn simple() -> LayoutContent {
         LayoutContent::built_in(BuiltIn::Simple)
+    }
+
+    #[test]
+    fn commands_get_their_own_divider() {
+        let ids = ["end", "copy_details", "command:a", "command:b"];
+        assert_eq!(
+            shape(&menu_rows(&ids, |_| true)),
+            ["end", "|", "copy_details", "|", "command:a", "command:b"]
+        );
     }
 
     #[test]
@@ -688,7 +544,7 @@ mod tests {
     #[test]
     fn a_hidden_search_appears_while_searching() {
         let mut content = simple();
-        content.toolbar.retain(|id| id != "search");
+        remove(&mut content, Area::Toolbar, "search");
         assert_eq!(toolbar_ids(&content, &ToolbarState::default()), ["end"]);
         let searching = ToolbarState {
             searching: true,
@@ -709,7 +565,7 @@ mod tests {
         };
         assert!(shown(&content, &inactive));
         assert!(!shown(&content, &ToolbarState::default()));
-        content.columns.retain(|id| id != "network");
+        remove(&mut content, Area::Columns, "network");
         assert!(!shown(&content, &inactive));
     }
 
@@ -723,7 +579,10 @@ mod tests {
         assert!(view_after_layout_change(View::Settings, &content) == View::Settings);
         assert!(view_after_layout_change(View::Performance, &content) == View::Performance);
         let mut reordered = content;
-        reordered.tabs = vec!["performance".to_string(), "processes".to_string()];
+        reordered.lists.insert(
+            Area::Tabs,
+            vec!["performance".to_string(), "processes".to_string()],
+        );
         assert!(view_after_layout_change(View::Services, &reordered) == View::Performance);
         // Shortcuts belong to the tab, not its position.
         assert!(shortcut_view(1, &reordered) == Some(View::Processes));
@@ -732,9 +591,9 @@ mod tests {
     #[test]
     fn a_cleared_search_box_goes_away_again_when_hidden() {
         let mut content = simple();
-        assert!(search_keeps_focus(&content, ""));
-        content.toolbar.retain(|id| id != "search");
-        assert!(!search_keeps_focus(&content, ""));
-        assert!(search_keeps_focus(&content, "fire"));
+        assert!(search_keeps_focus(&content, SearchField::Processes, ""));
+        remove(&mut content, Area::Toolbar, "search");
+        assert!(!search_keeps_focus(&content, SearchField::Processes, ""));
+        assert!(search_keeps_focus(&content, SearchField::Processes, "fire"));
     }
 }
