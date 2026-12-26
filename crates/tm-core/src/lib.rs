@@ -16,8 +16,8 @@ mod tracker;
 mod tree;
 
 pub use assist::{
-    AssistError, Changed, DeviceNames, Edit, MAX_EDITS, MAX_LAYOUTS, NamedDevice, change_layout,
-    create_layout, rename_layout, switch_layout, take_back,
+    AssistError, Changed, DeviceNames, Edit, MAX_EDITS, MAX_LAYOUTS, NamedDevice, Touched,
+    change_layout, create_layout, rename_layout, switch_layout,
 };
 pub use command::{ActionResult, AppCommand, ProcessTarget, ServiceAction};
 pub use devices::{
@@ -37,7 +37,7 @@ pub use model::{
     CpuDeviceSnapshot, CpuTimes, DevicesSnapshot, DiskDeviceSnapshot, GpuDeviceSnapshot,
     IntegrationStatus, NetworkAccess, NetworkDeviceSnapshot, ProcessDetails, ProcessKey,
     ProcessReading, ProcessSnapshot, ServiceSnapshot, ServiceState, Snapshot, SystemReading,
-    SystemSnapshot, TaskManagerIntegration, clean_description, one_line,
+    SystemSnapshot, TaskManagerIntegration, clean_description, one_line, reveal,
 };
 pub use own_command::{
     Approval, CommandError, CommandTarget, MAX_COMMAND_NAME, OwnCommand, Prepared,

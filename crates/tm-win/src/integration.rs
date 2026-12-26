@@ -37,10 +37,13 @@ pub fn integration_status() -> IntegrationStatus {
 }
 
 pub(crate) fn process_is_elevated() -> bool {
+    elevation().unwrap_or(false)
+}
+
+/// Whether Oxet runs as administrator, or `None` when Windows does not say.
+pub(crate) fn elevation() -> Option<bool> {
     let mut token = HANDLE::default();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
-        return false;
-    }
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.ok()?;
     let mut elevation = TOKEN_ELEVATION::default();
     let mut returned = 0u32;
     let result = unsafe {
@@ -53,7 +56,8 @@ pub(crate) fn process_is_elevated() -> bool {
         )
     };
     let _ = unsafe { CloseHandle(token) };
-    result.is_ok() && elevation.TokenIsElevated != 0
+    result.ok()?;
+    Some(elevation.TokenIsElevated != 0)
 }
 
 pub fn task_manager_status() -> TaskManagerIntegration {

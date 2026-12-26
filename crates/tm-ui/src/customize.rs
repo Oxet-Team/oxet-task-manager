@@ -573,6 +573,7 @@ impl SpikeApp {
         }
         self.modal = ModalState::None;
         self.notice_undo = None;
+        self.ai_notice = None;
         // A filter would hide rows, and typing does not search from here on.
         for field in [
             SearchField::Processes,
@@ -995,7 +996,7 @@ impl SpikeApp {
         }
     }
 
-    fn popup_open(&self) -> bool {
+    pub(crate) fn popup_open(&self) -> bool {
         self.part_menu.is_some() || self.bar_menu.is_some() || self.device_menu.is_some()
     }
 

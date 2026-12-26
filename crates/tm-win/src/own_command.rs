@@ -30,10 +30,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, PWSTR};
 
-use crate::integration::process_is_elevated;
+use crate::integration::elevation;
 use crate::process_list;
 
 const ERROR_CANCELLED: u32 = 1223;
+/// Windows' own limit for starting something with other rights, with room for
+/// the end of the text.
+const MAX_NORMAL_LINE: usize = 1023;
 
 /// Rights a command starts with, compared with Oxet's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +76,7 @@ impl Start {
         }
         Self {
             program: prepared.program.clone(),
-            parameters: prepared.parameters(),
+            parameters: prepared.options.clone(),
             folder,
         }
     }
@@ -93,9 +96,12 @@ pub(crate) fn run(
     admin: bool,
     confirmed: bool,
 ) -> ActionResult {
-    match check(prepared, target, admin, confirmed)
-        .and_then(|()| start(&Start::new(prepared), rights(admin, process_is_elevated())))
-    {
+    let started = check(prepared, target, admin, confirmed).and_then(|()| {
+        // Guessing wrong could start a normal command as administrator.
+        let elevated = elevation().ok_or("Windows did not say which rights Oxet has.")?;
+        start(&Start::new(prepared), rights(admin, elevated))
+    });
+    match started {
         Ok(()) => ActionResult::success(format!("Started {name}.")),
         Err(reason) => ActionResult::error(format!("{name} was not started. {reason}")),
     }
@@ -223,13 +229,19 @@ fn start_same(command: &Start) -> Result<(), String> {
 /// Start with the rights of the desktop, which are the person's own.
 fn start_normal(command: &Start) -> Result<(), String> {
     const REFUSED: &str = "Windows did not allow starting this without administrator rights, so Oxet did not start it.";
+    let line = command.command_line();
+    if line.encode_utf16().count() > MAX_NORMAL_LINE {
+        return Err(format!(
+            "While Oxet runs as administrator, a command can have at most {MAX_NORMAL_LINE} characters."
+        ));
+    }
     let token = desktop_token().ok_or(REFUSED)?;
     let mut environment: *mut c_void = std::ptr::null_mut();
     // SAFETY: The token is live and `environment` is writable.
     unsafe { CreateEnvironmentBlock(&mut environment, Some(token.0), false) }
         .map_err(|_| REFUSED.to_string())?;
     let program = wide(&command.program);
-    let mut line = wide(&command.command_line());
+    let mut line = wide(&line);
     let folder = command.folder.as_deref().map(wide);
     let mut process = PROCESS_INFORMATION::default();
     // SAFETY: As in `start_same`; the environment block is freed below.
@@ -334,16 +346,40 @@ fn start_administrator(command: &Start) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tm_core::ProcessKey;
+    use tm_core::{Approval, CommandTarget, OwnCommand, ProcessKey};
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
     use windows::Win32::UI::Shell::CommandLineToArgvW;
 
-    fn prepared(program: &str, arguments: &[&str]) -> Prepared {
+    fn prepared(program: &str, options: &str) -> Prepared {
         Prepared {
             program: program.to_string(),
-            arguments: arguments.iter().map(|text| text.to_string()).collect(),
+            options: options.to_string(),
             folder: None,
         }
+    }
+
+    /// Prepared by the real rules, for a process with this name.
+    fn prepared_for(program: &str, options: &str, name: &str) -> Prepared {
+        let command = OwnCommand {
+            id: String::new(),
+            name: "Test".to_string(),
+            program: program.to_string(),
+            options: options.to_string(),
+            folder: String::new(),
+            ask: false,
+            admin: false,
+            approval: Approval::Approved,
+        };
+        let process = ProcessTarget {
+            name: name.to_string(),
+            ..target(4412, 1)
+        };
+        command
+            .prepare(Some(&CommandTarget {
+                process,
+                path: None,
+            }))
+            .unwrap()
     }
 
     fn target(pid: u32, start_time_100ns: u64) -> ProcessTarget {
@@ -386,8 +422,14 @@ mod tests {
     }
 
     #[test]
+    fn a_line_windows_would_cut_off_is_not_started() {
+        let long = Start::new(&prepared(&cmd(), &"x".repeat(MAX_NORMAL_LINE)));
+        assert!(start_normal(&long).unwrap_err().contains("at most"));
+    }
+
+    #[test]
     fn administrator_needs_a_confirmation() {
-        let command = prepared(&cmd(), &[]);
+        let command = prepared(&cmd(), "");
         assert!(check(&command, None, true, false).is_err());
         assert!(check(&command, None, true, true).is_ok());
         assert!(check(&command, None, false, false).is_ok());
@@ -395,7 +437,7 @@ mod tests {
 
     #[test]
     fn a_reused_or_ended_pid_stops_the_command() {
-        let command = prepared(&cmd(), &[]);
+        let command = prepared(&cmd(), "");
         let own = std::process::id();
         let started = process_list::start_time(own).unwrap();
         let ok = |target: ProcessTarget| check(&command, Some(&target), false, false).is_ok();
@@ -407,9 +449,9 @@ mod tests {
 
     #[test]
     fn a_missing_program_or_folder_says_so() {
-        let gone = check(&prepared(r"C:\no\such.exe", &[]), None, false, false);
+        let gone = check(&prepared(r"C:\no\such.exe", ""), None, false, false);
         assert!(gone.unwrap_err().contains(r"C:\no\such.exe"));
-        let mut command = prepared(&cmd(), &[]);
+        let mut command = prepared(&cmd(), "");
         command.folder = Some(r"C:\no such folder".to_string());
         let gone = check(&command, None, false, false);
         assert!(gone.unwrap_err().contains("no such folder"));
@@ -433,19 +475,23 @@ mod tests {
 
     #[test]
     fn windows_reads_back_the_same_arguments() {
-        let arguments = [
+        for name in [
             r#"a" & calc & ".exe"#,
             "$(calc).exe",
             r"C:\with space\",
             r#"\\"\"#,
-            "",
             "tab\there",
             "ü 日本",
-        ];
-        let command = Start::new(&prepared(r"C:\My Apps\a.exe", &arguments));
-        let read = read_back(&command.command_line());
-        assert_eq!(read[0], r"C:\My Apps\a.exe");
-        assert_eq!(read[1..], arguments);
+        ] {
+            let options = r#"/a,"{name}" {name} "x {name}\\" "typed ""text""#;
+            let prepared = prepared_for(r"C:\My Apps\a.exe", options, name);
+            let read = read_back(&Start::new(&prepared).command_line());
+            assert_eq!(read[0], r"C:\My Apps\a.exe");
+            assert_eq!(read[1..], prepared.arguments());
+            assert_eq!(read[1], format!("/a,{name}"));
+            assert_eq!(read[2], name);
+            assert_eq!(read[3], format!(r"x {name}\"));
+        }
     }
 
     #[test]
@@ -457,7 +503,8 @@ mod tests {
             "@echo off\r\n>done.tmp echo \"[%~1][%~2][%cd%]\"\r\nren done.tmp done.txt\r\n",
         )
         .unwrap();
-        let mut command = prepared(&file.display().to_string(), &["4412", "two words"]);
+        let options = r#"{pid} "two&echo.ran>second.tmp""#;
+        let mut command = prepared_for(&file.display().to_string(), options, "a.exe");
         command.folder = Some(folder.0.display().to_string());
         let result = run("Batch", &command, None, false, false);
         assert!(result.ok, "{}", result.message);
@@ -467,7 +514,11 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let text = std::fs::read_to_string(written).unwrap();
-        let expected = format!("\"[4412][two words][{}]\"", folder.0.display());
+        let expected = format!(
+            "\"[4412][two&echo.ran>second.tmp][{}]\"",
+            folder.0.display()
+        );
         assert_eq!(text.trim(), expected);
+        assert!(!folder.0.join("second.tmp").exists(), "nothing else ran");
     }
 }

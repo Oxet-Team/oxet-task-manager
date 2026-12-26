@@ -379,6 +379,46 @@ fn is_direction_mark(c: char) -> bool {
     )
 }
 
+/// Characters nobody can see, or that change how the text around them looks.
+pub(crate) fn is_hidden(c: char) -> bool {
+    is_direction_mark(c)
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200D}'
+                | '\u{2028}'..='\u{2029}'
+                | '\u{2060}'..='\u{2065}'
+                | '\u{206A}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF0}'..='\u{FFFB}'
+                | '\u{E0000}'..='\u{E0FFF}'
+        )
+}
+
+/// Text as it really is: hidden characters are written out, such as
+/// `\u{202E}`. For anything a person agrees to.
+pub fn reveal(raw: &str) -> Cow<'_, str> {
+    if !raw.chars().any(|c| c.is_control() || is_hidden(c)) {
+        return Cow::Borrowed(raw);
+    }
+    let mut shown = String::with_capacity(raw.len() + 16);
+    for c in raw.chars() {
+        if c.is_control() || is_hidden(c) {
+            shown.extend(c.escape_unicode());
+        } else {
+            shown.push(c);
+        }
+    }
+    Cow::Owned(shown)
+}
+
 /// Text that stays on one line and cannot reorder or break the text around
 /// it. Runs of breaks and control characters become one space.
 pub fn one_line(raw: &str) -> Cow<'_, str> {

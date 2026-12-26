@@ -175,8 +175,12 @@ impl CommandStore {
     }
 }
 
+/// A name nothing has yet, so an older damaged file is kept too.
 fn aside(path: &Path) -> PathBuf {
-    path.with_extension("damaged.json")
+    std::iter::once(path.with_extension("damaged.json"))
+        .chain((2..).map(|number| path.with_extension(format!("damaged-{number}.json"))))
+        .find(|path| !path.exists())
+        .expect("an unused number always exists")
 }
 
 #[cfg(test)]
@@ -260,13 +264,14 @@ mod tests {
     fn a_damaged_file_is_kept_aside() {
         let folder = Folder::new("damaged");
         let path = folder.0.join("commands.json");
-        for text in ["{ not json", r#"{"version": 9, "commands": []}"#] {
+        let texts = ["{ not json", r#"{"version": 9, "commands": []}"#];
+        for (text, name) in texts.into_iter().zip(["damaged", "damaged-2"]) {
             std::fs::write(&path, text).unwrap();
             let mut store = folder.store();
             assert!(store.is_damaged());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
             store.save().unwrap();
-            let kept = std::fs::read_to_string(folder.0.join("commands.damaged.json"));
+            let kept = std::fs::read_to_string(folder.0.join(format!("commands.{name}.json")));
             assert_eq!(kept.unwrap(), text);
             assert!(!folder.store().is_damaged());
         }

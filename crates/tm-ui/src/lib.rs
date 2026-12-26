@@ -2938,7 +2938,8 @@ impl Render for SpikeApp {
 
         match modal_state {
             ModalState::Command(draft) => {
-                let card = command_dialog(&draft, cx);
+                let room = viewport.height.as_f32() - 24.0;
+                let card = command_dialog(&draft, room, cx);
                 // A stray click must not throw away what was typed.
                 root = root.children(modal_layer(card, false, cx));
             }

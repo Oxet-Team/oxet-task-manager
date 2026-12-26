@@ -219,7 +219,7 @@ pub struct Changed {
     pub ignored: Vec<String>,
 }
 
-/// A layout by ID or name, or the open one.
+/// A layout by the name a tool knows it by, or the open one.
 fn find<'a>(set: &'a LayoutSet, asked: Option<&str>) -> Result<&'a Layout, AssistError> {
     let Some(asked) = asked else {
         return Ok(set.active());
@@ -227,12 +227,7 @@ fn find<'a>(set: &'a LayoutSet, asked: Option<&str>) -> Result<&'a Layout, Assis
     let name = asked.trim().to_lowercase();
     set.layouts()
         .iter()
-        .find(|layout| layout.id == name)
-        .or_else(|| {
-            set.layouts()
-                .iter()
-                .find(|layout| layout.name.to_lowercase() == name)
-        })
+        .find(|layout| layout.name.to_lowercase() == name)
         .ok_or_else(|| AssistError::UnknownLayout {
             asked: short(asked),
             known: set
@@ -318,46 +313,70 @@ pub fn switch_layout(set: &LayoutSet, layout: &str) -> Result<Changed, AssistErr
     })
 }
 
-/// Take back a request: only the layouts it touched, and only if they are
-/// still as it left them. `None` when someone changed them since.
-pub fn take_back(current: &LayoutSet, before: &LayoutSet, after: &LayoutSet) -> Option<LayoutSet> {
-    let layout = |set: &LayoutSet, id: &str| -> Option<Layout> {
-        set.layouts().iter().find(|layout| layout.id == id).cloned()
-    };
-    let mut result = current.clone();
-    for changed in after.layouts() {
-        let old = layout(before, &changed.id);
-        if old.as_ref() == Some(changed) {
-            continue;
-        }
-        if layout(current, &changed.id).as_ref() != Some(changed) {
-            return None;
-        }
-        match old {
-            Some(old) => {
-                let name = old.name.clone();
-                result.restore(old);
-                if layout(&result, &changed.id)?.name != name {
-                    return None; // Someone gave that name to another layout.
-                }
-            }
-            None => {
-                let open = result.active().id.clone();
-                result.switch(&changed.id);
-                result.delete_active().ok()?;
-                if open != changed.id {
-                    result.switch(&open);
-                } else {
-                    result.switch(&before.active().id);
-                }
-            }
+/// What a request did, as little as is needed to take it back.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Touched {
+    /// Each layout before and after, `None` where it did not exist.
+    layouts: Vec<(Option<Layout>, Layout)>,
+    open_before: String,
+    open_after: String,
+}
+
+impl Touched {
+    pub fn between(before: &LayoutSet, after: &LayoutSet) -> Self {
+        let layouts = after
+            .layouts()
+            .iter()
+            .filter_map(|layout| {
+                let old = by_id(before, &layout.id);
+                (old.as_ref() != Some(layout)).then(|| (old, layout.clone()))
+            })
+            .collect();
+        Self {
+            layouts,
+            open_before: before.active().id.clone(),
+            open_after: after.active().id.clone(),
         }
     }
-    // Someone may have opened another layout by now, which stays open.
-    if before.active().id != after.active().id && current.active().id == after.active().id {
-        result.switch(&before.active().id);
+
+    /// Take the request back, only if what it touched is still as it left it.
+    /// `None` when someone changed that since.
+    pub fn take_back(&self, current: &LayoutSet) -> Option<LayoutSet> {
+        let mut result = current.clone();
+        for (old, changed) in &self.layouts {
+            if by_id(current, &changed.id).as_ref() != Some(changed) {
+                return None;
+            }
+            match old {
+                Some(old) => {
+                    result.restore(old.clone());
+                    if by_id(&result, &changed.id)?.name != old.name {
+                        return None; // Someone gave that name to another layout.
+                    }
+                }
+                None => {
+                    let open = result.active().id.clone();
+                    result.switch(&changed.id);
+                    result.delete_active().ok()?;
+                    let next = if open == changed.id {
+                        &self.open_before
+                    } else {
+                        &open
+                    };
+                    result.switch(next);
+                }
+            }
+        }
+        // Someone may have opened another layout by now, which stays open.
+        if self.open_before != self.open_after && current.active().id == self.open_after {
+            result.switch(&self.open_before);
+        }
+        Some(result)
     }
-    Some(result)
+}
+
+fn by_id(set: &LayoutSet, id: &str) -> Option<Layout> {
+    set.layouts().iter().find(|layout| layout.id == id).cloned()
 }
 
 fn rename(set: &mut LayoutSet, name: &str) -> Result<(), AssistError> {
@@ -644,6 +663,28 @@ mod tests {
     }
 
     #[test]
+    fn a_layout_is_found_by_the_name_a_tool_can_see() {
+        let mut set = LayoutSet::built_ins();
+        set.switch("simple");
+        set.rename_active("Tiny").unwrap();
+        set.create_from_active();
+        set.rename_active("Simple").unwrap();
+        set.create_from_active();
+        set.rename_active("layout-1").unwrap();
+        for name in ["Simple", "Tiny", "layout-1"] {
+            let edits = [hide(Area::Columns, "cpu")];
+            let changed = change_layout(&set, Some(name), &edits, &devices()).unwrap();
+            assert_eq!(changed.layout, name);
+            let touched = Touched::between(&set, &changed.set);
+            assert_eq!(touched.layouts[0].1.name, name);
+            assert_eq!(touched.layouts.len(), 1, "only what changed is kept");
+        }
+        // The hidden ID of the layout that is now called Tiny.
+        set.switch("simple");
+        assert_eq!(switch_layout(&set, "simple").unwrap().layout, "Simple");
+    }
+
+    #[test]
     fn an_unknown_layout_lists_the_ones_there_are() {
         let set = LayoutSet::built_ins();
         let error = switch_layout(&set, "Work\n\u{202E}").unwrap_err();
@@ -789,12 +830,24 @@ mod tests {
         let third = switch_layout(&second, "work").unwrap().set;
         let fourth = rename_layout(&third, "simple", "Tiny").unwrap().set;
         // One after the other, newest first.
-        assert_eq!(take_back(&fourth, &third, &fourth), Some(third.clone()));
-        assert_eq!(take_back(&third, &second, &third), Some(second.clone()));
-        assert_eq!(take_back(&second, &first, &second), Some(first.clone()));
-        assert_eq!(take_back(&first, &start, &first), Some(start));
+        assert_eq!(
+            Touched::between(&third, &fourth).take_back(&fourth),
+            Some(third.clone())
+        );
+        assert_eq!(
+            Touched::between(&second, &third).take_back(&third),
+            Some(second.clone())
+        );
+        assert_eq!(
+            Touched::between(&first, &second).take_back(&second),
+            Some(first.clone())
+        );
+        assert_eq!(
+            Touched::between(&start, &first).take_back(&first),
+            Some(start)
+        );
         // The new layout goes away also while it is open.
-        let back = take_back(&third, &first, &third).unwrap();
+        let back = Touched::between(&first, &third).take_back(&third).unwrap();
         assert_eq!(back, first);
     }
 
@@ -809,16 +862,18 @@ mod tests {
         let mut current = after.clone();
         current.switch("simple");
         current.hide(Area::Columns, "disk").unwrap();
-        let back = take_back(&current, &before, &after).unwrap();
+        let back = Touched::between(&before, &after)
+            .take_back(&current)
+            .unwrap();
         assert_eq!(back.active().id, "simple");
         assert!(!back.active().content.shows(Area::Columns, "disk"));
         assert_eq!(back.layouts()[2], before.layouts()[2]);
         // The same layout: nothing is taken back.
         current.switch("gaming");
         current.set_width(Area::Columns, "cpu", 99.0);
-        assert_eq!(take_back(&current, &before, &after), None);
+        assert_eq!(Touched::between(&before, &after).take_back(&current), None);
         current.delete_active().unwrap();
-        assert_eq!(take_back(&current, &before, &after), None);
+        assert_eq!(Touched::between(&before, &after).take_back(&current), None);
     }
 
     #[test]

@@ -6,7 +6,6 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -17,11 +16,12 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_TIMEOUT, HANDLE, HLOCAL, LocalFree,
 };
 use windows::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW, GetSecurityInfo,
+    SDDL_REVISION_1, SE_KERNEL_OBJECT,
 };
 use windows::Win32::Security::{
-    GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY,
-    TOKEN_USER, TokenUser,
+    GetTokenInformation, LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -32,15 +32,19 @@ pub const MAX_MESSAGE: usize = 1024 * 1024;
 /// Goes up when the messages change, because an update can leave an older
 /// program running on one side.
 const VERSION: u64 = 1;
-const MAX_CLIENTS: u32 = 8;
+/// Every window of an AI tool can have a connection of its own.
+const MAX_CLIENTS: u32 = 32;
+/// A tool that asked nothing for this long is let go. It connects again when
+/// it asks something, without noticing.
+const IDLE: Duration = Duration::from_secs(60);
+/// Programs with less than normal rights may not write.
+const LABEL: &str = "(ML;;NW;;;ME)";
 const PATIENCE: Duration = Duration::from_secs(5);
 /// Longest wait for a pipe while another tool is connecting.
 const BUSY: Duration = Duration::from_millis(500);
 
 /// A request for the open Oxet, answered through `reply`.
 pub struct Incoming {
-    /// The same for everything one connected tool asks.
-    pub session: u64,
     /// What the tool calls itself. Only good for showing.
     pub from: String,
     pub body: Value,
@@ -56,6 +60,8 @@ pub enum LinkError {
     /// No answer in time.
     Silent,
     TooLarge,
+    /// Too many tools are connected.
+    Busy,
     /// The connection broke after the request was sent, so it may have been
     /// carried out.
     Broken,
@@ -68,6 +74,7 @@ impl fmt::Display for LinkError {
             Self::Version => "Oxet was updated. Ask the person to restart this tool, so both sides are the same version.",
             Self::Silent => "Oxet did not answer in time. Read the layouts to see whether something changed.",
             Self::TooLarge => "That request is too large. Split it into smaller ones.",
+            Self::Busy => "Too many AI tools are connected to Oxet right now. Try again in a minute, or close one.",
             Self::Broken => "The connection to Oxet ended. Read the layouts to see whether something changed.",
         })
     }
@@ -114,30 +121,48 @@ fn sid_text(sid: PSID) -> Option<String> {
     }
 }
 
-/// Owner of a pipe. For something an administrator made, Windows would name
-/// the group instead of the person, which is why Oxet sets it.
-fn owner_sid(pipe: &Pipe) -> Option<String> {
-    let mut owner = PSID::default();
+/// Whether a pipe was made by this user, in a program with full rights. For
+/// something an administrator made, Windows would name the group instead of
+/// the person, which is why Oxet sets the owner. A program with reduced rights,
+/// such as the inside of a browser, cannot set the label.
+fn is_trusted(pipe: &Pipe, sid: &str) -> bool {
+    owner_and_label(pipe)
+        .is_some_and(|text| text.starts_with(&format!("O:{sid}S:")) && text.ends_with(LABEL))
+}
+
+/// Both as text, such as `O:S-1-5-21-…S:(ML;;NW;;;ME)`.
+fn owner_and_label(pipe: &Pipe) -> Option<String> {
+    let about = OWNER_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    // SAFETY: The handle is live and the pointers are writable. `owner` points
-    // into the descriptor, which is freed after its last use.
+    let mut text = PWSTR::null();
+    // SAFETY: The handle is live and the pointers are writable. Windows
+    // allocates the descriptor and the text, which are each freed once.
     unsafe {
-        let result = GetSecurityInfo(
+        let read = GetSecurityInfo(
             pipe.raw(),
             SE_KERNEL_OBJECT,
-            OWNER_SECURITY_INFORMATION,
-            Some(&mut owner),
+            about,
+            None,
             None,
             None,
             None,
             Some(&mut descriptor),
         );
-        if result.is_err() {
+        if read.is_err() {
             return None;
         }
-        let text = sid_text(owner);
+        let written = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            SDDL_REVISION_1,
+            about,
+            &mut text,
+            None,
+        );
         LocalFree(Some(HLOCAL(descriptor.0)));
-        text
+        written.ok()?;
+        let owned = text.to_string().ok();
+        LocalFree(Some(HLOCAL(text.0.cast())));
+        owned
     }
 }
 
@@ -162,7 +187,7 @@ fn pipe_name(sid: &str, room: &str) -> String {
 /// SYSTEM and this user may use the pipe, and programs with reduced rights,
 /// such as web pages in a browser, may not write to it.
 fn pipe_sddl(sid: &str) -> String {
-    format!("O:{sid}D:P(A;;GA;;;SY)(A;;GA;;;{sid})S:(ML;;NW;;;ME)")
+    format!("O:{sid}D:P(A;;GA;;;SY)(A;;GA;;;{sid})S:{LABEL}")
 }
 
 fn send(pipe: &Pipe, message: &Value, until: Until) -> Result<(), LinkError> {
@@ -213,7 +238,15 @@ impl Listener {
     }
 
     fn start_as(name: String, sddl: String, requests: Sender<Incoming>) -> Result<Self, u32> {
-        static SESSION: AtomicU64 = AtomicU64::new(1);
+        Self::start_with(name, sddl, IDLE, requests)
+    }
+
+    fn start_with(
+        name: String,
+        sddl: String,
+        idle: Duration,
+        requests: Sender<Incoming>,
+    ) -> Result<Self, u32> {
         let stop = Arc::new(Event::new()?);
         let mut next = Pipe::listen(&name, &sddl, true, MAX_CLIENTS)?;
         let stopped = stop.clone();
@@ -236,7 +269,8 @@ impl Listener {
                         match Pipe::listen(&name, &sddl, false, MAX_CLIENTS) {
                             Ok(pipe) => break Some(pipe),
                             Err(_) if stopped.is_set() => break None,
-                            Err(_) => thread::sleep(Duration::from_millis(50)),
+                            // All of them are in use.
+                            Err(_) => thread::sleep(Duration::from_millis(100)),
                         }
                     };
                     let Some(following) = following else {
@@ -246,11 +280,10 @@ impl Listener {
                     if !connected {
                         continue;
                     }
-                    let session = SESSION.fetch_add(1, Ordering::Relaxed);
                     let (requests, stopped) = (requests.clone(), stopped.clone());
                     let client = thread::Builder::new()
                         .name("ai-client".into())
-                        .spawn(move || serve(&pipe, session, &requests, &stopped));
+                        .spawn(move || serve(&pipe, idle, &requests, &stopped));
                     serving.extend(client);
                 }
                 for client in serving {
@@ -275,15 +308,12 @@ impl Drop for Listener {
     }
 }
 
-fn serve(pipe: &Pipe, session: u64, requests: &Sender<Incoming>, stop: &Event) {
-    let idle = Until {
-        deadline: None,
+fn serve(pipe: &Pipe, idle: Duration, requests: &Sender<Incoming>, stop: &Event) {
+    let within = |time: Duration| Until {
+        deadline: Some(Instant::now() + time),
         stop: Some(stop),
     };
-    let soon = || Until {
-        deadline: Some(Instant::now() + PATIENCE),
-        stop: Some(stop),
-    };
+    let soon = || within(PATIENCE);
     let from = match receive(pipe, soon()) {
         Ok(hello) if hello["oxet"].as_u64() == Some(VERSION) => {
             hello["from"].as_str().unwrap_or_default().to_string()
@@ -296,8 +326,8 @@ fn serve(pipe: &Pipe, session: u64, requests: &Sender<Incoming>, stop: &Event) {
         Err(_) => return pipe.disconnect(),
     };
     if send(pipe, &json!({ "oxet": VERSION, "ready": true }), soon()).is_ok() {
-        while let Ok(body) = receive(pipe, idle) {
-            let Some(answer) = ask_oxet(session, &from, body, requests, stop) else {
+        while let Ok(body) = receive(pipe, within(idle)) {
+            let Some(answer) = ask_oxet(&from, body, requests, stop) else {
                 break;
             };
             if send(pipe, &answer, soon()).is_err() {
@@ -310,17 +340,10 @@ fn serve(pipe: &Pipe, session: u64, requests: &Sender<Incoming>, stop: &Event) {
 
 /// `None` when Oxet stopped listening. This must not wait for the interface
 /// then, because the interface is waiting for this thread to end.
-fn ask_oxet(
-    session: u64,
-    from: &str,
-    body: Value,
-    requests: &Sender<Incoming>,
-    stop: &Event,
-) -> Option<Value> {
+fn ask_oxet(from: &str, body: Value, requests: &Sender<Incoming>, stop: &Event) -> Option<Value> {
     let (reply, answer) = flume::bounded(1);
     requests
         .send(Incoming {
-            session,
             from: from.to_string(),
             body,
             reply,
@@ -400,20 +423,22 @@ fn connect(name: &str, sid: &str, from: &str) -> Result<Pipe, LinkError> {
             Err(error) if error == ERROR_PIPE_BUSY.0 && Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(20));
             }
+            Err(error) if error == ERROR_PIPE_BUSY.0 => return Err(LinkError::Busy),
             Err(error) => {
                 log::debug!("no connection to Oxet (Windows error {error})");
                 return Err(LinkError::Closed);
             }
         }
     };
-    if owner_sid(&pipe).as_deref() != Some(sid) {
+    if !is_trusted(&pipe, sid) {
         // Someone else made this pipe.
         return Err(LinkError::Closed);
     }
     let hello = json!({ "oxet": VERSION, "from": from });
     send(&pipe, &hello, Until::within(PATIENCE)).map_err(|_| LinkError::Closed)?;
+    // The last free pipe is taken, but nobody answers it yet.
     let welcome = receive(&pipe, Until::within(PATIENCE)).map_err(|error| match error {
-        LinkError::Silent => LinkError::Silent,
+        LinkError::Silent => LinkError::Busy,
         _ => LinkError::Closed,
     })?;
     if welcome["ready"].as_bool() != Some(true) {
@@ -443,7 +468,6 @@ mod tests {
         thread::spawn(move || {
             for request in requests {
                 let answer = json!({
-                    "session": request.session,
                     "from": request.from,
                     "body": request.body,
                 });
@@ -467,9 +491,42 @@ mod tests {
         assert_eq!(first["from"], "A tool");
         let again = ask(&mut one, &name, json!("ü 日本")).unwrap();
         assert_eq!(again["body"], "ü 日本");
-        assert_eq!(again["session"], first["session"]);
-        let other = ask(&mut two, &name, json!(null)).unwrap();
-        assert_ne!(other["session"], first["session"]);
+        assert!(ask(&mut two, &name, json!(null)).is_ok());
+    }
+
+    #[test]
+    fn an_idle_tool_is_let_go_and_does_not_notice() {
+        let name = name("idle");
+        let (sender, requests) = flume::unbounded();
+        let sddl = pipe_sddl(&user_sid().unwrap());
+        let idle = Duration::from_millis(50);
+        let _listener = Listener::start_with(name.clone(), sddl, idle, sender).unwrap();
+        echo(requests);
+        // More tools than there are pipes, one after the other.
+        let mut tools: Vec<Link> = (0..=MAX_CLIENTS).map(|_| Link::default()).collect();
+        for _ in 0..2 {
+            for tool in &mut tools {
+                assert!(ask(tool, &name, json!(1)).is_ok());
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread::sleep(idle * 3);
+        }
+    }
+
+    #[test]
+    fn too_many_tools_at_once_are_told_so() {
+        let name = name("busy");
+        let (_listener, requests) = listen(&name);
+        echo(requests);
+        let mut tools: Vec<Link> = (0..MAX_CLIENTS - 1).map(|_| Link::default()).collect();
+        for tool in &mut tools {
+            assert!(ask(tool, &name, json!(1)).is_ok());
+        }
+        let mut late = Link::default();
+        assert_eq!(ask(&mut late, &name, json!(1)), Err(LinkError::Busy));
+        tools.pop();
+        thread::sleep(Duration::from_millis(300));
+        assert!(ask(&mut late, &name, json!(1)).is_ok());
     }
 
     #[test]
@@ -528,7 +585,12 @@ mod tests {
         let name = name("rights");
         let (_listener, _requests) = listen(&name);
         let pipe = Pipe::open(&name).unwrap();
-        assert_eq!(owner_sid(&pipe), Some(sid));
+        assert!(is_trusted(&pipe, &sid), "{:?}", owner_and_label(&pipe));
+        // One without the label could be from a program with reduced rights.
+        let plain = format!("{name}-plain");
+        let sddl = format!("O:{sid}D:P(A;;GA;;;{sid})");
+        let _made = Pipe::listen(&plain, &sddl, true, 1).unwrap();
+        assert!(!is_trusted(&Pipe::open(&plain).unwrap(), &sid));
         // The name is taken, so nobody can stand in for Oxet.
         let sddl = pipe_sddl(&user_sid().unwrap());
         assert!(Pipe::listen(&name, &sddl, true, MAX_CLIENTS).is_err());

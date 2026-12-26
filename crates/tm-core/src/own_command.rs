@@ -10,14 +10,25 @@ use crate::command::ProcessTarget;
 
 pub const MAX_COMMAND_NAME: usize = 30;
 const MAX_TEXT: usize = 2000;
+const PROGRAM_FILES: [&str; 4] = [".exe", ".com", ".bat", ".cmd"];
 const PLACEHOLDERS: [&str; 4] = ["{pid}", "{name}", "{path}", "{folder}"];
 /// Programs that read their options as commands, like batch files do.
-const SHELLS: [&str; 10] = [
+const SHELLS: [&str; 20] = [
     "cmd",
     "powershell",
+    "powershell_ise",
     "pwsh",
     "bash",
+    "git-bash",
+    "git-cmd",
     "sh",
+    "dash",
+    "zsh",
+    "fish",
+    "nu",
+    "conhost",
+    "openconsole",
+    "forfiles",
     "wsl",
     "wt",
     "wscript",
@@ -62,7 +73,9 @@ pub struct CommandTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prepared {
     pub program: String,
-    pub arguments: Vec<String>,
+    /// The options as one text, the way they were typed. Only what came from
+    /// the process is quoted where it needs to be.
+    pub options: String,
     pub folder: Option<String>,
 }
 
@@ -72,10 +85,14 @@ pub enum CommandError {
     NameTooLong,
     NoProgram,
     ProgramPath,
+    /// Not a program file.
+    ProgramKind,
     FolderPath,
     TooLong,
     Characters,
     OpenQuote,
+    /// Something a batch file would run instead of getting it.
+    BatchText,
     /// A shell or batch file, with a value a program can choose.
     ShellValue(String),
     NoProcess,
@@ -92,6 +109,12 @@ impl fmt::Display for CommandError {
             Self::NameTooLong => f.write_str("Use 30 characters or fewer for the name."),
             Self::NoProgram => f.write_str("Choose a program to run."),
             Self::ProgramPath => f.write_str("Oxet can't find that program. Use its full path."),
+            Self::ProgramKind => {
+                f.write_str("Choose a program file: .exe, .com, .bat or .cmd.")
+            }
+            Self::BatchText => f.write_str(
+                "Batch files can't be given %, or & | < > ^ outside quotes, because Windows would read those as commands.",
+            ),
             Self::FolderPath => f.write_str("Use the full path of the start folder."),
             Self::TooLong => f.write_str("That is too long. Use 2,000 characters or fewer."),
             Self::Characters => f.write_str("That contains characters Windows cannot use here."),
@@ -155,22 +178,35 @@ fn folder_of(path: &str) -> &str {
     }
 }
 
+/// One argument, as typed and as a program reads it.
+struct Argument<'a> {
+    raw: &'a str,
+    text: String,
+}
+
 /// Split options the way Windows programs do: at spaces outside quotes, with
 /// `\"` for a quote.
-fn split_options(options: &str) -> Result<Vec<String>, CommandError> {
+fn split_options(options: &str) -> Result<Vec<Argument<'_>>, CommandError> {
     let mut arguments = Vec::new();
-    let mut current: Option<String> = None;
+    let mut current: Option<(usize, String)> = None;
     let mut quoted = false;
-    let mut chars = options.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut chars = options.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        if matches!(c, ' ' | '\t') && !quoted {
+            if let Some((start, text)) = current.take() {
+                let raw = &options[start..at];
+                arguments.push(Argument { raw, text });
+            }
+            continue;
+        }
+        let (_, text) = current.get_or_insert_with(|| (at, String::new()));
         match c {
             '\\' => {
                 let mut slashes = 1;
-                while chars.next_if_eq(&'\\').is_some() {
+                while chars.next_if(|(_, next)| *next == '\\').is_some() {
                     slashes += 1;
                 }
-                let text = current.get_or_insert_default();
-                if chars.peek() == Some(&'"') {
+                if chars.peek().is_some_and(|(_, next)| *next == '"') {
                     text.extend(std::iter::repeat_n('\\', slashes / 2));
                     if slashes % 2 == 1 {
                         chars.next();
@@ -180,35 +216,44 @@ fn split_options(options: &str) -> Result<Vec<String>, CommandError> {
                     text.extend(std::iter::repeat_n('\\', slashes));
                 }
             }
-            '"' => {
-                let text = current.get_or_insert_default();
-                if quoted && chars.next_if_eq(&'"').is_some() {
-                    text.push('"');
-                } else {
-                    quoted = !quoted;
-                }
-            }
-            ' ' | '\t' if !quoted => arguments.extend(current.take()),
-            _ => current.get_or_insert_default().push(c),
+            '"' if quoted && chars.next_if(|(_, next)| *next == '"').is_some() => text.push('"'),
+            '"' => quoted = !quoted,
+            _ => text.push(c),
         }
     }
     if quoted {
         return Err(CommandError::OpenQuote);
     }
-    arguments.extend(current);
+    if let Some((start, text)) = current {
+        let raw = &options[start..];
+        arguments.push(Argument { raw, text });
+    }
     Ok(arguments)
 }
 
-/// Quote one argument so that Windows programs read back the same text.
-fn push_quoted(line: &mut String, argument: &str) {
-    let plain = !argument.is_empty() && !argument.contains([' ', '\t', '\n', '\u{b}', '"']);
-    if plain {
-        line.push_str(argument);
-        return;
-    }
-    line.push('"');
+/// Whether a batch file gets this text as it is, instead of `cmd.exe` acting
+/// on it. For `cmd.exe` every quote opens or closes, also after a backslash.
+fn is_safe_for_batch(options: &str) -> bool {
+    let mut quoted = false;
+    options.chars().all(|c| match c {
+        '"' => {
+            quoted = !quoted;
+            true
+        }
+        '%' => false,
+        '&' | '|' | '<' | '>' | '^' => quoted,
+        _ => true,
+    })
+}
+
+fn is_plain(text: &str) -> bool {
+    !text.is_empty() && !text.contains([' ', '\t', '\n', '\u{b}', '"'])
+}
+
+/// Write text inside quotes. `closes` when a quote follows.
+fn push_escaped(line: &mut String, text: &str, closes: bool) {
     let mut slashes = 0;
-    for c in argument.chars() {
+    for c in text.chars() {
         if c == '\\' {
             slashes += 1;
             continue;
@@ -219,8 +264,78 @@ fn push_quoted(line: &mut String, argument: &str) {
         slashes = 0;
         line.push(c);
     }
-    line.extend(std::iter::repeat_n('\\', slashes * 2));
+    let count = if closes { slashes * 2 } else { slashes };
+    line.extend(std::iter::repeat_n('\\', count));
+}
+
+/// One argument in quotes, so that Windows programs read back the same text.
+fn quoted_argument(text: &str) -> String {
+    let mut line = "\"".to_string();
+    push_escaped(&mut line, text, true);
     line.push('"');
+    line
+}
+
+/// Put values into an argument the way it was typed, because some programs
+/// read quotes in places of their own, such as `DIR="C:\My Apps"`.
+fn fill_typed(
+    raw: &str,
+    value: impl Fn(&str) -> Result<String, CommandError>,
+) -> Result<String, CommandError> {
+    let mut line = String::new();
+    let mut quoted = false;
+    let mut rest = raw;
+    while let Some(c) = rest.chars().next() {
+        if let Some(name) = PLACEHOLDERS.iter().find(|name| rest.starts_with(**name)) {
+            let text = value(name)?;
+            rest = &rest[name.len()..];
+            if quoted {
+                let closes = rest.trim_start_matches('\\').starts_with('"');
+                push_escaped(&mut line, &text, closes);
+            } else if is_plain(&text) {
+                line.push_str(&text);
+            } else {
+                let slashes = line.len() - line.trim_end_matches('\\').len();
+                line.extend(std::iter::repeat_n('\\', slashes));
+                line.push_str(&quoted_argument(&text));
+            }
+            continue;
+        }
+        let mut taken = c.len_utf8();
+        if c == '\\' {
+            let slashes = rest.len() - rest.trim_start_matches('\\').len();
+            let escapes = slashes % 2 == 1 && rest[slashes..].starts_with('"');
+            taken = slashes + usize::from(escapes);
+        } else if c == '"' {
+            quoted = !quoted;
+        }
+        line.push_str(&rest[..taken]);
+        rest = &rest[taken..];
+    }
+    Ok(line)
+}
+
+/// The argument with its values, checked to be read back as intended.
+fn fill_argument(
+    argument: &Argument,
+    target: Option<&CommandTarget>,
+) -> Result<String, CommandError> {
+    if !has_placeholder(&argument.text) {
+        return Ok(argument.raw.to_string());
+    }
+    let wanted = fill(&argument.text, target)?;
+    let typed = fill_typed(argument.raw, |name| value_of(name, target))?;
+    let read = split_options(&typed);
+    let same = read.is_ok_and(|read| matches!(read.as_slice(), [one] if one.text == wanted));
+    Ok(if same {
+        typed
+    } else {
+        quoted_argument(&wanted)
+    })
+}
+
+fn has_placeholder(text: &str) -> bool {
+    PLACEHOLDERS.iter().any(|value| text.contains(value))
 }
 
 impl OwnCommand {
@@ -234,7 +349,8 @@ impl OwnCommand {
             return Err(CommandError::NameTooLong);
         }
         let texts = [&self.name, &self.program, &self.options, &self.folder];
-        if texts.iter().any(|text| text.chars().any(char::is_control)) {
+        let hidden = |c: char| c.is_control() || crate::model::is_hidden(c);
+        if texts.iter().any(|text| text.chars().any(hidden)) {
             return Err(CommandError::Characters);
         }
         if texts.iter().any(|text| text.chars().count() > MAX_TEXT) {
@@ -252,12 +368,25 @@ impl OwnCommand {
         if !self.folder.is_empty() && !is_full_path(&self.folder) {
             return Err(CommandError::FolderPath);
         }
-        split_options(&self.options)?;
+        let name = file_name(&self.program).to_ascii_lowercase();
+        if !PROGRAM_FILES.iter().any(|ending| name.ends_with(ending)) {
+            return Err(CommandError::ProgramKind);
+        }
+        let batch = is_batch(&self.program);
+        // `cmd.exe` replaces what is between two of them.
+        let variables = self.program.matches('%').count() > 1;
+        if batch && (variables || !is_safe_for_batch(&self.options)) {
+            return Err(CommandError::BatchText);
+        }
         let chosen_by_programs = ["{name}", "{path}", "{folder}"];
+        // Looked for after splitting, because `{na"me}` becomes one there.
+        let arguments = split_options(&self.options)?;
         if reads_commands(&self.program)
-            && chosen_by_programs
-                .iter()
-                .any(|value| self.options.contains(value))
+            && arguments.iter().any(|argument| {
+                chosen_by_programs
+                    .iter()
+                    .any(|value| argument.text.contains(value))
+            })
         {
             let program = file_name(&self.program).to_string();
             return Err(CommandError::ShellValue(program));
@@ -267,9 +396,11 @@ impl OwnCommand {
 
     /// Whether it uses something of the selected process.
     pub fn needs_process(&self) -> bool {
-        PLACEHOLDERS
-            .iter()
-            .any(|value| self.options.contains(value))
+        split_options(&self.options).is_ok_and(|arguments| {
+            arguments
+                .iter()
+                .any(|argument| has_placeholder(&argument.text))
+        })
     }
 
     /// Fill in the process. Fails for a command that is not approved.
@@ -284,9 +415,9 @@ impl OwnCommand {
     /// to show it.
     pub fn preview(&self, target: Option<&CommandTarget>) -> Result<Prepared, CommandError> {
         self.check()?;
-        let arguments = split_options(&self.options)?
+        let options: Vec<String> = split_options(&self.options)?
             .iter()
-            .map(|argument| fill(argument, target))
+            .map(|argument| fill_argument(argument, target))
             .collect::<Result<_, _>>()?;
         let folder = if self.folder.is_empty() {
             folder_of(&self.program)
@@ -295,10 +426,29 @@ impl OwnCommand {
         };
         Ok(Prepared {
             program: self.program.clone(),
-            arguments,
+            options: options.join(" "),
             folder: (!folder.is_empty()).then(|| folder.to_string()),
         })
     }
+}
+
+/// What a placeholder stands for.
+fn value_of(placeholder: &str, target: Option<&CommandTarget>) -> Result<String, CommandError> {
+    let target = target.ok_or(CommandError::NoProcess)?;
+    let name = &target.process.name;
+    let path = || {
+        target
+            .path
+            .as_deref()
+            .filter(|path| !path.is_empty())
+            .ok_or_else(|| CommandError::NoPath(name.clone()))
+    };
+    Ok(match placeholder {
+        "{pid}" => target.process.key.pid.to_string(),
+        "{name}" => name.clone(),
+        "{path}" => path()?.to_string(),
+        _ => folder_of(path()?).to_string(),
+    })
 }
 
 /// Replace the values in one argument, in a single pass, so that a value which
@@ -314,26 +464,11 @@ fn fill(argument: &str, target: Option<&CommandTarget>) -> Result<String, Comman
             rest = &rest[1..];
             continue;
         };
-        let target = target.ok_or(CommandError::NoProcess)?;
-        let name = &target.process.name;
-        let path = || {
-            target
-                .path
-                .as_deref()
-                .filter(|path| !path.is_empty())
-                .ok_or_else(|| CommandError::NoPath(name.clone()))
-        };
-        match *value {
-            "{pid}" => filled.push_str(&target.process.key.pid.to_string()),
-            "{name}" => {
-                if filled.is_empty() && name.starts_with(['-', '/']) {
-                    return Err(CommandError::OptionName(name.clone()));
-                }
-                filled.push_str(name);
-            }
-            "{path}" => filled.push_str(path()?),
-            _ => filled.push_str(folder_of(path()?)),
+        let text = value_of(value, target)?;
+        if *value == "{name}" && filled.is_empty() && text.starts_with(['-', '/']) {
+            return Err(CommandError::OptionName(text));
         }
+        filled.push_str(&text);
         rest = &rest[value.len()..];
     }
     filled.push_str(rest);
@@ -349,21 +484,21 @@ impl Prepared {
         is_batch(&self.program)
     }
 
-    /// The options as one text, quoted where needed.
-    pub fn parameters(&self) -> String {
-        let mut line = String::new();
-        for argument in &self.arguments {
-            if !line.is_empty() {
-                line.push(' ');
-            }
-            push_quoted(&mut line, argument);
-        }
-        line
+    /// The arguments a program reads from the options.
+    pub fn arguments(&self) -> Vec<String> {
+        split_options(&self.options)
+            .map(|arguments| {
+                arguments
+                    .into_iter()
+                    .map(|argument| argument.text)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// The whole command as Windows gets it, and as people see it.
     pub fn command_line(&self) -> String {
-        format!("\"{}\" {}", self.program, self.parameters())
+        format!("\"{}\" {}", self.program, self.options)
             .trim_end()
             .to_string()
     }
@@ -404,7 +539,7 @@ mod tests {
     fn arguments(options: &str, target: &CommandTarget) -> Result<Vec<String>, CommandError> {
         command(r"C:\Tools\tool.exe", options)
             .prepare(Some(target))
-            .map(|prepared| prepared.arguments)
+            .map(|prepared| prepared.arguments())
     }
 
     #[test]
@@ -444,7 +579,13 @@ mod tests {
 
     #[test]
     fn options_split_at_spaces_outside_quotes() {
-        let split = |options: &str| split_options(options).unwrap();
+        let split = |options: &str| -> Vec<String> {
+            let arguments = split_options(options).unwrap();
+            arguments
+                .into_iter()
+                .map(|argument| argument.text)
+                .collect()
+        };
         assert_eq!(split("  -a   b "), ["-a", "b"]);
         assert_eq!(split(r#"--in "a b" c"#), ["--in", "a b", "c"]);
         assert_eq!(split(r#"--in="a b" """#), ["--in=a b", ""]);
@@ -515,6 +656,8 @@ mod tests {
             r"C:\Windows\System32\wscript.exe",
             r"C:\Windows\System32\cscript.exe",
             r"C:\Windows\System32\mshta.exe",
+            r"C:\Program Files\Git\git-bash.exe",
+            r"C:\Windows\System32\forfiles.exe",
             r"C:\Tools\run.bat",
             r"C:\Tools\RUN.Cmd",
             r"C:\Tools\run.bat. .",
@@ -580,22 +723,133 @@ mod tests {
         );
     }
 
+    fn line(program: &str, options: &str, process: &CommandTarget) -> String {
+        let prepared = command(program, options).prepare(Some(process)).unwrap();
+        prepared
+            .command_line()
+            .strip_prefix(&format!("\"{program}\" "))
+            .unwrap()
+            .to_string()
+    }
+
     #[test]
-    fn the_command_line_quotes_backslashes_and_quotes() {
-        let prepared = Prepared {
-            program: r"C:\My Apps\a.exe".to_string(),
-            arguments: ["b", "c d", "", r"e f\", r#"g\"h"#, r"i\j"]
-                .map(str::to_string)
-                .to_vec(),
-            folder: None,
-        };
+    fn options_stay_the_way_they_were_typed() {
+        let process = target("demo app.exe", Some(r"C:\My Apps\demo app.exe"));
+        let tool = |options: &str| line(r"C:\a.exe", options, &process);
+        for options in [r#"/i x.msi DIR="C:\My Apps" "a&b""#, r#"-c "say \"hi\"""#] {
+            assert_eq!(tool(options), options);
+        }
         assert_eq!(
-            prepared.command_line(),
-            r#""C:\My Apps\a.exe" b "c d" "" "e f\\" "g\\\"h" i\j"#
+            tool(r#"/select,"{path}""#),
+            r#"/select,"C:\My Apps\demo app.exe""#
         );
-        // Reading the options back gives the same arguments.
-        let options = prepared.command_line();
-        let options = options.strip_prefix(r#""C:\My Apps\a.exe""#).unwrap();
-        assert_eq!(split_options(options).unwrap(), prepared.arguments);
+        assert_eq!(
+            tool("/select,{path} {pid}"),
+            r#"/select,"C:\My Apps\demo app.exe" 4412"#
+        );
+    }
+
+    #[test]
+    fn filled_in_values_are_read_back_whatever_is_around_them() {
+        let names = [
+            "a.exe",
+            "two words.exe",
+            r#"a" & calc & ".exe"#,
+            r"ends in slash\",
+            r"two words\\",
+            "\"",
+            "tab\there",
+        ];
+        let around = [
+            "{name}",
+            "\"{name}\"",
+            "x{name}y",
+            "\"x {name} y\"",
+            r"C:\dir\{name}",
+            r#""C:\dir\{name}""#,
+            r#""{name}\\""#,
+            "{name}{name}",
+            "{name}\"{name}\"",
+            "{na\"me}\"",
+        ];
+        for name in names {
+            let process = target(name, None);
+            for options in around {
+                let typed = split_options(options).unwrap();
+                let wanted = typed[0].text.replace("{name}", name);
+                let read = arguments(options, &process).unwrap();
+                assert_eq!(read, [wanted], "{options} with {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_batch_file_is_never_given_something_to_run() {
+        let batch = |options: &str| command(r"C:\Tools\run.bat", options).check();
+        for options in [
+            "a&b",
+            "\"a\"&b",
+            "a|b",
+            "a>b",
+            "a^b",
+            "%TEMP%",
+            "\"100%\"",
+            r#""a\"&b""#,
+        ] {
+            assert_eq!(batch(options), Err(CommandError::BatchText), "{options}");
+        }
+        for options in ["\"http://x/?a=1&b=2\" {pid}", "/x:1 (a) b,c;d=e"] {
+            assert_eq!(batch(options), Ok(()), "{options}");
+        }
+        let process = target("a.exe", None);
+        assert_eq!(line(r"C:\Tools\run.bat", "\"x&y\"", &process), "\"x&y\"");
+        let variable = command(r"C:\%TEMP%\run.bat", "").check();
+        assert_eq!(variable, Err(CommandError::BatchText));
+        assert_eq!(command(r"C:\100% ok\run.bat", "").check(), Ok(()));
+    }
+
+    #[test]
+    fn a_placeholder_split_by_quotes_does_not_get_around_the_rules() {
+        let shell = command(r"C:\Windows\System32\cmd.exe", "/c {na\"me}\"");
+        assert!(matches!(shell.check(), Err(CommandError::ShellValue(_))));
+        assert!(command(r"C:\a.exe", "{pi\"d}\"").needs_process());
+    }
+
+    #[test]
+    fn hidden_characters_are_refused_and_shown() {
+        for hidden in [
+            '\u{202E}',
+            '\u{2066}',
+            '\u{200B}',
+            '\u{FEFF}',
+            '\u{3164}',
+            '\u{E0041}',
+        ] {
+            let text = format!("a{hidden}b");
+            let mut named = command(r"C:\a.exe", "");
+            named.name = text.clone();
+            let mut elsewhere = command(r"C:\a.exe", "");
+            elsewhere.folder = format!(r"C:\{text}");
+            for command in [
+                named,
+                elsewhere,
+                command(r"C:\a.exe", &text),
+                command(&format!(r"C:\{text}.exe"), ""),
+            ] {
+                assert_eq!(command.check(), Err(CommandError::Characters));
+            }
+            let shown = crate::model::reveal(&text);
+            assert!(shown.starts_with("a\\u{") && shown.is_ascii(), "{shown}");
+        }
+        assert_eq!(crate::model::reveal("ü 日本 é"), "ü 日本 é");
+    }
+
+    #[test]
+    fn only_program_files_are_started() {
+        for program in [r"C:\a.lnk", r"C:\a.txt", r"C:\folder", r"C:\a.exe.url"] {
+            let check = command(program, "").check();
+            assert_eq!(check, Err(CommandError::ProgramKind), "{program}");
+        }
+        assert_eq!(command(r"C:\A.EXE", "").check(), Ok(()));
     }
 }

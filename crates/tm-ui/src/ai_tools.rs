@@ -13,15 +13,15 @@ use gpui::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tm_core::{
-    Approval, Area, Changed, DeviceNames, Layout, LayoutSet, OwnCommand, change_layout,
-    create_layout, own_command_id, rename_layout, switch_layout, take_back,
+    Approval, Area, Changed, DeviceNames, Layout, LayoutSet, OwnCommand, Touched, change_layout,
+    create_layout, own_command_id, rename_layout, switch_layout,
 };
 use tm_mcp::describe;
 use tm_mcp::link::{Incoming, Listener};
 use tm_mcp::protocol::{answer, client_label};
 use tm_mcp::tools::{Request, SuggestedCommand, parse};
 
-use crate::command_dialog::{CommandDraft, find_program};
+use crate::command_dialog::{CommandDraft, find_program, is_on_network};
 use crate::command_store::CommandStore;
 use crate::layout_store::{LayoutStore, LegacyTable, SharedSettings};
 use crate::own_commands::row_button;
@@ -34,7 +34,12 @@ use crate::{
 /// Requests that can be taken back one by one. Everything before that can
 /// still be restored from the copy.
 const MAX_STEPS: usize = 20;
+/// Changes that follow each other within this time belong together, whichever
+/// tool made them. Only the first one makes a new copy of the layouts.
+const ROUND_SECONDS: u64 = 60 * 60;
 const MAX_WAITING: usize = 20;
+const BUSY: &str =
+    "The person has a menu or dialog open in Oxet, so nothing was changed. Try again in a moment.";
 const CUSTOMIZING: &str = "The person is customizing Oxet right now, so nothing was changed. Try again when they are done.";
 
 /// Whose changes the copy in `before-ai` is from before.
@@ -43,12 +48,37 @@ pub(crate) struct AiBackup {
     pub from: String,
     /// Seconds since 1970.
     pub at: u64,
+    /// When a tool last changed something.
+    #[serde(default)]
+    pub last: u64,
+}
+
+/// Whether a change now is the first of a new round.
+fn starts_round(backup: Option<&AiBackup>, now: u64) -> bool {
+    backup.is_none_or(|backup| !(backup.last..=backup.last + ROUND_SECONDS).contains(&now))
+}
+
+fn seconds_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs())
 }
 
 /// One request that changed something.
 struct Step {
-    before: (LayoutSet, ThemeMode),
-    after: (LayoutSet, ThemeMode),
+    layouts: Touched,
+    theme_before: ThemeMode,
+    theme_after: ThemeMode,
+}
+
+impl Step {
+    fn new(before: (&LayoutSet, ThemeMode), after: (&LayoutSet, ThemeMode)) -> Self {
+        Self {
+            layouts: Touched::between(before.0, after.0),
+            theme_before: before.1,
+            theme_after: after.1,
+        }
+    }
 }
 
 pub(crate) struct AiTools {
@@ -60,8 +90,6 @@ pub(crate) struct AiTools {
     requests: Sender<Incoming>,
     /// Tells pipes of tests apart.
     room: String,
-    /// The connection that made the last change, and its steps.
-    session: Option<u64>,
     steps: Vec<Step>,
     /// Which setup steps Settings shows.
     setup: Setup,
@@ -75,7 +103,6 @@ impl AiTools {
             error: None,
             requests,
             room: room.to_string(),
-            session: None,
             steps: Vec::new(),
             setup: Setup::OpenCode,
         };
@@ -95,13 +122,7 @@ impl AiTools {
         }
     }
 
-    /// Whether this is the first change of a tool since it connected.
-    fn is_new_session(&self, session: u64) -> bool {
-        self.session != Some(session)
-    }
-
-    fn record(&mut self, session: u64, step: Step) {
-        self.session = Some(session);
+    fn record(&mut self, step: Step) {
         self.steps.push(step);
         if self.steps.len() > MAX_STEPS {
             self.steps.remove(0);
@@ -115,13 +136,13 @@ impl AiTools {
         layouts: &LayoutSet,
         theme: ThemeMode,
     ) -> Option<(LayoutSet, ThemeMode)> {
-        let Step { before, after } = self.steps.last()?;
-        let theme = match before.1 == after.1 {
+        let step = self.steps.last()?;
+        let theme = match step.theme_before == step.theme_after {
             true => theme,
-            false if theme == after.1 => before.1,
+            false if theme == step.theme_after => step.theme_before,
             false => return None,
         };
-        Some((take_back(layouts, &before.0, &after.0)?, theme))
+        Some((step.layouts.take_back(layouts)?, theme))
     }
 
     pub(crate) fn can_undo(&self, layouts: &LayoutSet, theme: ThemeMode) -> bool {
@@ -136,6 +157,8 @@ struct World<'a> {
     devices: &'a DeviceNames,
     commands: &'a CommandStore,
     customizing: bool,
+    /// A menu or dialog is open. Something could move under the pointer.
+    busy: bool,
 }
 
 /// What a request leads to.
@@ -163,6 +186,9 @@ fn decide(body: &Value, from: &str, world: &World) -> Result<Outcome, String> {
     let reads = matches!(request, Request::Parts | Request::Layouts);
     if world.customizing && !reads {
         return Err(CUSTOMIZING.to_string());
+    }
+    if world.busy && !reads {
+        return Err(BUSY.to_string());
     }
     let layouts = world.layouts;
     let changed = |result: Result<Changed, tm_core::AssistError>, what: &str| {
@@ -230,6 +256,12 @@ fn suggest(
                 .ok_or("arguments.replaces is not a command from get_parts.")
         })
         .transpose()?;
+    if [&suggested.program, &suggested.start_folder]
+        .iter()
+        .any(|path| is_on_network(path.trim().trim_start_matches('"')))
+    {
+        return Err("Use a program and folder on this PC.".to_string());
+    }
     let program = find_program(&suggested.program).ok_or_else(|| {
         "Oxet can't find that program. Use its full path, or a name that is in PATH.".to_string()
     })?;
@@ -338,6 +370,7 @@ impl SpikeApp {
                 devices: &devices,
                 commands: &self.own_commands,
                 customizing: self.customizing(),
+                busy: self.has_something_open(),
             },
         );
         answer(match outcome {
@@ -355,7 +388,7 @@ impl SpikeApp {
                     let note = "Nothing is different: it was like that already.";
                     return answer(Ok(json!({ "note": note, "ignored": ignored })));
                 }
-                self.make_ai_change(incoming.session, &from, *layouts, theme, &what, cx)
+                self.make_ai_change(&from, *layouts, theme, &what, cx)
                     .map(|()| json!({ "done": what, "ignored": ignored }))
             }
         })
@@ -363,14 +396,14 @@ impl SpikeApp {
 
     fn make_ai_change(
         &mut self,
-        session: u64,
         from: &str,
         layouts: LayoutSet,
         theme: ThemeMode,
         what: &str,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        if self.ai.is_new_session(session) {
+        let now = seconds_now();
+        if starts_round(self.ai_backup.as_ref(), now) {
             if save_backup(&backup_folder(), &self.layouts).is_err() {
                 return Err(
                     "Oxet could not keep a copy of the layouts first, so nothing was changed."
@@ -379,16 +412,16 @@ impl SpikeApp {
             }
             self.ai_backup = Some(AiBackup {
                 from: from.to_string(),
-                at: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |time| time.as_secs()),
+                at: now,
+                last: now,
             });
+        } else if let Some(backup) = &mut self.ai_backup {
+            backup.last = now;
         }
-        let before = (self.layouts.clone(), self.theme_mode);
-        let after = (layouts, theme);
-        self.layouts = after.0.clone();
+        let step = Step::new((&self.layouts, self.theme_mode), (&layouts, theme));
+        self.ai.record(step);
+        self.layouts = layouts;
         self.theme_mode = theme;
-        self.ai.record(session, Step { before, after });
         self.after_layout_change();
         self.persist_preferences(cx);
         self.show_ai_notice(&format!("{from} {what}."), AiNotice::Undo, cx);
@@ -414,9 +447,21 @@ impl SpikeApp {
         ))
     }
 
+    fn has_something_open(&self) -> bool {
+        !matches!(self.modal, ModalState::None)
+            || self.menu.is_some()
+            || self.switcher_menu.is_some()
+            || self.popup_open()
+            || self.resizing.is_some()
+    }
+
     pub(crate) fn undo_ai(&mut self, cx: &mut Context<Self>) {
         self.notice = None;
         self.ai_notice = None;
+        if self.customizing() {
+            // Customize mode has undo steps of its own.
+            return cx.notify();
+        }
         if let Some((layouts, theme)) = self.ai.without_last(&self.layouts, self.theme_mode) {
             self.ai.steps.pop();
             self.layouts = layouts;
@@ -885,8 +930,43 @@ mod tests {
                 devices: &DeviceNames::default(),
                 commands,
                 customizing,
+                busy: false,
             },
         )
+    }
+
+    #[test]
+    fn nothing_moves_while_a_menu_or_dialog_is_open() {
+        let folder = Folder::new("busy");
+        let (layouts, commands) = (LayoutSet::built_ins(), folder.commands());
+        let world = World {
+            layouts: &layouts,
+            theme: ThemeMode::Dark,
+            devices: &DeviceNames::default(),
+            commands: &commands,
+            customizing: false,
+            busy: true,
+        };
+        let body = json!({ "tool": "change_layout", "arguments": hide_gpu("full") });
+        assert_eq!(decide(&body, "A tool", &world).unwrap_err(), BUSY);
+        let read = json!({ "tool": "read_layouts" });
+        assert!(decide(&read, "A tool", &world).is_ok());
+    }
+
+    #[test]
+    fn a_copy_is_from_before_a_whole_round_of_changes() {
+        let backup = |last: u64| AiBackup {
+            from: "A tool".to_string(),
+            at: 1000,
+            last,
+        };
+        assert!(starts_round(None, 5000));
+        // Also when another tool, or the same one restarted, goes on.
+        assert!(!starts_round(Some(&backup(5000)), 5001));
+        assert!(!starts_round(Some(&backup(5000)), 5000 + ROUND_SECONDS));
+        assert!(starts_round(Some(&backup(5000)), 5001 + ROUND_SECONDS));
+        // The clock was set back.
+        assert!(starts_round(Some(&backup(5000)), 4000));
     }
 
     fn hide_gpu(layout: &str) -> Value {
@@ -946,10 +1026,8 @@ mod tests {
         else {
             panic!("{change:?}");
         };
-        let before = (layouts.clone(), *theme);
+        tools.record(Step::new((layouts, *theme), (&next, next_theme)));
         (*layouts, *theme) = (*next, next_theme);
-        let after = (layouts.clone(), *theme);
-        tools.record(7, Step { before, after });
     }
 
     #[test]
@@ -1043,18 +1121,12 @@ mod tests {
     }
 
     #[test]
-    fn only_a_change_starts_a_session() {
+    fn undo_steps_do_not_pile_up() {
         let (mut tools, _incoming) = AiTools::new("");
-        assert!(tools.is_new_session(1));
-        let now = || (LayoutSet::built_ins(), ThemeMode::Dark);
-        let step = || Step {
-            before: now(),
-            after: now(),
-        };
-        tools.record(1, step());
-        assert!(!tools.is_new_session(1) && tools.is_new_session(2));
+        let layouts = LayoutSet::built_ins();
         for _ in 0..MAX_STEPS * 2 {
-            tools.record(2, step());
+            let now = (&layouts, ThemeMode::Dark);
+            tools.record(Step::new(now, now));
         }
         assert_eq!(tools.steps.len(), MAX_STEPS);
     }
@@ -1137,6 +1209,26 @@ mod tests {
             (
                 json!({ "name": "a", "program": "cmd", "replaces": "x" }),
                 "replaces",
+            ),
+            (
+                json!({ "name": "a", "program": r"\\192.0.2.1\s\a.exe" }),
+                "this PC",
+            ),
+            (
+                json!({ "name": "a", "program": "\"//192.0.2.1/s/a.exe" }),
+                "this PC",
+            ),
+            (
+                json!({ "name": "a", "program": "cmd", "start_folder": r"\\192.0.2.1\s" }),
+                "this PC",
+            ),
+            (
+                json!({ "name": "a\u{202E}b", "program": "cmd" }),
+                "characters",
+            ),
+            (
+                json!({ "name": "a", "program": r"C:\Windows\win.ini" }),
+                "program file",
             ),
         ] {
             let text = error(&commands, arguments);

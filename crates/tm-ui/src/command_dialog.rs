@@ -9,7 +9,7 @@ use gpui::{
 };
 use tm_core::{
     Approval, Area, CommandError, CommandTarget, OwnCommand, Prepared, ProcessKey, ProcessTarget,
-    own_part_id, part,
+    own_part_id, part, reveal,
 };
 
 use crate::ai_tools::{APPROVED_PLACE, approve};
@@ -70,10 +70,10 @@ pub(crate) struct CommandDraft {
     place: Option<(Area, Option<usize>)>,
     /// Full path of the program that was typed.
     found: Option<String>,
+    /// Whether the start folder that was typed exists.
+    folder_found: bool,
     /// The process in the preview.
-    target: CommandTarget,
-    /// Whether that process is only an example.
-    example: bool,
+    selected: Option<CommandTarget>,
     /// Set for a suggestion that waits for the person's OK.
     suggestion: Option<Suggestion>,
 }
@@ -90,7 +90,6 @@ impl CommandDraft {
         place: Option<(Area, Option<usize>)>,
         selected: Option<CommandTarget>,
     ) -> Self {
-        let example = selected.is_none();
         Self {
             id: None,
             name: TextField::default(),
@@ -102,18 +101,8 @@ impl CommandDraft {
             focus: DraftFocus::Name,
             place,
             found: None,
-            target: selected.unwrap_or_else(|| CommandTarget {
-                process: ProcessTarget {
-                    key: ProcessKey {
-                        pid: 1234,
-                        start_time_100ns: 1,
-                    },
-                    name: "example.exe".to_string(),
-                    efficiency_mode: false,
-                },
-                path: Some(r"C:\Apps\example.exe".to_string()),
-            }),
-            example,
+            folder_found: true,
+            selected,
             suggestion: None,
         }
     }
@@ -152,8 +141,12 @@ impl CommandDraft {
 
     /// Find the program that was typed. It is saved with its full path, so a
     /// program of the same name that appears later is never used instead.
+    ///
+    /// Only done when something was typed. Asking the disk for every frame
+    /// would make the window stutter.
     fn look_up(&mut self) {
         self.found = find_program(self.program.text());
+        self.folder_found = folder_exists(self.folder.text().trim().trim_matches('"'));
     }
 
     /// The command as it would be saved.
@@ -171,17 +164,27 @@ impl CommandDraft {
         }
     }
 
-    /// What it would run right now, or what is still wrong.
-    fn preview(&self) -> Result<Prepared, CommandError> {
+    /// What it would run right now, and whether that is for an example, or
+    /// what is still wrong.
+    ///
+    /// The selected process can be one this command does not suit. That does
+    /// not make the command wrong, so the example is used then.
+    fn preview(&self) -> Result<(Prepared, bool), CommandError> {
         let command = self.command(String::new());
         command.check()?;
         if self.found.is_none() {
             return Err(CommandError::ProgramPath);
         }
-        if !command.folder.is_empty() && !Path::new(&command.folder).is_dir() {
+        if !self.folder_found {
             return Err(CommandError::FolderPath);
         }
-        command.prepare(Some(&self.target))
+        if let Some(selected) = &self.selected {
+            match command.prepare(Some(selected)) {
+                Err(CommandError::NoPath(_) | CommandError::OptionName(_)) => {}
+                result => return Ok((result?, false)),
+            }
+        }
+        Ok((command.prepare(Some(&example_process()))?, true))
     }
 
     fn field(&mut self) -> Option<&mut TextField> {
@@ -226,6 +229,32 @@ impl CommandDraft {
     }
 }
 
+fn example_process() -> CommandTarget {
+    CommandTarget {
+        process: ProcessTarget {
+            key: ProcessKey {
+                pid: 1234,
+                start_time_100ns: 1,
+            },
+            name: "example.exe".to_string(),
+            efficiency_mode: false,
+        },
+        path: Some(r"C:\Apps\example.exe".to_string()),
+    }
+}
+
+/// A path on another computer. Looking there can take long, and tells that
+/// computer who is asking, so it only happens when a command is started.
+pub(crate) fn is_on_network(path: &str) -> bool {
+    let mut start = path.chars();
+    let slash = |c: Option<char>| matches!(c, Some('\\' | '/'));
+    slash(start.next()) && slash(start.next())
+}
+
+fn folder_exists(folder: &str) -> bool {
+    folder.is_empty() || is_on_network(folder) || Path::new(folder).is_dir()
+}
+
 /// Apps from the Microsoft Store are links that only starting them follows.
 fn is_program(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|file| !file.is_dir())
@@ -243,6 +272,9 @@ fn find_in(typed: &str, folders: impl Iterator<Item = PathBuf>) -> Option<String
         return None;
     }
     let path = Path::new(typed);
+    if is_on_network(typed) {
+        return Some(typed.to_string());
+    }
     if path.is_absolute() {
         return is_program(path).then(|| typed.to_string());
     }
@@ -263,7 +295,7 @@ fn find_in(typed: &str, folders: impl Iterator<Item = PathBuf>) -> Option<String
             .collect()
     };
     folders
-        .filter(|folder| folder.is_absolute())
+        .filter(|folder| folder.is_absolute() && !is_on_network(&folder.to_string_lossy()))
         .flat_map(|folder| {
             names
                 .iter()
@@ -599,7 +631,8 @@ fn wrapped_lines(characters: usize) -> usize {
 /// A command in full. It wraps, and says so when there is more to scroll to:
 /// nobody should agree to something they could not see.
 pub(crate) fn full_command(line: &str, folder: Option<&str>, lines: usize) -> gpui::Div {
-    let folder = folder.map(|folder| format!("Starts in {folder}"));
+    let line = reveal(line);
+    let folder = folder.map(|folder| format!("Starts in {}", reveal(folder)));
     let needed = wrapped_lines(line.chars().count())
         + folder
             .as_ref()
@@ -631,11 +664,15 @@ pub(crate) fn full_command(line: &str, folder: Option<&str>, lines: usize) -> gp
         }))
 }
 
-pub(crate) fn command_dialog(draft: &CommandDraft, cx: &mut Context<SpikeApp>) -> AnyElement {
+pub(crate) fn command_dialog(
+    draft: &CommandDraft,
+    room: f32,
+    cx: &mut Context<SpikeApp>,
+) -> AnyElement {
     let preview = draft.preview();
     let runs = match &preview {
-        Ok(prepared) => {
-            let about = if draft.example {
+        Ok((prepared, example)) => {
+            let about = if *example {
                 "Runs, for an example process:"
             } else {
                 "Runs, for the selected process:"
@@ -787,6 +824,8 @@ pub(crate) fn command_dialog(draft: &CommandDraft, cx: &mut Context<SpikeApp>) -
         .flex_col()
         .gap_3()
         .w(px(CARD_WIDTH))
+        .max_h(px(room))
+        .overflow_y_scroll()
         .p_5()
         .rounded_lg()
         .border_1()
@@ -849,8 +888,47 @@ mod tests {
         let saved = draft.command("a1".to_string());
         assert!(saved.program.to_lowercase().ends_with(r"\cmd.exe"));
         let runs = saved.prepare(Some(&selected())).unwrap();
-        assert_eq!(draft.preview().unwrap(), runs);
+        assert_eq!(draft.preview().unwrap(), (runs.clone(), false));
         assert!(runs.command_line().ends_with("/c echo 77"));
+    }
+
+    #[test]
+    fn an_unsuitable_process_does_not_stop_a_command_from_being_saved() {
+        let mut system = selected();
+        system.path = None;
+        system.process.name = "-x.exe".to_string();
+        for (options, shown) in [
+            ("\"{path}\"", r"C:\Apps\example.exe"),
+            ("{folder}", r"C:\Apps"),
+            ("{name}", "example.exe"),
+        ] {
+            let mut draft = CommandDraft::new(None, Some(system.clone()));
+            draft.name.insert("Open");
+            draft.program.insert(r"C:\Windows\explorer.exe");
+            draft.options.insert(options);
+            draft.look_up();
+            let (prepared, example) = draft.preview().unwrap();
+            assert!(example);
+            assert_eq!(prepared.arguments(), [shown]);
+        }
+    }
+
+    #[test]
+    fn nothing_on_another_computer_is_looked_at() {
+        // Asking for one of these would take seconds.
+        let start = std::time::Instant::now();
+        for path in [
+            r"\\192.0.2.1\share\a.exe",
+            "//192.0.2.1/share/a.exe",
+            r"\/192.0.2.1\s\a.exe",
+        ] {
+            assert!(is_on_network(path));
+            assert_eq!(find_in(path, std::iter::empty()).as_deref(), Some(path));
+            assert!(folder_exists(path));
+            assert_eq!(find_in("a", [PathBuf::from(path)].into_iter()), None);
+        }
+        assert!(!is_on_network(r"C:\a") && !is_on_network(r"\a"));
+        assert!(start.elapsed() < std::time::Duration::from_millis(200));
     }
 
     #[test]
@@ -867,6 +945,7 @@ mod tests {
         assert_eq!(error(&draft("cmd", "\"open")), CommandError::OpenQuote);
         let mut elsewhere = draft("cmd", "");
         elsewhere.folder.insert(r"C:\no such folder");
+        elsewhere.look_up();
         assert_eq!(error(&elsewhere), CommandError::FolderPath);
         assert_eq!(
             error(&CommandDraft::new(None, None)),

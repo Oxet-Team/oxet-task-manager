@@ -448,7 +448,7 @@ mod tests {
     fn only_a_command_that_uses_the_process_depends_on_it() {
         let ready = ReadyCommand::new(&command("{pid}", false, false), Some(target())).unwrap();
         assert_eq!(ready.target, Some(target().process));
-        assert_eq!(ready.prepared.arguments, ["77"]);
+        assert_eq!(ready.prepared.arguments(), ["77"]);
         let ready = ReadyCommand::new(&command("-n", false, false), Some(target())).unwrap();
         assert_eq!(ready.target, None);
         assert!(ReadyCommand::new(&command("-n", false, false), None).is_ok());
