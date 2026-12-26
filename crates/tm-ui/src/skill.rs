@@ -10,6 +10,7 @@ use tm_core::{Area, catalog};
 
 use crate::format::{layout_shape, schema};
 use crate::layout_store::write_safely;
+use crate::outside::folder;
 use crate::{SpikeApp, flat_action_button, settings_row};
 
 /// In every skill Oxet wrote. Without it, a folder belongs to someone else.
@@ -186,7 +187,9 @@ description: Customize Oxet Task Manager on this Windows PC by editing its JSON 
 
 Oxet keeps everything it shows in JSON files. Change a file, and the open Oxet shows it within a second. The person sees a notice with **Undo**.
 
-All files are in `%LOCALAPPDATA%\Oxet\Task Manager` (PowerShell: `$env:LOCALAPPDATA`, Git Bash: `$LOCALAPPDATA`).
+All files are in this folder. Use the full path, in quotes when you use a shell:
+
+`{folder}`
 
 | File | What for |
 |---|---|
@@ -259,6 +262,7 @@ Add an entry to `commands` in `commands.json`, without an `id`. Keep the other e
 - Do not delete layout files to remove a layout. Oxet writes them back. The person can delete layouts in Oxet.
 - These files cannot end processes, control services or show what is running.
 "#,
+        folder = folder().display(),
         tabs = parts(Area::Tabs),
         columns = parts(Area::Columns),
         toolbar = parts(Area::Toolbar),
@@ -352,6 +356,15 @@ mod tests {
         assert!(description.len() < 1024, "the longest that is allowed");
         assert!(skill.contains("`ram_full`") && skill.contains("{pid}"));
         assert!(!skill.contains("{{"));
+    }
+
+    /// File tools do not fill in `%LOCALAPPDATA%`, so the tool would guess.
+    #[test]
+    fn the_skill_says_where_the_files_really_are() {
+        let folder = folder();
+        assert!(folder.is_absolute());
+        assert!(text().contains(&format!("`{}`", folder.display())));
+        assert!(!text().contains("LOCALAPPDATA"));
     }
 
     #[test]

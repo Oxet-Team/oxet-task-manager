@@ -573,7 +573,7 @@ impl SpikeApp {
         }
         self.modal = ModalState::None;
         self.notice_undo = None;
-        self.outside_notice = None;
+        self.outside_notice = crate::outside::OutsideNotice::default();
         // A filter would hide rows, and typing does not search from here on.
         for field in [
             SearchField::Processes,

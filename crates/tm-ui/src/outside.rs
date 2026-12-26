@@ -187,7 +187,7 @@ struct Report {
     deleted: Vec<String>,
     opened: Option<String>,
     theme: bool,
-    /// ID and name of commands that wait for an OK.
+    /// ID and name of commands that wait for an OK, the newest first.
     waiting: Vec<(String, String)>,
     mistakes: Vec<(String, Mistake)>,
 }
@@ -256,6 +256,25 @@ impl Report {
             )),
         }
         said.join(" ")
+    }
+
+    fn offers(&self) -> OutsideNotice {
+        OutsideNotice {
+            undo: self.changes(),
+            review: self.waiting.first().map(|(id, _)| id.clone()),
+        }
+    }
+
+    /// Nothing is changed without a copy to go back to.
+    fn without_copy(self) -> Self {
+        Self {
+            mistakes: vec![(
+                "The change".to_string(),
+                Mistake::new("Oxet could not keep a copy of the layouts first."),
+            )],
+            waiting: self.waiting,
+            ..Self::default()
+        }
     }
 
     /// `last-change.json`, where a tool can read how it went.
@@ -337,20 +356,33 @@ fn look(
     if let Some(mistake) = found.mistake {
         report.mistakes.push(("commands.json".to_string(), mistake));
     }
-    report.waiting = found
-        .waiting
-        .iter()
-        .filter_map(|id| commands.get(id))
-        .map(|command| (command.id.clone(), command.name.clone()))
-        .collect();
+    if !found.waiting.is_empty() || !report.is_empty() {
+        // Also the ones from before, because this notice takes the place of
+        // the one that told about them.
+        report.waiting = waiting(commands, &found.waiting);
+    }
     seen
 }
 
-/// Button in the notice about a change from outside.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum OutsideNotice {
-    Undo,
-    Review(String),
+/// ID and name of all commands that wait for an OK, the last added first.
+fn waiting(commands: &CommandStore, first: &[String]) -> Vec<(String, String)> {
+    let mut waiting: Vec<(String, String)> = commands
+        .all()
+        .iter()
+        .rev()
+        .filter(|command| command.approval == Approval::Waiting)
+        .map(|command| (command.id.clone(), command.name.clone()))
+        .collect();
+    waiting.sort_by_key(|(id, _)| !first.contains(id));
+    waiting
+}
+
+/// Buttons in the notice about a change from outside.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct OutsideNotice {
+    pub undo: bool,
+    /// ID of the command to look at.
+    pub review: Option<String>,
 }
 
 /// Where Oxet keeps its files.
@@ -442,13 +474,7 @@ impl SpikeApp {
         if report.changes() {
             if starts_round(self.backup.as_ref(), now) {
                 if save_backup(&backup_folder(), &self.layouts).is_err() {
-                    report = Report {
-                        mistakes: vec![(
-                            "The change".to_string(),
-                            Mistake::new("Oxet could not keep a copy of the layouts first."),
-                        )],
-                        ..Report::default()
-                    };
+                    report = report.without_copy();
                 } else {
                     self.backup = Some(Backup { at: now, last: now });
                 }
@@ -465,12 +491,8 @@ impl SpikeApp {
             self.after_layout_change();
         }
         write_json("last-change.json", &report.json(&local_time(now)));
-        let offers = match report.waiting.first() {
-            _ if report.changes() => Some(OutsideNotice::Undo),
-            Some((id, _)) => Some(OutsideNotice::Review(id.clone())),
-            None => None,
-        };
-        self.show_outside_notice(report.mistakes.is_empty(), &report.text(), offers, cx);
+        let (ok, offers) = (report.mistakes.is_empty(), report.offers());
+        self.show_outside_notice(ok, &report.text(), offers, cx);
         if saved.is_err() {
             self.save_commands(cx); // Says so.
         }
@@ -556,8 +578,8 @@ impl SpikeApp {
     }
 
     pub(crate) fn undo_outside(&mut self, cx: &mut Context<Self>) {
-        self.notice = None;
-        self.outside_notice = None;
+        let shown = self.notice.take().is_some();
+        let offered = std::mem::take(&mut self.outside_notice);
         if self.customizing() {
             // Customize mode has undo steps of its own.
             return cx.notify();
@@ -569,12 +591,22 @@ impl SpikeApp {
             self.after_layout_change();
             self.persist_preferences(cx);
         }
+        if shown && let Some(id) = offered.review {
+            // Undo is not an answer to the command, so that offer stays.
+            let report = Report {
+                waiting: waiting(&self.own_commands, &[id]),
+                ..Report::default()
+            };
+            if !report.is_empty() {
+                self.show_outside_notice(true, &report.text(), report.offers(), cx);
+            }
+        }
         cx.notify();
     }
 
     pub(crate) fn review_command(&mut self, id: &str, cx: &mut Context<Self>) {
         self.notice = None;
-        self.outside_notice = None;
+        self.outside_notice = OutsideNotice::default();
         let Some(command) = self.own_commands.get(id) else {
             return;
         };
@@ -983,6 +1015,77 @@ mod tests {
         assert_eq!(report.json("now")["ok"], false, "the tool has to know");
         assert!(files.folder.0.join("layouts/simple.json").exists());
         assert!(files.look().is_empty());
+    }
+
+    #[test]
+    fn a_waiting_command_is_not_lost_behind_later_changes() {
+        let mut files = Files::new("still-waiting");
+        let add = |files: &Files, names: &[&str]| {
+            let commands: Vec<Value> = names
+                .iter()
+                .map(|name| json!({ "name": name, "program": "cmd" }))
+                .collect();
+            files.write(
+                "commands.json",
+                &json!({ "commands": commands }).to_string(),
+            );
+        };
+        add(&files, &["List"]);
+        let first = files.look().offers();
+        assert!(!first.undo && first.review.is_some());
+        assert!(files.look().is_empty(), "said once");
+
+        files.write("settings.json", r#"{ "theme": "light" }"#);
+        let report = files.look();
+        assert_eq!(
+            report.text(),
+            "The theme was changed outside Oxet. A command is waiting for your OK: List"
+        );
+        assert_eq!(report.json("now")["waiting_for_ok"], json!(["List"]));
+        assert_eq!(
+            report.offers(),
+            OutsideNotice {
+                undo: true,
+                review: first.review.clone()
+            }
+        );
+        assert!(files.look().is_empty(), "said once");
+
+        // The newest comes first. The person may have looked at the others.
+        add(&files, &["Second"]);
+        let report = files.look();
+        assert_eq!(report.text(), "2 commands are waiting for your OK.");
+        assert_eq!(
+            report.json("now")["waiting_for_ok"],
+            json!(["Second", "List"])
+        );
+        files.write("settings.json", r#"{ "theme": "system" }"#);
+        assert_eq!(
+            files.look().json("now")["waiting_for_ok"],
+            json!(["Second", "List"]),
+            "a later change does not turn them around"
+        );
+
+        for mut command in files.commands.all().to_vec() {
+            command.approval = Approval::Approved;
+            files.commands.put(command);
+        }
+        files.write("settings.json", r#"{ "theme": "dark" }"#);
+        let report = files.look();
+        assert_eq!(report.text(), "The theme was changed outside Oxet.");
+        assert_eq!(report.offers().review, None);
+    }
+
+    #[test]
+    fn a_waiting_command_is_told_even_when_the_copy_fails() {
+        let report = Report {
+            theme: true,
+            waiting: vec![("id".to_string(), "List".to_string())],
+            ..Report::default()
+        };
+        let report = report.without_copy();
+        assert!(!report.changes());
+        assert_eq!(report.offers().review.as_deref(), Some("id"));
     }
 
     #[test]
