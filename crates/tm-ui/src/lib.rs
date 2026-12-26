@@ -7,6 +7,8 @@ mod command_store;
 mod customize;
 mod data_table;
 mod details_page;
+#[allow(dead_code)]
+mod format;
 mod hidden_parts;
 mod layout_store;
 mod layout_switcher;

@@ -10,12 +10,16 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tm_core::{
-    Area, BuiltIn, CATALOG_REVISION, DeviceKind, DeviceSetup, GraphSize, Layout, LayoutContent,
-    LayoutSet, ListSide, PerformanceSetup, SavedSort, Side, TabBar, TabStyle, catalog,
+    Area, BuiltIn, CATALOG_REVISION, DeviceKind, DeviceRef, DeviceSetup, GraphSize, Layout,
+    LayoutContent, LayoutError, LayoutSet, ListSide, PerformanceSetup, SavedSort, Side, TabBar,
+    TabStyle, catalog, part,
 };
+
+use crate::format::{MAX_FILE, Mistake, check, layout_shape, merge, without_mark};
 
 const FILE_VERSION: u32 = 1;
 const MAX_NAME_CHARS: usize = 30;
+const MAX_LAYOUTS: usize = 50;
 
 /// Where the layout switcher is shown. Applies to every layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -416,12 +420,70 @@ pub struct Loaded {
     pub damaged: Vec<String>,
 }
 
+/// What happened to the files without Oxet.
+#[derive(Debug, Default)]
+pub(crate) struct Outside {
+    /// Changed and new layouts, ready to show.
+    pub layouts: Vec<Layout>,
+    pub mistakes: Vec<(String, Mistake)>,
+    /// Names of layouts the person changed as well. Theirs stay.
+    pub kept: Vec<String>,
+    /// Names of layouts whose files are gone. They are written again.
+    pub deleted: Vec<String>,
+    /// A file could not be read yet, because someone is still writing it.
+    pub busy: bool,
+}
+
+/// A file as it is now.
+pub(crate) enum Found {
+    Text(String),
+    Unusable(Mistake),
+    Missing,
+    /// Another program is using it.
+    Busy,
+}
+
+pub(crate) fn read_file(path: &Path) -> Found {
+    const SHARING_VIOLATION: i32 = 32;
+    let length = match fs::metadata(path) {
+        Ok(file) if file.is_file() => file.len(),
+        _ => return Found::Missing,
+    };
+    if length > MAX_FILE {
+        return Found::Unusable(Mistake::new("The file is larger than 1 MB."));
+    }
+    match fs::read(path) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => Found::Text(text),
+            Err(_) => Found::Unusable(Mistake::new("Save the file as UTF-8.")),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Found::Missing,
+        Err(error) if error.raw_os_error() == Some(SHARING_VIOLATION) => Found::Busy,
+        Err(error) => Found::Unusable(Mistake::new(format!("The file cannot be read: {error}"))),
+    }
+}
+
+/// Move a file Oxet cannot use out of the way, where nothing reads it.
+fn set_aside(path: &Path) -> io::Result<()> {
+    let name = path.as_os_str().to_string_lossy();
+    let free = std::iter::once(format!("{name}.damaged"))
+        .chain((2..).map(|number| format!("{name}.damaged-{number}")))
+        .find(|path| !Path::new(path).exists())
+        .expect("an unused number always exists");
+    fs::rename(path, free)
+}
+
 pub struct LayoutStore {
     dir: PathBuf,
     /// Files this store has read or written, so nothing else is ever deleted.
     known: BTreeSet<String>,
-    /// Last text written per layout, to skip saves that change nothing.
+    /// Text of each file as Oxet last read or wrote it. A file with another
+    /// text was changed by someone else.
     written: HashMap<String, String>,
+    /// Texts with a mistake that was already named.
+    refused: HashMap<String, String>,
+    /// Look for changes by others, and never write over them unseen.
+    pub(crate) shared: bool,
 }
 
 impl LayoutStore {
@@ -430,6 +492,8 @@ impl LayoutStore {
             dir,
             known: BTreeSet::new(),
             written: HashMap::new(),
+            refused: HashMap::new(),
+            shared: false,
         }
     }
 
@@ -468,7 +532,8 @@ impl LayoutStore {
         let mut reserved = Vec::new();
         for stem in files {
             match self.read(&stem, shared) {
-                Some(layout) => {
+                Some((layout, text)) => {
+                    self.written.insert(stem.clone(), text);
                     self.known.insert(stem);
                     layouts.push(layout);
                 }
@@ -479,23 +544,128 @@ impl LayoutStore {
                 }
             }
         }
-        layouts.sort_by_key(|layout| {
-            let position = order.iter().position(|id| *id == layout.id);
-            (position.unwrap_or(usize::MAX), layout.name.to_lowercase())
-        });
-        let mut set = LayoutSet::from_parts(layouts, active, reserved.clone())
+        let mut set = arrange(layouts, order, active, reserved.clone())
             .unwrap_or_else(|| LayoutSet::built_ins_reserving(reserved));
         set.apply_update(catalog(), CATALOG_REVISION);
         Loaded { set, damaged }
     }
 
-    fn read(&self, stem: &str, shared: &SharedSettings) -> Option<Layout> {
+    fn read(&self, stem: &str, shared: &SharedSettings) -> Option<(Layout, String)> {
         if !is_valid_id(stem) {
             return None;
         }
         let text = fs::read_to_string(self.path(stem)).ok()?;
-        let file: LayoutFile = serde_json::from_str(&text).ok()?;
-        (file.version == FILE_VERSION && file.id == stem).then(|| file.into_layout(shared))
+        Some((parse(stem, &text, shared)?, text))
+    }
+
+    /// The layouts as they were when Oxet last saved them, from the texts it
+    /// kept. Changes made since then show up in [`Self::outside`].
+    pub(crate) fn load_kept(
+        &mut self,
+        texts: &BTreeMap<String, String>,
+        order: &[String],
+        active: &str,
+        shared: &SharedSettings,
+    ) -> Option<LayoutSet> {
+        let layouts = texts
+            .iter()
+            .map(|(id, text)| parse(id, text, shared).filter(|_| is_valid_id(id)))
+            .collect::<Option<Vec<_>>>()?;
+        let mut set = arrange(layouts, order, active, Vec::new())?;
+        set.apply_update(catalog(), CATALOG_REVISION);
+        self.known = texts.keys().cloned().collect();
+        self.written = texts.clone().into_iter().collect();
+        Some(set)
+    }
+
+    /// Texts to keep for [`Self::load_kept`].
+    pub(crate) fn texts(&self) -> BTreeMap<String, String> {
+        self.written.clone().into_iter().collect()
+    }
+
+    /// Find what others did to the files since Oxet last read or wrote them.
+    /// Each change and each mistake is found once.
+    pub(crate) fn outside(&mut self, set: &LayoutSet, present: &[DeviceRef]) -> Outside {
+        let mut found = Outside::default();
+        // Names of new layouts count too.
+        let mut after = set.clone();
+        let stems = layout_files(&self.dir);
+        for stem in &stems {
+            let path = self.path(stem);
+            let (text, unusable) = match read_file(&path) {
+                Found::Text(text) => (text, None),
+                Found::Unusable(mistake) => (mistake.message.clone(), Some(mistake)),
+                Found::Missing => continue,
+                Found::Busy => {
+                    found.busy = true;
+                    continue;
+                }
+            };
+            if unusable.is_none() && self.written.get(stem) == Some(&text) {
+                self.refused.remove(stem);
+                continue;
+            }
+            if self.refused.get(stem) == Some(&text) {
+                continue;
+            }
+            let current = set.layouts().iter().find(|layout| layout.id == *stem);
+            let changed_here = current.filter(|layout| {
+                let saved = self.written.get(stem);
+                saved.is_some_and(|saved| !saved_as(layout, saved))
+            });
+            if let Some(layout) = changed_here {
+                found.kept.push(layout.name.clone());
+                if unusable.is_none() {
+                    // Seen, so the next save may replace it.
+                    self.written.insert(stem.clone(), text);
+                }
+                continue;
+            }
+            let result = match unusable {
+                Some(mistake) => Err(mistake),
+                None => from_outside(stem, &text, current, &after, present),
+            };
+            match result {
+                Ok(layout) => {
+                    after.restore(layout.clone());
+                    found.layouts.push(layout);
+                    self.known.insert(stem.clone());
+                    self.refused.remove(stem);
+                    self.written.insert(stem.clone(), text);
+                }
+                Err(mistake) => {
+                    self.refused.insert(stem.clone(), text);
+                    found.mistakes.push((format!("{stem}.json"), mistake));
+                }
+            }
+        }
+        for layout in set.layouts() {
+            let gone = !stems.contains(&layout.id) && !self.path(&layout.id).exists();
+            if gone && self.written.remove(&layout.id).is_some() {
+                found.deleted.push(layout.name.clone());
+            }
+        }
+        found
+    }
+
+    /// Whether a file may be written: nobody else changed it unseen. One with
+    /// a mistake is moved aside, because the person changed the layout here.
+    fn may_write(&self, id: &str) -> io::Result<bool> {
+        if !self.shared {
+            return Ok(true);
+        }
+        let path = self.path(id);
+        match read_file(&path) {
+            Found::Missing => Ok(true),
+            Found::Text(text) if self.written.get(id) == Some(&text) => Ok(true),
+            Found::Text(text) if self.refused.get(id) == Some(&text) => {
+                set_aside(&path).map(|()| true)
+            }
+            Found::Unusable(mistake) if self.refused.get(id) == Some(&mistake.message) => {
+                set_aside(&path).map(|()| true)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// Write changed layouts. With `prune`, also delete the files of layouts
@@ -512,10 +682,20 @@ impl LayoutStore {
             if self.written.get(&layout.id) == Some(&text) && self.path(&layout.id).is_file() {
                 continue;
             }
+            match self.may_write(&layout.id) {
+                Ok(true) => {}
+                // Looked at first. A later save writes it.
+                Ok(false) => continue,
+                Err(error) => {
+                    result = result.and(Err(error));
+                    continue;
+                }
+            }
             if let Err(error) = write_safely(&self.path(&layout.id), &text) {
                 result = result.and(Err(error));
                 continue;
             }
+            self.refused.remove(&layout.id);
             self.known.insert(layout.id.clone());
             self.written.insert(layout.id.clone(), text);
         }
@@ -544,6 +724,149 @@ impl LayoutStore {
     fn path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}.json"))
     }
+}
+
+/// Read a layout Oxet saved itself.
+fn parse(stem: &str, text: &str, shared: &SharedSettings) -> Option<Layout> {
+    let file: LayoutFile = serde_json::from_str(without_mark(text)).ok()?;
+    (file.version == FILE_VERSION && file.id == stem).then(|| file.into_layout(shared))
+}
+
+fn arrange(
+    mut layouts: Vec<Layout>,
+    order: &[String],
+    active: &str,
+    reserved: Vec<String>,
+) -> Option<LayoutSet> {
+    layouts.sort_by_key(|layout| {
+        let position = order.iter().position(|id| *id == layout.id);
+        (position.unwrap_or(usize::MAX), layout.name.to_lowercase())
+    });
+    LayoutSet::from_parts(layouts, active, reserved)
+}
+
+fn text_of(layout: &Layout) -> Option<String> {
+    serde_json::to_string_pretty(&LayoutFile::from(layout)).ok()
+}
+
+/// Whether a layout is still what its file said, however that was written.
+fn saved_as(layout: &Layout, saved: &str) -> bool {
+    text_of(layout).as_deref() == Some(saved)
+        || parse(&layout.id, saved, &SharedSettings::default())
+            .is_some_and(|saved| saved.content.repaired() == layout.content)
+}
+
+/// Parts Oxet does not know, such as those of a newer version.
+fn unknown_parts(layout: &Layout) -> BTreeSet<String> {
+    let own = layout.content.performance.own.values();
+    let lists = own.flat_map(|setup| &setup.lists);
+    lists
+        .chain(&layout.content.lists)
+        .flat_map(|(area, ids)| ids.iter().filter(|id| part(*area, id).is_none()))
+        .cloned()
+        .collect()
+}
+
+/// A name for a file without one: `my-layout` becomes "My layout".
+fn name_from(stem: &str) -> String {
+    let words = stem.replace('-', " ").trim().to_string();
+    let mut letters = words.chars();
+    let name: String = match letters.next() {
+        Some(first) => first.to_uppercase().chain(letters).collect(),
+        None => "Layout".to_string(),
+    };
+    name.chars().take(MAX_NAME_CHARS).collect()
+}
+
+/// A layout from a file someone else wrote. What the file leaves out stays as
+/// it is now, or is as in Full for a new layout.
+fn from_outside(
+    stem: &str,
+    text: &str,
+    current: Option<&Layout>,
+    set: &LayoutSet,
+    present: &[DeviceRef],
+) -> Result<Layout, Mistake> {
+    if !is_valid_id(stem) {
+        return Err(Mistake::new(
+            "Use only small letters a to z, numbers and - in the name of the file.",
+        ));
+    }
+    let shape = layout_shape();
+    let kept = current.map(unknown_parts).unwrap_or_default();
+    let value = check(text, &shape, &kept)?;
+    let named = value.get("name").and_then(|name| name.as_str());
+    let refused = |error: LayoutError| Mistake::new(error.to_string());
+
+    let base = match current {
+        Some(layout) => layout.clone(),
+        None if set.layouts().len() >= MAX_LAYOUTS => {
+            return Err(Mistake::new(format!(
+                "There are already {MAX_LAYOUTS} layouts."
+            )));
+        }
+        None => Layout {
+            id: stem.to_string(),
+            name: set.free_name(&name_from(stem)),
+            built_in: None,
+            edited: false,
+            revision: CATALOG_REVISION,
+            seen: CATALOG_REVISION,
+            content: LayoutContent::built_in(BuiltIn::Full),
+            original: None,
+        },
+    };
+    let mut layout = base.clone();
+    if let Some(name) = named {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(refused(LayoutError::EmptyName));
+        }
+        if name.chars().count() > MAX_NAME_CHARS {
+            return Err(refused(LayoutError::NameTooLong));
+        }
+        if name != tm_core::one_line(name) {
+            return Err(Mistake::new(
+                "Use a name on one line, without hidden characters.",
+            ));
+        }
+        let taken = set
+            .layouts()
+            .iter()
+            .any(|other| other.id != layout.id && other.name.to_lowercase() == name.to_lowercase());
+        layout.name = match (taken, current) {
+            (false, _) => name.to_string(),
+            // A copy often still has the name of its original.
+            (true, None) => {
+                let base: String = name.chars().take(MAX_NAME_CHARS - 4).collect();
+                set.free_name(base.trim_end())
+            }
+            (true, Some(_)) => return Err(refused(LayoutError::NameTaken)),
+        };
+    }
+    if let Some(content) = value.get("content") {
+        let unreadable = |error: serde_json::Error| Mistake::new(error.to_string());
+        let now = serde_json::to_value(ContentFile::from(&base.content)).map_err(unreadable)?;
+        let crate::format::Shape::Object(fields) = &shape else {
+            unreachable!("a layout is an object")
+        };
+        let content = merge(
+            now,
+            content.clone(),
+            crate::format::shape_of(fields, "content"),
+        );
+        let file: ContentFile = serde_json::from_value(content).map_err(unreadable)?;
+        let content = file.into_content(&SharedSettings::default());
+        if let Some(error) = content.problem(present) {
+            return Err(refused(error));
+        }
+        layout.content = content.repaired();
+    }
+    match current {
+        Some(_) => layout.edited |= layout.content != base.content,
+        None => layout.original = Some(layout.content.clone()),
+    }
+    Ok(layout)
 }
 
 /// Replace a file so that an interruption leaves the previous version whole.
@@ -969,6 +1292,296 @@ mod tests {
         );
         assert!(loaded.damaged.is_empty());
         assert_eq!(loaded.set.layouts().len(), 3);
+    }
+
+    /// A folder with the built-in layouts that others may change.
+    fn shared() -> (TempDir, LayoutStore, LayoutSet) {
+        let dir = TempDir::new();
+        let mut store = dir.store();
+        store.shared = true;
+        let set = LayoutSet::built_ins();
+        store.save(&set, true).unwrap();
+        (dir, store, set)
+    }
+
+    fn shows(layout: &Layout, area: Area) -> Vec<&str> {
+        layout
+            .content
+            .visible(area)
+            .iter()
+            .map(|part| part.id)
+            .collect()
+    }
+
+    #[test]
+    fn a_change_from_outside_is_found_once() {
+        let (dir, mut store, mut set) = shared();
+        let nothing = store.outside(&set, &[]);
+        assert!(nothing.layouts.is_empty() && nothing.mistakes.is_empty());
+
+        let text = dir.read("gaming.json").replace("\"gpu\",\n", "");
+        assert_ne!(text, dir.read("gaming.json"));
+        dir.write("gaming.json", &text);
+        let found = store.outside(&set, &[]);
+        let [gaming] = found.layouts.as_slice() else {
+            panic!("{found:?}")
+        };
+        assert_eq!(shows(gaming, Area::Columns), ["name", "cpu", "ram"]);
+        assert!(gaming.edited, "an update must not undo it");
+        assert_eq!(gaming.built_in, Some(BuiltIn::Gaming));
+        set.restore(gaming.clone());
+        assert!(store.outside(&set, &[]).layouts.is_empty());
+        store.save(&set, true).unwrap();
+        assert!(
+            store.outside(&set, &[]).layouts.is_empty(),
+            "own saves do not count"
+        );
+    }
+
+    #[test]
+    fn a_short_file_is_a_new_layout() {
+        let (dir, mut store, mut set) = shared();
+        let text = r#"{ "version": 1, "name": "Stream", "content": {
+            "tabs": ["processes", "performance"], "columns": ["name", "gpu"] } }"#;
+        dir.write("my-stream.json", text);
+        dir.write("no-name.json", "\u{feff}{}");
+        dir.write("copy.json", &dir.read("gaming.json"));
+        let found = store.outside(&set, &[]);
+        assert!(found.mistakes.is_empty(), "{:?}", found.mistakes);
+        let [copy, stream, no_name] = found.layouts.as_slice() else {
+            panic!("{found:?}")
+        };
+        assert_eq!((copy.name.as_str(), copy.built_in), ("Gaming 2", None));
+        assert_eq!(stream.name, "Stream");
+        assert_eq!(shows(stream, Area::Columns), ["name", "gpu"]);
+        assert!(stream.content.shows(Area::Toolbar, "search"), "as in Full");
+        assert_eq!(stream.original.as_ref(), Some(&stream.content));
+        assert_eq!(no_name.name, "No name");
+        for layout in found.layouts {
+            set.restore(layout);
+        }
+        assert_eq!(set.active().id, "full", "it is not opened");
+        store.save(&set, true).unwrap();
+        let again = dir.store().load(
+            &ids(&set),
+            "full",
+            &LegacyTable::default(),
+            &SharedSettings::default(),
+        );
+        assert_eq!(again.set, set);
+    }
+
+    #[test]
+    fn what_a_file_leaves_out_stays_as_it_was() {
+        let (dir, mut store, mut set) = shared();
+        set.hide(Area::Toolbar, "run").unwrap();
+        set.set_width(Area::Columns, "cpu", 99.0);
+        store.save(&set, true).unwrap();
+        dir.write(
+            "full.json",
+            r#"{ "content": { "columns": ["name", "ram"] } }"#,
+        );
+        let found = store.outside(&set, &[]);
+        let full = &found.layouts[0];
+        assert_eq!(full.name, "Full");
+        assert_eq!(shows(full, Area::Columns), ["name", "ram"]);
+        assert!(!full.content.shows(Area::Toolbar, "run"));
+        assert_eq!(full.content.width(Area::Columns, "cpu"), Some(99.0));
+        assert_eq!(full.content.sort.column, "name", "CPU is hidden now");
+    }
+
+    #[test]
+    fn mistakes_are_named_and_change_nothing() {
+        let (dir, mut store, mut set) = shared();
+        let disk = DeviceRef {
+            id: "disk:A".to_string(),
+            kind: DeviceKind::Disk,
+            extra: false,
+        };
+        let cases = [
+            ("{ \"content\": ", "not valid JSON"),
+            (
+                r#"{ "content": { "columns": ["name", "gpus"] } }"#,
+                "Did you mean \"gpu\"?",
+            ),
+            (
+                r#"{ "content": { "columns": ["cpu"] } }"#,
+                "Keep Name, Process name or PID",
+            ),
+            (r#"{ "content": { "tabs": [] } }"#, "Keep at least one tab."),
+            (
+                r#"{ "content": { "pages": { "parts": { "services_columns": [] } } } }"#,
+                "Keep Name, so services",
+            ),
+            (
+                r#"{ "content": { "pages": { "performance": { "hidden": ["disk:A"] } } } }"#,
+                "Keep at least one device.",
+            ),
+            (r#"{ "name": "Gaming" }"#, "already used"),
+            (r#"{ "name": " " }"#, "Enter a name."),
+            (r#"{ "name": "a\u202Eb" }"#, "hidden characters"),
+            (
+                r#"{ "name": "1234567890123456789012345678901" }"#,
+                "30 characters",
+            ),
+        ];
+        for (text, reason) in cases {
+            dir.write("full.json", text);
+            let found = store.outside(&set, std::slice::from_ref(&disk));
+            let [(file, mistake)] = found.mistakes.as_slice() else {
+                panic!("{text}: {found:?}")
+            };
+            assert_eq!(file, "full.json");
+            assert!(mistake.message.contains(reason), "{mistake}");
+            assert!(found.layouts.is_empty());
+            let again = store.outside(&set, std::slice::from_ref(&disk));
+            assert!(again.mistakes.is_empty(), "named once");
+            // Other layouts are still saved, and this file is left alone.
+            set.switch("simple");
+            let width = 60.0 + text.len() as f32;
+            set.set_width(Area::Columns, "cpu", width);
+            store.save(&set, true).unwrap();
+            assert!(dir.read("simple.json").contains(&width.to_string()));
+            assert_eq!(dir.read("full.json"), text);
+        }
+        dir.write("My Layout.json", "{}");
+        dir.write("big.json", &" ".repeat(MAX_FILE as usize + 1));
+        fs::write(dir.0.join("ansi.json"), [b'{', 0xFC, b'}']).unwrap();
+        let found = store.outside(&set, &[]);
+        let reasons: Vec<String> = found
+            .mistakes
+            .iter()
+            .map(|(file, mistake)| format!("{file}: {mistake}"))
+            .collect();
+        assert_eq!(reasons.len(), 3, "{reasons:?}");
+        assert!(reasons[0].starts_with("My Layout.json: Use only small letters"));
+        assert!(reasons[1].starts_with("ansi.json: Save the file as UTF-8"));
+        assert!(reasons[2].starts_with("big.json: The file is larger than 1 MB"));
+        assert!(store.outside(&set, &[]).mistakes.is_empty());
+    }
+
+    #[test]
+    fn a_file_with_a_mistake_is_kept_when_the_person_changes_the_layout() {
+        let (dir, mut store, mut set) = shared();
+        for (number, name) in ["full.json.damaged", "full.json.damaged-2"]
+            .iter()
+            .enumerate()
+        {
+            let broken = format!("oops {number}");
+            dir.write("full.json", &broken);
+            assert_eq!(store.outside(&set, &[]).mistakes.len(), 1);
+            set.set_width(Area::Columns, "cpu", 70.0 + number as f32);
+            store.save(&set, true).unwrap();
+            assert_eq!(dir.read(name), broken);
+            assert!(dir.read("full.json").contains("\"columns\""));
+            assert!(store.outside(&set, &[]).mistakes.is_empty());
+        }
+        // A corrected file works again.
+        dir.write("full.json", "oops");
+        store.outside(&set, &[]);
+        dir.write("full.json", r#"{ "content": { "columns": ["pid"] } }"#);
+        assert_eq!(store.outside(&set, &[]).layouts.len(), 1);
+    }
+
+    #[test]
+    fn the_persons_own_change_wins() {
+        let (dir, mut store, mut set) = shared();
+        set.hide(Area::Columns, "gpu").unwrap();
+        dir.write("full.json", r#"{ "content": { "columns": ["pid"] } }"#);
+        // Not written over before anyone looked at it.
+        store.save(&set, true).unwrap();
+        assert!(dir.read("full.json").contains("[\"pid\"]"));
+        let found = store.outside(&set, &[]);
+        assert_eq!(found.kept, ["Full"]);
+        assert!(found.layouts.is_empty());
+        store.save(&set, true).unwrap();
+        assert!(!dir.read("full.json").contains("[\"pid\"]"));
+        assert!(store.outside(&set, &[]).kept.is_empty());
+    }
+
+    #[test]
+    fn a_deleted_file_comes_back() {
+        let (dir, mut store, set) = shared();
+        let before = dir.read("simple.json");
+        fs::remove_file(dir.0.join("simple.json")).unwrap();
+        let found = store.outside(&set, &[]);
+        assert_eq!(found.deleted, ["Simple"]);
+        assert!(store.outside(&set, &[]).deleted.is_empty(), "said once");
+        store.save(&set, true).unwrap();
+        assert_eq!(dir.read("simple.json"), before);
+    }
+
+    #[test]
+    fn changes_made_while_oxet_was_closed_are_found_at_the_start() {
+        let (dir, mut store, mut set) = shared();
+        set.hide(Area::Columns, "gpu").unwrap();
+        store.save(&set, true).unwrap();
+        let kept = store.texts();
+        dir.write("full.json", "{ broken");
+        dir.write("gaming.json", r#"{ "content": { "columns": ["name"] } }"#);
+        dir.write("new.json", "{}");
+        fs::remove_file(dir.0.join("simple.json")).unwrap();
+
+        let mut store = dir.store();
+        store.shared = true;
+        let shared = SharedSettings::default();
+        let order = ids(&set);
+        let loaded = store.load_kept(&kept, &order, "gaming", &shared).unwrap();
+        set.switch("gaming");
+        assert_eq!(loaded, set, "nothing is lost");
+        let found = store.outside(&loaded, &[]);
+        let changed: Vec<&str> = found
+            .layouts
+            .iter()
+            .map(|layout| layout.id.as_str())
+            .collect();
+        assert_eq!(changed, ["gaming", "new"]);
+        assert_eq!(found.mistakes[0].0, "full.json");
+        assert_eq!(found.deleted, ["Simple"]);
+        // Texts that cannot be used mean starting from the files.
+        let damaged = BTreeMap::from([("full".to_string(), "{".to_string())]);
+        assert!(
+            dir.store()
+                .load_kept(&damaged, &[], "full", &shared)
+                .is_none()
+        );
+        assert!(
+            dir.store()
+                .load_kept(&BTreeMap::new(), &[], "full", &shared)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn every_file_oxet_writes_passes_its_own_check() {
+        let (dir, mut store, mut set) = shared();
+        set.create_from_active();
+        set.set_width(Area::DetailsColumns, "path", 400.0);
+        set.set_graph_size(&Scope::Shared, DeviceKind::Cpu, GraphSize::Large);
+        set.set_graph_size(
+            &Scope::Device("disk:A".to_string()),
+            DeviceKind::Disk,
+            GraphSize::Small,
+        );
+        set.hide_kind(DeviceKind::Gpu, &[]).unwrap();
+        store.save(&set, true).unwrap();
+        for id in ids(&set) {
+            let text = dir.read(&format!("{id}.json"));
+            let checked = check(&text, &layout_shape(), &BTreeSet::new());
+            assert!(checked.is_ok(), "{id}: {checked:?}");
+        }
+    }
+
+    #[test]
+    fn at_most_fifty_layouts() {
+        let (dir, mut store, set) = shared();
+        for number in 0..MAX_LAYOUTS {
+            dir.write(&format!("l{number:02}.json"), "{}");
+        }
+        let found = store.outside(&set, &[]);
+        assert_eq!(found.layouts.len(), MAX_LAYOUTS - 3);
+        assert_eq!(found.mistakes.len(), 3);
+        assert!(found.mistakes[0].1.message.contains("already 50 layouts"));
     }
 
     #[test]

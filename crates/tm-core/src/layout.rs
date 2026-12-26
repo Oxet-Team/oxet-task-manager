@@ -319,6 +319,35 @@ impl LayoutContent {
             .fold(start, |needs, part| needs.union(part.needs))
     }
 
+    /// Why this cannot be shown as it is, by the rules of Customize mode.
+    /// Without any device, there is nothing to say about devices.
+    pub fn problem(&self, present: &[DeviceRef]) -> Option<LayoutError> {
+        let names_rows = |area: Area| {
+            self.visible(area)
+                .iter()
+                .any(|part| is_identity(area, part.id))
+        };
+        if self.visible(Area::Tabs).is_empty() {
+            Some(LayoutError::LastTab)
+        } else if !names_rows(Area::Columns) {
+            Some(LayoutError::LastIdentityColumn)
+        } else if !names_rows(Area::DetailsColumns) {
+            Some(LayoutError::LastDetailsIdentityColumn)
+        } else if !names_rows(Area::ServicesColumns) {
+            Some(LayoutError::ServiceName)
+        } else if !present.is_empty() && self.performance.arrange(present).is_empty() {
+            Some(LayoutError::LastDevice)
+        } else {
+            None
+        }
+    }
+
+    /// The same content without anything that could not be displayed safely.
+    pub fn repaired(mut self) -> Self {
+        self.normalize();
+        self
+    }
+
     /// Repair content that could not be displayed safely.
     fn normalize(&mut self) {
         // Areas this layout has never heard of start as they are in Full.
@@ -943,7 +972,8 @@ impl LayoutSet {
             && !self.layouts.iter().any(|layout| layout.id == id)
     }
 
-    fn free_name(&self, base: &str) -> String {
+    /// The name, or the same with a number when another layout has it.
+    pub fn free_name(&self, base: &str) -> String {
         std::iter::once(base.to_string())
             .chain((2..).map(|number| format!("{base} {number}")))
             .find(|name| {
