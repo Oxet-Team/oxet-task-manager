@@ -968,8 +968,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         let processes = collector.collect(DataNeeds::ALL).unwrap().processes;
-        // The kernel refuses to be opened, even by an administrator.
-        assert!(open_process(4).is_none());
+        // Only an administrator can open the kernel. Build servers run as one.
+        assert!(open_process(4).is_none() || crate::integration::process_is_elevated());
         let kernel = processes.iter().find(|p| p.key.pid == 4).unwrap();
         assert_eq!(kernel.name, "System");
         assert!(kernel.key.start_time_100ns > 0);
