@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use gpui::{AnyElement, Context, IntoElement, ParentElement, Styled, div};
+use serde_json::Value;
 use tm_core::{Area, catalog};
 
 use crate::format::{layout_shape, schema};
@@ -23,21 +24,16 @@ pub(crate) struct Place {
     folder: &'static str,
 }
 
-pub(crate) const PLACES: [Place; 3] = [
+pub(crate) const PLACES: [Place; 2] = [
     Place {
         id: "skill-shared",
-        title: "Skill for OpenCode and other tools",
+        title: "Skill for OpenCode, DeepSeek Harness and other tools",
         folder: r".agents\skills\oxet",
     },
     Place {
         id: "skill-claude",
         title: "Skill for Claude Code",
         folder: r".claude\skills\oxet",
-    },
-    Place {
-        id: "skill-dsh",
-        title: "Skill for DeepSeek Harness",
-        folder: r".dsh\skills\oxet",
     },
 ];
 
@@ -63,8 +59,8 @@ fn add(folder: &Path) -> io::Result<()> {
         return Err(io::Error::other("another skill has this name"));
     }
     std::fs::create_dir_all(folder)?;
-    let schema = serde_json::to_string_pretty(&schema("Oxet layout", &layout_shape()))?;
-    write_safely(&folder.join(SCHEMA), schema)?;
+    let schema = schema("Oxet layout", &layout_shape());
+    write_safely(&folder.join(SCHEMA), lines(&schema, 0))?;
     write_safely(&folder.join(SKILL), text())
 }
 
@@ -80,6 +76,34 @@ fn remove(folder: &Path) -> io::Result<()> {
     std::fs::remove_file(folder.join(SKILL))?;
     let _ = std::fs::remove_dir(folder);
     Ok(())
+}
+
+/// JSON with each part on one line, so that a search shows all of it and the
+/// file stays small.
+fn lines(value: &Value, depth: usize) -> String {
+    let inner = "  ".repeat(depth + 1);
+    let list = |open: char, close: char, items: Vec<String>| {
+        format!(
+            "{open}\n{}\n{}{close}",
+            items.join(",\n"),
+            "  ".repeat(depth)
+        )
+    };
+    let deep = |value: &Value| value.is_object() || value.is_array();
+    match value {
+        Value::Object(fields) if fields.values().any(deep) => {
+            let item = |(name, value): (&String, &Value)| {
+                let name = Value::String(name.clone());
+                format!("{inner}{name}: {}", lines(value, depth + 1))
+            };
+            list('{', '}', fields.iter().map(item).collect())
+        }
+        Value::Array(items) if items.iter().any(deep) => {
+            let item = |value| format!("{inner}{}", lines(value, depth + 1));
+            list('[', ']', items.iter().map(item).collect())
+        }
+        _ => value.to_string(),
+    }
 }
 
 /// Bring a skill from an earlier version up to date.
@@ -358,6 +382,22 @@ mod tests {
             std::fs::read_to_string(place.join(SKILL)).unwrap(),
             "someone else's"
         );
+    }
+
+    #[test]
+    fn the_schema_has_one_line_for_each_part() {
+        let value = schema("Oxet layout", &layout_shape());
+        let text = lines(&value, 0);
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), value);
+        let line = text
+            .lines()
+            .find(|line| line.contains("\"ram_full\""))
+            .unwrap();
+        assert!(
+            line.contains("RAM (full)") && line.contains("memory"),
+            "{line}"
+        );
+        assert!(text.len() < 50_000, "{}", text.len());
     }
 
     #[test]
