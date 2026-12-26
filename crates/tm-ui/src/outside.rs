@@ -364,11 +364,12 @@ fn look(
     seen
 }
 
-/// ID and name of all commands that wait for an OK.
+/// ID and name of all commands that wait for an OK, the last added first.
 fn waiting(commands: &CommandStore, first: &[String]) -> Vec<(String, String)> {
     let mut waiting: Vec<(String, String)> = commands
         .all()
         .iter()
+        .rev()
         .filter(|command| command.approval == Approval::Waiting)
         .map(|command| (command.id.clone(), command.name.clone()))
         .collect();
@@ -1057,6 +1058,12 @@ mod tests {
         assert_eq!(
             report.json("now")["waiting_for_ok"],
             json!(["Second", "List"])
+        );
+        files.write("settings.json", r#"{ "theme": "system" }"#);
+        assert_eq!(
+            files.look().json("now")["waiting_for_ok"],
+            json!(["Second", "List"]),
+            "a later change does not turn them around"
         );
 
         for mut command in files.commands.all().to_vec() {
