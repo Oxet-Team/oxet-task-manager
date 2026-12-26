@@ -109,8 +109,8 @@ Want <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Esc</kbd> to open Oxet? Turn on **Set
 
 | | CPU of one core | RAM |
 |---|---:|---:|
-| **Full** layout | 3.6% | 29.6 MB |
-| **Gaming** layout | 3.0% | 25.9 MB |
+| **Full** layout | 4.1% | 28.1 MB |
+| **Gaming** layout | 3.3% | 24.3 MB |
 | Network helper, only while in use | – | 2.4 MB |
 
 Measured on an AMD Ryzen 5 3400G with one update per second. RAM is the private working set, the same number Windows Task Manager shows. Here is [how it was measured](docs/measurements/customize-everything.md).
