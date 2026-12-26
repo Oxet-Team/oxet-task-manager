@@ -2,12 +2,13 @@
 //! and taskbar, and on the user's own shortcuts.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{AnyElement, Context, IntoElement, RenderImage, Styled, Window, img, px};
 
 use crate::SpikeApp;
 use crate::logo::{BRAND, pixels};
+use crate::shortcuts::{pins_changed_at, recolor_later, take_recolored};
 
 /// Size in the tab bar.
 const SIDE: f32 = 32.0;
@@ -19,6 +20,8 @@ pub(crate) struct AppLogo {
     scale: f32,
     image: Arc<RenderImage>,
     checked: Instant,
+    /// When a taskbar pin was last added or removed.
+    pins: Option<SystemTime>,
     #[cfg(windows)]
     _icons: Option<windows_icon::WindowIcons>,
 }
@@ -40,9 +43,24 @@ impl SpikeApp {
             return;
         }
         let accent = accent_color().unwrap_or(BRAND);
+        let pins = pins_changed_at();
         if let Some(logo) = &mut self.logo {
             logo.checked = Instant::now();
+            if logo.pins != pins {
+                // Oxet may just have been pinned.
+                logo.pins = pins;
+                recolor_later(accent);
+            }
             if logo.accent == accent && logo.scale == scale {
+                #[cfg(windows)]
+                if take_recolored() {
+                    // A taskbar may have read the pin before it had its color.
+                    // PixelPerch reads it again when the window has a new icon.
+                    let renderer = cx.svg_renderer();
+                    if let Some(icons) = windows_icon::WindowIcons::set(window, &renderer, accent) {
+                        logo._icons = Some(icons);
+                    }
+                }
                 return;
             }
         }
@@ -56,6 +74,7 @@ impl SpikeApp {
             scale,
             image,
             checked: Instant::now(),
+            pins,
             #[cfg(windows)]
             _icons: windows_icon::WindowIcons::set(window, &renderer, accent),
         };
@@ -63,7 +82,7 @@ impl SpikeApp {
             let _ = window.drop_image(old.image);
         }
         if recolored {
-            crate::shortcuts::recolor_later(accent);
+            recolor_later(accent);
         }
     }
 

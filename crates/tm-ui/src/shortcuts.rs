@@ -7,6 +7,7 @@
 //! personal shortcut takes the place of the shared one.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const PREFIX: &str = "logo-";
 const SHORTCUT: &str = "Oxet Task Manager.lnk";
@@ -31,24 +32,38 @@ fn may_recolor(target: &Path, icon: &Path, exe: &Path) -> bool {
     same(target, exe) && plain
 }
 
+/// Set when shortcuts got another icon, until [`take_recolored`].
+static RECOLORED: AtomicBool = AtomicBool::new(false);
+
+/// Whether shortcuts got another icon since the last call.
+pub(crate) fn take_recolored() -> bool {
+    RECOLORED.swap(false, Ordering::Relaxed)
+}
+
 #[cfg(not(windows))]
 pub(crate) fn recolor_later(_accent: u32) {}
+
+#[cfg(not(windows))]
+pub(crate) fn pins_changed_at() -> Option<std::time::SystemTime> {
+    None
+}
 
 #[cfg(windows)]
 pub use on_windows::create_desktop_shortcut;
 #[cfg(windows)]
-pub(crate) use on_windows::recolor_later;
+pub(crate) use on_windows::{pins_changed_at, recolor_later};
 
 #[cfg(windows)]
 mod on_windows {
-    use super::{Path, PathBuf, SHORTCUT, icon_name, may_recolor};
+    use super::{Ordering, Path, PathBuf, RECOLORED, SHORTCUT, icon_name, may_recolor};
     use crate::app_logo::accent_color;
     use crate::logo::{BRAND, icon_file};
     use gpui::SvgRenderer;
     use std::sync::Arc;
+    use std::time::SystemTime;
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-        CoTaskMemFree, CoUninitialize, IPersistFile, STGM_READWRITE,
+        CoTaskMemFree, CoUninitialize, IPersistFile, STGM, STGM_READ, STGM_READWRITE,
     };
     use windows::Win32::UI::Shell::{
         FOLDERID_CommonPrograms, FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_RoamingAppData,
@@ -103,7 +118,7 @@ mod on_windows {
             Ok(Self { link, path })
         }
 
-        fn open(path: PathBuf) -> Result<Self> {
+        fn open(path: PathBuf, mode: STGM) -> Result<Self> {
             let shortcut = Self::new(path)?;
             let name = wide(&shortcut.path);
             // SAFETY: `name` is NUL-terminated and outlives the call.
@@ -111,7 +126,7 @@ mod on_windows {
                 shortcut
                     .link
                     .cast::<IPersistFile>()?
-                    .Load(PCWSTR(name.as_ptr()), STGM_READWRITE)
+                    .Load(PCWSTR(name.as_ptr()), mode)
             }?;
             Ok(shortcut)
         }
@@ -156,6 +171,21 @@ mod on_windows {
         }
     }
 
+    /// Returns whether a shortcut has another icon now.
+    fn give_icon(shortcuts: &[Shortcut], icon: &Path) -> bool {
+        let other = shortcuts.iter().filter(|shortcut| shortcut.icon() != icon);
+        other
+            .filter(|shortcut| shortcut.save(None, icon).is_ok())
+            .count()
+            > 0
+    }
+
+    /// The program a shortcut opens. Only reads it, because a normal user may
+    /// not change the shared one.
+    fn target_of(path: PathBuf) -> Option<PathBuf> {
+        Shortcut::open(path, STGM_READ).ok()?.target()
+    }
+
     fn from_wide(buffer: &[u16]) -> PathBuf {
         let end = buffer.iter().position(|unit| *unit == 0).unwrap_or(0);
         PathBuf::from(String::from_utf16_lossy(&buffer[..end]))
@@ -190,7 +220,7 @@ mod on_windows {
         let personal = folder(&FOLDERID_Programs)?.join(SHORTCUT);
         let shortcuts: Vec<Shortcut> = own_shortcuts()
             .into_iter()
-            .filter_map(|path| Shortcut::open(path).ok())
+            .filter_map(|path| Shortcut::open(path, STGM_READWRITE).ok())
             .filter(|shortcut| {
                 shortcut
                     .target()
@@ -200,8 +230,7 @@ mod on_windows {
         // Installed for everyone: add a personal one, which Windows shows in
         // place of the shared one.
         let installed = folder(&FOLDERID_CommonPrograms)
-            .and_then(|folder| Shortcut::open(folder.join(SHORTCUT)).ok())
-            .and_then(|shared| shared.target())
+            .and_then(|folder| target_of(folder.join(SHORTCUT)))
             .is_some_and(|target| may_recolor(&target, Path::new(""), &exe));
         let missing = installed && !personal.exists();
         if shortcuts.is_empty() && !missing {
@@ -210,8 +239,8 @@ mod on_windows {
         // Icons of earlier colors stay. A shortcut that was moved elsewhere
         // may still use one, and the uninstaller removes them.
         let icon = ensure_icon(accent)?;
-        for shortcut in shortcuts.iter().filter(|shortcut| shortcut.icon() != icon) {
-            let _ = shortcut.save(None, &icon);
+        if give_icon(&shortcuts, &icon) {
+            RECOLORED.store(true, Ordering::Relaxed);
         }
         if missing {
             let _ = Shortcut::new(personal).ok()?.save(Some(&exe), &icon);
@@ -219,15 +248,22 @@ mod on_windows {
         Some(())
     }
 
+    fn pins() -> Option<PathBuf> {
+        let roaming = folder(&FOLDERID_RoamingAppData)?;
+        Some(roaming.join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"))
+    }
+
+    /// When something was last pinned to the taskbar or unpinned.
+    pub(crate) fn pins_changed_at() -> Option<SystemTime> {
+        std::fs::metadata(pins()?).ok()?.modified().ok()
+    }
+
     /// Shortcuts this user can change: Start menu, desktop, and taskbar pins.
     fn own_shortcuts() -> Vec<PathBuf> {
-        let pinned = folder(&FOLDERID_RoamingAppData).map(|roaming| {
-            roaming.join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar")
-        });
         [
             folder(&FOLDERID_Programs),
             folder(&FOLDERID_Desktop),
-            pinned,
+            pins(),
         ]
         .into_iter()
         .flatten()
@@ -250,6 +286,49 @@ mod on_windows {
             Shortcut::new(path).ok()?.save(Some(&exe), &icon).ok()
         };
         create().is_some()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::command_store::tests::Folder;
+
+        #[test]
+        fn only_a_shortcut_with_another_icon_is_written() {
+            let _com = Com::start().unwrap();
+            let folder = Folder::new("give-icon");
+            let path = folder.0.join(SHORTCUT);
+            let exe = std::env::current_exe().unwrap();
+            let shortcut = Shortcut::new(path.clone()).unwrap();
+            shortcut.save(Some(&exe), &exe).unwrap();
+            let icon = folder.0.join(icon_name(0x0078d4));
+            let shortcuts = [Shortcut::open(path.clone(), STGM_READWRITE).unwrap()];
+            assert!(give_icon(&shortcuts, &icon));
+            assert_eq!(Shortcut::open(path, STGM_READ).unwrap().icon(), icon);
+            assert!(!give_icon(&shortcuts, &icon), "it has it already");
+        }
+
+        /// A normal user may read the shared shortcut, but not change it.
+        #[test]
+        fn a_shortcut_that_cannot_be_changed_can_be_read() {
+            let _com = Com::start().unwrap();
+            let folder = Folder::new("shared-shortcut");
+            let path = folder.0.join(SHORTCUT);
+            let exe = std::env::current_exe().unwrap();
+            Shortcut::new(path.clone())
+                .unwrap()
+                .save(Some(&exe), &exe)
+                .unwrap();
+            let read_only = |on: bool| {
+                let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+                permissions.set_readonly(on);
+                std::fs::set_permissions(&path, permissions).unwrap();
+            };
+            read_only(true);
+            let target = target_of(path.clone());
+            read_only(false);
+            assert!(target.is_some_and(|target| may_recolor(&target, Path::new(""), &exe)));
+        }
     }
 }
 
