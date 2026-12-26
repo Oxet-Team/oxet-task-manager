@@ -25,7 +25,7 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
   - By keyboard: Tab moves between parts, arrow keys move the selected part, Delete removes it, Enter on a **+** adds, Ctrl+Z undoes, Esc finishes.
   - Settings, one tab, and one of Name, Process name or PID always stay.
 - **Your own commands:** add your own programs to the right-click menus and toolbars of Processes and Details, with **+ > New command…** or in **Settings > Your commands**. Options can use `{pid}`, `{name}`, `{path}` and `{folder}` of the selected process, and a preview shows exactly what will run.
-  - Commands run with normal rights, even when Oxet runs as administrator. One marked **Run as administrator** always shows the full command and asks.
+  - Commands run with normal rights, even when Oxet runs as administrator. Windows allows them at most 1,023 characters then. One marked **Run as administrator** always shows the full command and asks.
   - Batch files and shells such as PowerShell can only use `{pid}`, because a program could pick a name that a shell would run.
 - **AI tools, if you want them:** connect a tool you already use, such as OpenCode, Claude Code or DeepSeek Harness, and tell it how Oxet should look. See [below](#ai-tools).
 - **Small windows:** toolbar buttons show only their icon, so the search box keeps its place. Point at an icon for its name.
