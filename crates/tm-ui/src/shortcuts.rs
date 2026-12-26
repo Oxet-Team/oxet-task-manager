@@ -7,6 +7,7 @@
 //! personal shortcut takes the place of the shared one.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const PREFIX: &str = "logo-";
 const SHORTCUT: &str = "Oxet Task Manager.lnk";
@@ -31,6 +32,14 @@ fn may_recolor(target: &Path, icon: &Path, exe: &Path) -> bool {
     same(target, exe) && plain
 }
 
+/// Set when shortcuts got another icon, until [`take_recolored`].
+static RECOLORED: AtomicBool = AtomicBool::new(false);
+
+/// Whether shortcuts got another icon since the last call.
+pub(crate) fn take_recolored() -> bool {
+    RECOLORED.swap(false, Ordering::Relaxed)
+}
+
 #[cfg(not(windows))]
 pub(crate) fn recolor_later(_accent: u32) {}
 
@@ -46,7 +55,7 @@ pub(crate) use on_windows::{pins_changed_at, recolor_later};
 
 #[cfg(windows)]
 mod on_windows {
-    use super::{Path, PathBuf, SHORTCUT, icon_name, may_recolor};
+    use super::{Ordering, Path, PathBuf, RECOLORED, SHORTCUT, icon_name, may_recolor};
     use crate::app_logo::accent_color;
     use crate::logo::{BRAND, icon_file};
     use gpui::SvgRenderer;
@@ -162,6 +171,15 @@ mod on_windows {
         }
     }
 
+    /// Returns whether a shortcut has another icon now.
+    fn give_icon(shortcuts: &[Shortcut], icon: &Path) -> bool {
+        let other = shortcuts.iter().filter(|shortcut| shortcut.icon() != icon);
+        other
+            .filter(|shortcut| shortcut.save(None, icon).is_ok())
+            .count()
+            > 0
+    }
+
     /// The program a shortcut opens. Only reads it, because a normal user may
     /// not change the shared one.
     fn target_of(path: PathBuf) -> Option<PathBuf> {
@@ -221,8 +239,8 @@ mod on_windows {
         // Icons of earlier colors stay. A shortcut that was moved elsewhere
         // may still use one, and the uninstaller removes them.
         let icon = ensure_icon(accent)?;
-        for shortcut in shortcuts.iter().filter(|shortcut| shortcut.icon() != icon) {
-            let _ = shortcut.save(None, &icon);
+        if give_icon(&shortcuts, &icon) {
+            RECOLORED.store(true, Ordering::Relaxed);
         }
         if missing {
             let _ = Shortcut::new(personal).ok()?.save(Some(&exe), &icon);
@@ -274,6 +292,21 @@ mod on_windows {
     mod tests {
         use super::*;
         use crate::command_store::tests::Folder;
+
+        #[test]
+        fn only_a_shortcut_with_another_icon_is_written() {
+            let _com = Com::start().unwrap();
+            let folder = Folder::new("give-icon");
+            let path = folder.0.join(SHORTCUT);
+            let exe = std::env::current_exe().unwrap();
+            let shortcut = Shortcut::new(path.clone()).unwrap();
+            shortcut.save(Some(&exe), &exe).unwrap();
+            let icon = folder.0.join(icon_name(0x0078d4));
+            let shortcuts = [Shortcut::open(path.clone(), STGM_READWRITE).unwrap()];
+            assert!(give_icon(&shortcuts, &icon));
+            assert_eq!(Shortcut::open(path, STGM_READ).unwrap().icon(), icon);
+            assert!(!give_icon(&shortcuts, &icon), "it has it already");
+        }
 
         /// A normal user may read the shared shortcut, but not change it.
         #[test]

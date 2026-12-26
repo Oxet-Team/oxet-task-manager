@@ -8,7 +8,7 @@ use gpui::{AnyElement, Context, IntoElement, RenderImage, Styled, Window, img, p
 
 use crate::SpikeApp;
 use crate::logo::{BRAND, pixels};
-use crate::shortcuts::{pins_changed_at, recolor_later};
+use crate::shortcuts::{pins_changed_at, recolor_later, take_recolored};
 
 /// Size in the tab bar.
 const SIDE: f32 = 32.0;
@@ -52,6 +52,15 @@ impl SpikeApp {
                 recolor_later(accent);
             }
             if logo.accent == accent && logo.scale == scale {
+                #[cfg(windows)]
+                if take_recolored() {
+                    // A taskbar may have read the pin before it had its color.
+                    // PixelPerch reads it again when the window has a new icon.
+                    let renderer = cx.svg_renderer();
+                    if let Some(icons) = windows_icon::WindowIcons::set(window, &renderer, accent) {
+                        logo._icons = Some(icons);
+                    }
+                }
                 return;
             }
         }
