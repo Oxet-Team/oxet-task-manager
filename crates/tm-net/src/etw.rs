@@ -9,11 +9,13 @@ use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_WMI_INSTANCE_NOT_FOUND, WIN32_ERROR};
 use windows::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-    EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG_NETWORK_TCPIP, EVENT_TRACE_LOGFILEW,
+    EVENT_RECORD, EVENT_TRACE_CONTROL, EVENT_TRACE_CONTROL_FLUSH, EVENT_TRACE_CONTROL_STOP,
+    EVENT_TRACE_FLAG_NETWORK_TCPIP, EVENT_TRACE_LOGFILEW, EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING,
     EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE,
     EnableTraceEx2, OpenTraceW, PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_REAL_TIME,
     ProcessTrace, SYSTEM_IO_KW_NETWORK, StartTraceW, TRACE_LEVEL_VERBOSE, WNODE_FLAG_TRACED_GUID,
@@ -24,6 +26,10 @@ use crate::Totals;
 
 /// System IO provider id; `SYSTEM_IO_KW_NETWORK` enables legacy TCP/IP events.
 const SYSTEM_IO_PROVIDER: GUID = GUID::from_u128(0x3d5c43e3_0f1c_4202_b817_174c0070dc79);
+
+/// Time for events to arrive after asking for them. They took up to 2 ms when
+/// measured; the rest is for slower and busier PCs.
+const SETTLE: Duration = Duration::from_millis(30);
 
 static NETWORK_AVAILABLE: AtomicBool = AtomicBool::new(false);
 static NETWORK_ERROR: AtomicU32 = AtomicU32::new(0);
@@ -95,7 +101,15 @@ impl EtwCounter {
 
     /// Bytes counted for each PID since the session started, or the Windows
     /// error. Error 0 means it is still starting.
+    ///
+    /// By itself, Windows hands over events about once a second. Someone who
+    /// asks once a second would then see a steady speed jump up and down, so
+    /// this first asks for the events so far.
     pub fn totals(&self) -> Result<Totals, u32> {
+        if self.is_counting() {
+            control_session(&self.session_name, EVENT_TRACE_CONTROL_FLUSH);
+            thread::sleep(SETTLE);
+        }
         if !NETWORK_AVAILABLE.load(Ordering::Acquire) {
             return Err(NETWORK_ERROR.load(Ordering::Acquire));
         }
@@ -269,6 +283,10 @@ fn enable_network_provider(session: CONTROLTRACE_HANDLE) -> Result<(), u32> {
 }
 
 fn stop_session(session_name: &[u16]) {
+    control_session(session_name, EVENT_TRACE_CONTROL_STOP);
+}
+
+fn control_session(session_name: &[u16], control: EVENT_TRACE_CONTROL) {
     let mut properties = TracePropertiesBuffer::new(session_name);
     // SAFETY: The session handle is null (lookup by name), the name is valid
     // UTF-16, and `properties` is a correctly sized buffer.
@@ -277,12 +295,12 @@ fn stop_session(session_name: &[u16]) {
             CONTROLTRACE_HANDLE::default(),
             PCWSTR(session_name.as_ptr()),
             properties.as_mut_ptr(),
-            EVENT_TRACE_CONTROL_STOP,
+            control,
         )
     };
-    // ERROR_MORE_DATA means the session stopped but the properties buffer was
-    // too small for all returned strings; ERROR_WMI_INSTANCE_NOT_FOUND (4201)
-    // means it was already stopped. Both are fine during cleanup.
+    // ERROR_MORE_DATA means it worked but the properties buffer was too small
+    // for all returned strings; ERROR_WMI_INSTANCE_NOT_FOUND (4201) means the
+    // session has already stopped. Both are fine.
     let _ = status;
 }
 
@@ -302,7 +320,13 @@ impl TracePropertiesBuffer {
         properties.Wnode.Guid = session_guid(session_name);
         properties.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
         properties.Wnode.ClientContext = 1; // Query performance counter timestamps.
-        properties.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
+        // With a buffer per processor, Windows holds events back until every
+        // processor has caught up, to sort them by time.
+        properties.LogFileMode = EVENT_TRACE_REAL_TIME_MODE
+            | EVENT_TRACE_SYSTEM_LOGGER_MODE
+            | EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING;
+        properties.MinimumBuffers = 4;
+        properties.MaximumBuffers = 32;
         properties.EnableFlags = EVENT_TRACE_FLAG_NETWORK_TCPIP;
         properties.LoggerNameOffset = header_size as u32;
         properties.LogFileNameOffset = 0;
@@ -347,6 +371,22 @@ fn wide_string(value: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_processors_share_the_buffers() {
+        // With one per processor, events are held back until the others have
+        // caught up, and a steady speed jumps up and down.
+        let mut buffer = TracePropertiesBuffer::new(&wide_string("OxetTest"));
+        // SAFETY: The buffer starts with initialized properties.
+        let properties = unsafe { &*buffer.as_mut_ptr() };
+        assert_ne!(
+            properties.LogFileMode & EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING,
+            0
+        );
+        // Room for bursts, which one buffer at a time would not have.
+        assert!(properties.MinimumBuffers >= 4);
+        assert!(properties.MaximumBuffers > properties.MinimumBuffers);
+    }
 
     #[test]
     fn parses_ipv4_tcp_send_and_receive_events() {
