@@ -54,9 +54,6 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
-        // An AI tool starts this and talks to it on standard input and output.
-        // It opens no window and ends with the tool.
-        Some("--mcp") => serve_ai_tool(),
         // Image File Execution Options launches the debugger with the target
         // image path appended. Ignore that path and start the normal UI.
         Some("--replace-task-manager") => run_gui(),
@@ -146,23 +143,9 @@ fn relaunch_helper(previous_pid: Option<u32>) -> ExitCode {
     run_gui()
 }
 
-#[cfg(windows)]
-fn serve_ai_tool() -> ExitCode {
-    match tm_mcp::run() {
-        Ok(()) => ExitCode::SUCCESS,
-        // The tool is gone, so there is nobody left to tell.
-        Err(_) => ExitCode::FAILURE,
-    }
-}
-
-#[cfg(not(windows))]
-fn serve_ai_tool() -> ExitCode {
-    ExitCode::FAILURE
-}
-
 fn print_help() {
     println!(
-        "Oxet Task Manager {}\n\nUSAGE:\n    oxet-task-manager           Open the native window\n    oxet-task-manager --dump    Print one two-sample reading and exit\n    oxet-task-manager --mcp     Let an AI tool customize Oxet; the tool starts this itself\n    oxet-task-manager --help    Show this help\n\nAdmin helpers are launched by Settings and are not intended for direct use.",
+        "Oxet Task Manager {}\n\nUSAGE:\n    oxet-task-manager           Open the native window\n    oxet-task-manager --dump    Print one two-sample reading and exit\n    oxet-task-manager --help    Show this help\n\nAdmin helpers are launched by Settings and are not intended for direct use.",
         env!("CARGO_PKG_VERSION")
     );
 }

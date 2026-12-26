@@ -2,7 +2,8 @@
 //!
 //! A command runs with normal rights, also when Oxet runs as administrator.
 //! Otherwise a program that edits the saved commands could become
-//! administrator through Oxet.
+//! administrator through Oxet. Where Windows runs everything as administrator,
+//! there are no normal rights, so the person is asked every time.
 
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -48,12 +49,35 @@ pub(crate) enum Rights {
     Administrator,
 }
 
-pub(crate) fn rights(admin: bool, elevated: bool) -> Rights {
-    match (admin, elevated) {
-        (false, true) => Rights::Normal,
-        (true, false) => Rights::Administrator,
-        _ => Rights::Same,
+/// What Oxet may do for a command.
+pub(crate) fn rights(
+    admin: bool,
+    elevated: bool,
+    desktop: &Desktop,
+    confirmed: bool,
+) -> Result<Rights, &'static str> {
+    match (admin, elevated, desktop) {
+        (false, true, Desktop::Administrator) if !confirmed => {
+            Err("Everything on this PC runs as administrator, so commands always ask first.")
+        }
+        (false, true, Desktop::Administrator) => Ok(Rights::Same),
+        (false, true, _) => Ok(Rights::Normal),
+        (true, false, _) => Ok(Rights::Administrator),
+        _ => Ok(Rights::Same),
     }
+}
+
+/// Rights of the Explorer that shows the desktop, which are the person's own.
+pub(crate) enum Desktop {
+    Normal(Owned),
+    /// The built-in Administrator, or Windows never asks for rights.
+    Administrator,
+    Unknown,
+}
+
+/// Whether there are no normal rights to start a command with.
+pub(crate) fn everything_is_elevated() -> bool {
+    elevation() == Some(true) && matches!(desktop(), Desktop::Administrator)
 }
 
 /// A program with its options as one text, ready for Windows.
@@ -99,7 +123,8 @@ pub(crate) fn run(
     let started = check(prepared, target, admin, confirmed).and_then(|()| {
         // Guessing wrong could start a normal command as administrator.
         let elevated = elevation().ok_or("Windows did not say which rights Oxet has.")?;
-        start(&Start::new(prepared), rights(admin, elevated))
+        let rights = rights(admin, elevated, &desktop(), confirmed)?;
+        start(&Start::new(prepared), rights)
     });
     match started {
         Ok(()) => ActionResult::success(format!("Started {name}.")),
@@ -166,7 +191,7 @@ fn explain(error: &windows::core::Error) -> String {
 }
 
 /// Closes the handle at the end.
-struct Owned(HANDLE);
+pub(crate) struct Owned(HANDLE);
 
 impl Drop for Owned {
     fn drop(&mut self) {
@@ -235,7 +260,9 @@ fn start_normal(command: &Start) -> Result<(), String> {
             "While Oxet runs as administrator, a command can have at most {MAX_NORMAL_LINE} characters."
         ));
     }
-    let token = desktop_token().ok_or(REFUSED)?;
+    let Desktop::Normal(token) = desktop() else {
+        return Err(REFUSED.to_string());
+    };
     let mut environment: *mut c_void = std::ptr::null_mut();
     // SAFETY: The token is live and `environment` is writable.
     unsafe { CreateEnvironmentBlock(&mut environment, Some(token.0), false) }
@@ -267,9 +294,17 @@ fn start_normal(command: &Start) -> Result<(), String> {
     Ok(())
 }
 
-/// Token of the Explorer that shows the desktop, unless it is an
-/// administrator's too.
-fn desktop_token() -> Option<Owned> {
+pub(crate) fn desktop() -> Desktop {
+    match desktop_token() {
+        Some((_, true)) => Desktop::Administrator,
+        Some((token, false)) => copy_of(&token).map_or(Desktop::Unknown, Desktop::Normal),
+        None => Desktop::Unknown,
+    }
+}
+
+/// Token of the Explorer that shows the desktop, and whether it is an
+/// administrator's.
+fn desktop_token() -> Option<(Owned, bool)> {
     // SAFETY: No pointers are passed; the result is checked.
     let window = unsafe { GetShellWindow() };
     if window.0.is_null() {
@@ -299,9 +334,11 @@ fn desktop_token() -> Option<Owned> {
         )
     }
     .ok()?;
-    if elevation.TokenIsElevated != 0 {
-        return None;
-    }
+    Some((token, elevation.TokenIsElevated != 0))
+}
+
+/// A token that can start a program.
+fn copy_of(token: &Owned) -> Option<Owned> {
     let mut copy = HANDLE::default();
     // SAFETY: `token` is live and `copy` is writable.
     unsafe {
@@ -415,10 +452,24 @@ mod tests {
 
     #[test]
     fn rights_follow_the_command_not_oxet() {
-        assert_eq!(rights(false, false), Rights::Same);
-        assert_eq!(rights(false, true), Rights::Normal);
-        assert_eq!(rights(true, false), Rights::Administrator);
-        assert_eq!(rights(true, true), Rights::Same);
+        let normal = Desktop::Normal(Owned(HANDLE::default()));
+        for (desktop, confirmed) in [(&normal, false), (&Desktop::Unknown, true)] {
+            let rights = |admin, elevated| rights(admin, elevated, desktop, confirmed);
+            assert_eq!(rights(false, false), Ok(Rights::Same));
+            assert_eq!(rights(false, true), Ok(Rights::Normal));
+            assert_eq!(rights(true, false), Ok(Rights::Administrator));
+            assert_eq!(rights(true, true), Ok(Rights::Same));
+        }
+    }
+
+    #[test]
+    fn where_everything_is_an_administrator_every_command_asks() {
+        let desktop = Desktop::Administrator;
+        let refused = rights(false, true, &desktop, false).unwrap_err();
+        assert!(refused.contains("always ask first"));
+        assert_eq!(rights(false, true, &desktop, true), Ok(Rights::Same));
+        // Oxet itself has normal rights, so nothing is different.
+        assert_eq!(rights(false, false, &desktop, false), Ok(Rights::Same));
     }
 
     #[test]

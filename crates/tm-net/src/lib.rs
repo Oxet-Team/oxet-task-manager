@@ -7,8 +7,6 @@
 pub mod etw;
 #[cfg(windows)]
 pub mod pipe;
-#[cfg(windows)]
-pub mod pipe_io;
 pub mod protocol;
 #[cfg(windows)]
 pub mod setup;

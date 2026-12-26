@@ -25,6 +25,8 @@ pub(crate) struct ReadyCommand {
     pub prepared: Prepared,
     pub target: Option<ProcessTarget>,
     pub admin: bool,
+    /// Everything on this PC runs as administrator, and so does this.
+    pub like_admin: bool,
 }
 
 impl ReadyCommand {
@@ -41,6 +43,7 @@ impl ReadyCommand {
                 .filter(|_| command.needs_process())
                 .map(|target| target.process),
             admin: command.admin,
+            like_admin: false,
         })
     }
 
@@ -100,8 +103,16 @@ impl SpikeApp {
         let Some(command) = self.own_commands.get(id) else {
             return;
         };
-        let asks = asks_first(command);
-        match ReadyCommand::new(command, target) {
+        let like_admin = self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.system.integration.everything_elevated);
+        let asks = asks_first(command) || like_admin;
+        let ready = ReadyCommand::new(command, target).map(|ready| ReadyCommand {
+            like_admin,
+            ..ready
+        });
+        match ready {
             Err(reason) => self.show_notice(false, &reason, cx),
             Ok(ready) if asks => {
                 self.modal = ModalState::RunOwn(Box::new(ready));
@@ -224,6 +235,8 @@ fn close_button(cx: &mut Context<SpikeApp>) -> impl IntoElement {
 pub(crate) fn run_dialog(ready: &ReadyCommand, cx: &mut Context<SpikeApp>) -> AnyElement {
     let text = if ready.admin {
         "This runs as administrator, so it can change anything on this PC:"
+    } else if ready.like_admin {
+        "Everything on this PC runs as administrator, so this can change anything on it:"
     } else {
         "This will run:"
     };

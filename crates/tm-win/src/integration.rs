@@ -32,6 +32,7 @@ pub fn integration_status() -> IntegrationStatus {
         },
         network_error_code: None,
         elevated,
+        everything_elevated: elevated && crate::own_command::everything_is_elevated(),
         task_manager: task_manager_status(),
     }
 }

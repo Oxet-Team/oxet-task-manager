@@ -212,6 +212,9 @@ pub struct IntegrationStatus {
     pub network_error_code: Option<u32>,
     /// Oxet itself runs as administrator.
     pub elevated: bool,
+    /// Oxet and the desktop both run as administrator, so there are no normal
+    /// rights to start a command with.
+    pub everything_elevated: bool,
     pub task_manager: TaskManagerIntegration,
 }
 
