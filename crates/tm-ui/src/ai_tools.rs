@@ -506,7 +506,7 @@ impl Setup {
                 "Run this in a terminal, then start the tool again:"
             }
             Self::DeepSeek => {
-                "Add this to cordis.patch.yml in the DeepSeek Harness folder, then start it again:"
+                "Add this to the file .dsh\\cordis.patch.yml in your user folder, or make that file. Then start the tool again:"
             }
             Self::Other => {
                 "Add an MCP server that is started as a program (often called \"stdio\" or \"local\"):"
@@ -517,9 +517,11 @@ impl Setup {
     /// Ready to copy, for the Oxet that is running.
     fn steps(self, program: &str) -> String {
         match self {
-            Self::OpenCode => format!("opencode mcp add --global oxet -- \"{program}\" --mcp"),
+            Self::OpenCode => format!("opencode mcp add --global oxet \"--\" \"{program}\" --mcp"),
             Self::ClaudeCode => {
-                format!("claude mcp add --transport stdio --scope user oxet -- \"{program}\" --mcp")
+                format!(
+                    "claude mcp add --transport stdio --scope user oxet \"--\" \"{program}\" --mcp"
+                )
             }
             Self::DeepSeek => format!(
                 "- insert:\n    - id: oxet\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: oxet\n        transport: stdio\n        command: '{}'\n        args: ['--mcp']",
@@ -1156,6 +1158,9 @@ mod tests {
         for setup in Setup::ALL {
             let steps = setup.steps(program);
             assert!(steps.contains("--mcp"), "{steps}");
+            // PowerShell drops a bare `--` before a script such as these.
+            let terminal = matches!(setup, Setup::OpenCode | Setup::ClaudeCode);
+            assert_eq!(steps.contains(" \"--\" "), terminal, "{steps}");
         }
         assert!(Setup::Other.steps(program).contains(program));
         assert!(Setup::DeepSeek.steps(program).contains("It''s Oxet"));

@@ -24,6 +24,10 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
   - **Settings > Hidden parts** lists everything the current layout hides, with a search and a way back for each part.
   - By keyboard: Tab moves between parts, arrow keys move the selected part, Delete removes it, Enter on a **+** adds, Ctrl+Z undoes, Esc finishes.
   - Settings, one tab, and one of Name, Process name or PID always stay.
+- **Your own commands:** add your own programs to the right-click menus and toolbars of Processes and Details, with **+ > New command…** or in **Settings > Your commands**. Options can use `{pid}`, `{name}`, `{path}` and `{folder}` of the selected process, and a preview shows exactly what will run.
+  - Commands run with normal rights, even when Oxet runs as administrator. One marked **Run as administrator** always shows the full command and asks.
+  - Batch files and shells such as PowerShell can only use `{pid}`, because a program could pick a name that a shell would run.
+- **AI tools, if you want them:** connect a tool you already use, such as OpenCode, Claude Code or DeepSeek Harness, and tell it how Oxet should look. See [below](#ai-tools).
 - **Small windows:** toolbar buttons show only their icon, so the search box keeps its place. Point at an icon for its name.
 - **Less shown, less collected:** Oxet only collects per-process network and GPU use, private RAM, services and Details fields when the current layout shows them.
 - **Performance tab:** flat Task Manager-style layout with continuous 60-sample line/area graphs (60 seconds at the default `1s` refresh) and a dynamic resource list covering every physical disk, active network adapter, and hardware GPU plus CPU and RAM.
@@ -47,7 +51,7 @@ A fast Windows process monitor built in Rust with a GPUI interface and native Wi
 - No title banner, summary cards, or footer chrome — the toolbar and table fill the window.
 - **Processes toolbar:** title, search box (`name`, `publisher`, or PID, with clear button), **Run new task**, **End task**, **Efficiency mode**, and **Pause/Resume** actions.
 - **Keyboard:** Arrow keys select rows (Home/End/PageUp/PageDown jump), Enter expands a group, Delete opens End task, Ctrl+F focuses search, Ctrl+C copies selected details, Escape clears or closes.
-- **Persistence:** window size/position/maximized state, sort column/direction, column widths, view, theme, settings, Performance resource/layout, and Details sorting restore from `%LOCALAPPDATA%\Oxet\Task Manager\ui-state.json`. Each layout is saved in its own file in the `layouts` folder beside it. Second instances focus the running window; saved windows restore on their previous monitor.
+- **Persistence:** window size/position/maximized state, sort column/direction, column widths, view, theme, settings, Performance resource/layout, and Details sorting restore from `%LOCALAPPDATA%\Oxet\Task Manager\ui-state.json`. Each layout is saved in its own file in the `layouts` folder beside it, and your own commands in `commands.json`. Second instances focus the running window; saved windows restore on their previous monitor.
 - **Grouped categories:** `Apps (N)`, `Background processes (N)`, and `Windows processes (N)` sections. Packaged apps group processes that share an AppUserModelID under the app row; classic apps group same-executable-name descendants only. Different-name helpers stay separate `Background processes` or `Windows processes` rows; child rows indent underneath and the group row shows an aggregate. Children of Explorer are deliberately not absorbed into Explorer.
 - **Selection and expansion:** click a row to select it; click the `▾`/`▸` area (or double-click / press Space/Enter on a group row) to expand or collapse it. Category headers are not selectable.
 - **Context menu:** custom menu, by default with Expand/Collapse, End task, End process tree, Efficiency mode / Turn off efficiency mode, Details, Open file location, and Copy details. Actions resolve the target by PID + creation time, never by row index.
@@ -71,6 +75,16 @@ Windows only gives administrators the system TCP/IP trace that shows network use
 Turn it on with **Network: activate** in the Processes toolbar, or in **Settings > Integration > Network use per app**. The installer sets up the service. The portable version asks for an administrator once, the first time you turn it on. If the service is set up, or Oxet runs as administrator, it is on from the start. You can turn it off at any time, and your choice is remembered.
 
 The service (`OxetNetworkHelper`) only counts bytes per process. It starts when Oxet needs it, stops 10 seconds after Oxet closes or stops showing Network, and is removed when you uninstall Oxet or choose **Remove helper**. While it runs, any signed-in user of the PC can read those counts. See [ADR 0004](docs/adr/0004-network-helper.md).
+
+### AI tools
+
+Oxet comes with no AI. If you already use an AI tool that supports MCP, it can customize Oxet for you.
+
+1. Turn on **Settings > AI tools > Let AI tools customize Oxet**. It is off by default, and while it is off nothing listens.
+2. Pick your tool there and copy the setup step.
+3. Ask it, for example: "Make an Oxet layout for gaming with only CPU, GPU and RAM."
+
+A tool can read and change layouts and the theme. It cannot end apps, control services, run commands, delete layouts or see what is running, and it sees your disks only as "Disk 0". Every change shows a notice with **Undo**, and **Restore layouts** brings back how things were before the tool started. It can suggest a command for your menu, which does nothing until you have seen it in full and approved it. Nothing is opened to the network. See [ADR 0005](docs/adr/0005-ai-tools.md).
 
 ### Replace Windows Task Manager
 
@@ -132,6 +146,7 @@ Outputs are written to `dist/`. Pushing a `v*` tag that matches the workspace ve
 oxet-task-manager/
 ├─ crates/
 │  ├─ tm-core/      # pure domain model, rate math, sorting/filtering, formatting
+│  ├─ tm-mcp/       # Connection for AI tools, and the MCP messages
 │  ├─ tm-net/       # Network bytes per process, and the helper service that counts them
 │  ├─ tm-win/       # Windows data collection and action worker
 │  ├─ tm-ui/        # GPUI table, dialogs, menus, icons and keyboard UI
