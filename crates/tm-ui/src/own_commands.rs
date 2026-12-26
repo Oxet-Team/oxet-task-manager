@@ -141,6 +141,11 @@ impl SpikeApp {
     /// Returns whether it worked, and says so when it did not.
     pub(crate) fn save_commands(&mut self, cx: &mut Context<Self>) -> bool {
         let saved = self.own_commands.save();
+        if matches!(saved, Ok(false)) {
+            // Someone else changed the file. That is looked at first, and
+            // then it is saved.
+            self.look_later(cx);
+        }
         if saved.is_err() {
             self.show_notice(
                 false,

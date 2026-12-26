@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use tm_core::{
     Area, BuiltIn, CATALOG_REVISION, DeviceKind, DeviceRef, DeviceSetup, GraphSize, Layout,
     LayoutContent, LayoutError, LayoutSet, ListSide, PerformanceSetup, SavedSort, Side, TabBar,
-    TabStyle, catalog, part,
+    TabStyle, catalog, device_aliases, part,
 };
 
 use crate::format::{MAX_FILE, Mistake, check, layout_shape, merge, without_mark};
@@ -189,6 +189,43 @@ struct PerformanceFile {
     graph_size: BTreeMap<String, String>,
     /// Setups of single devices, by device ID.
     own: BTreeMap<String, DeviceFile>,
+}
+
+impl PerformanceFile {
+    /// Turn names such as "Disk 0" into the IDs Oxet uses. IDs of devices
+    /// this PC does not have right now are fine too.
+    fn name_devices(&mut self, present: &[DeviceRef]) -> Result<(), Mistake> {
+        let devices = device_aliases(present);
+        let id_of = |name: String| -> Result<String, Mistake> {
+            let named = devices
+                .iter()
+                .find(|(alias, _)| alias.eq_ignore_ascii_case(name.trim()));
+            match named {
+                Some((_, device)) => Ok(device.id.clone()),
+                None if DeviceKind::of_device(&name).is_some() => Ok(name),
+                None => {
+                    let known: Vec<&str> =
+                        devices.iter().map(|(alias, _)| alias.as_str()).collect();
+                    let name: String = tm_core::one_line(&name).chars().take(60).collect();
+                    Err(Mistake::new(format!(
+                        "There is no device \"{name}\". There are: {}.",
+                        known.join(", ")
+                    )))
+                }
+            }
+        };
+        let ids = |names: &mut dyn Iterator<Item = String>| -> Result<Vec<String>, Mistake> {
+            names.map(&id_of).collect()
+        };
+        self.order = ids(&mut std::mem::take(&mut self.order).into_iter())?;
+        self.hidden = BTreeSet::from_iter(ids(&mut std::mem::take(&mut self.hidden).into_iter())?);
+        self.added = BTreeSet::from_iter(ids(&mut std::mem::take(&mut self.added).into_iter())?);
+        self.own = std::mem::take(&mut self.own)
+            .into_iter()
+            .map(|(name, setup)| Ok((id_of(name)?, setup)))
+            .collect::<Result<_, Mistake>>()?;
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -464,7 +501,7 @@ pub(crate) fn read_file(path: &Path) -> Found {
 }
 
 /// Move a file Oxet cannot use out of the way, where nothing reads it.
-fn set_aside(path: &Path) -> io::Result<()> {
+pub(crate) fn set_aside(path: &Path) -> io::Result<()> {
     let name = path.as_os_str().to_string_lossy();
     let free = std::iter::once(format!("{name}.damaged"))
         .chain((2..).map(|number| format!("{name}.damaged-{number}")))
@@ -855,7 +892,14 @@ fn from_outside(
             content.clone(),
             crate::format::shape_of(fields, "content"),
         );
-        let file: ContentFile = serde_json::from_value(content).map_err(unreadable)?;
+        let mut file: ContentFile = serde_json::from_value(content).map_err(unreadable)?;
+        if let Some(page) = file
+            .pages
+            .as_mut()
+            .and_then(|pages| pages.performance.as_mut())
+        {
+            page.name_devices(present)?;
+        }
         let content = file.into_content(&SharedSettings::default());
         if let Some(error) = content.problem(present) {
             return Err(refused(error));
@@ -1570,6 +1614,47 @@ mod tests {
             let checked = check(&text, &layout_shape(), &BTreeSet::new());
             assert!(checked.is_ok(), "{id}: {checked:?}");
         }
+    }
+
+    #[test]
+    fn devices_can_be_named_as_in_this_pc() {
+        let (dir, mut store, mut set) = shared();
+        let device = |id: &str, kind| DeviceRef {
+            id: id.to_string(),
+            kind,
+            extra: false,
+        };
+        let present = [
+            device("cpu", DeviceKind::Cpu),
+            device("disk:Model A", DeviceKind::Disk),
+            device("disk:Model B", DeviceKind::Disk),
+        ];
+        let file = |hidden: &str| {
+            format!(
+                r#"{{ "content": {{ "pages": {{ "performance": {{
+                    "hidden": ["{hidden}"], "order": ["Disk 1", "CPU"],
+                    "own": {{ "disk 0": {{ "graph_size": "large" }} }} }} }} }} }}"#
+            )
+        };
+        dir.write("full.json", &file("Disk 1"));
+        let found = store.outside(&set, &present);
+        let page = &found.layouts[0].content.performance;
+        assert_eq!(page.order, ["disk:Model B", "cpu"]);
+        assert!(page.hidden.contains("disk:Model B"));
+        assert_eq!(page.own["disk:Model A"].graph_size, GraphSize::Large);
+        set.restore(found.layouts[0].clone());
+        store.save(&set, true).unwrap();
+        // A device of another PC does not stop a shared layout.
+        dir.write("full.json", &file("disk:Theirs"));
+        let found = store.outside(&set, &present);
+        set.restore(found.layouts[0].clone());
+        store.save(&set, true).unwrap();
+        dir.write("full.json", &file("Disk 7"));
+        let mistake = &store.outside(&set, &present).mistakes[0].1;
+        assert_eq!(
+            mistake.message,
+            "There is no device \"Disk 7\". There are: CPU, Disk 0, Disk 1."
+        );
     }
 
     #[test]

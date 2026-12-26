@@ -28,7 +28,7 @@ impl DeviceKind {
     }
 
     /// Kind of a saved device, even while it is unplugged.
-    fn of_device(id: &str) -> Option<Self> {
+    pub fn of_device(id: &str) -> Option<Self> {
         let prefix = id.split(':').next().unwrap_or(id);
         Self::from_id(prefix)
     }

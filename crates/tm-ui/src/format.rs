@@ -152,13 +152,17 @@ pub(crate) fn layout_shape() -> Shape {
         ),
         field(
             "order",
-            "Device IDs from this-pc.json, in the order they are listed",
+            "Devices in the order they are listed, by their names in this-pc.json, such as \"Disk 0\"",
             list_of_devices(),
         ),
-        field("hidden", "IDs of devices to hide", list_of_devices()),
+        field(
+            "hidden",
+            "Devices to hide, by their names in this-pc.json",
+            list_of_devices(),
+        ),
         field(
             "added",
-            "IDs of devices to show although their kind is hidden or left out",
+            "Devices to show although their kind is hidden or left out",
             list_of_devices(),
         ),
         field(
@@ -173,7 +177,7 @@ pub(crate) fn layout_shape() -> Shape {
         ),
         field(
             "own",
-            "Setups for single devices, by device ID",
+            "Setups for single devices, by their names in this-pc.json",
             Shape::Map(None, Box::new(device_setup)),
         ),
     ]);

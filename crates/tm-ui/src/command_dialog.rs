@@ -12,7 +12,6 @@ use tm_core::{
     own_part_id, part, reveal,
 };
 
-use crate::ai_tools::{APPROVED_PLACE, approve};
 use crate::text_field::{FieldKey, TextField};
 use crate::theme::rgb;
 use crate::{DIM, MUTED, ModalState, SpikeApp, TEXT};
@@ -74,16 +73,12 @@ pub(crate) struct CommandDraft {
     folder_found: bool,
     /// The process in the preview.
     selected: Option<CommandTarget>,
-    /// Set for a suggestion that waits for the person's OK.
-    suggestion: Option<Suggestion>,
+    /// It was added or changed outside Oxet and waits for the person's OK.
+    waiting: bool,
 }
 
-#[derive(Debug, Clone)]
-struct Suggestion {
-    from: String,
-    /// Name of the command it would change.
-    replaces: Option<String>,
-}
+/// Menu a newly approved command appears in, unless it already has a place.
+const APPROVED_PLACE: (Area, Option<usize>) = (Area::Menu, None);
 
 impl CommandDraft {
     pub(crate) fn new(
@@ -103,24 +98,15 @@ impl CommandDraft {
             found: None,
             folder_found: true,
             selected,
-            suggestion: None,
+            waiting: false,
         }
     }
 
-    /// A suggestion to look at. The keyboard starts on "Later", so that
+    /// A waiting command to look at. The keyboard starts on "Later", so that
     /// pressing Enter by accident agrees to nothing.
-    pub(crate) fn review(
-        command: &OwnCommand,
-        replaces: Option<String>,
-        selected: Option<CommandTarget>,
-    ) -> Self {
+    pub(crate) fn review(command: &OwnCommand, selected: Option<CommandTarget>) -> Self {
         let mut draft = Self::edit(command, selected);
-        if let Approval::Waiting { from, .. } = &command.approval {
-            draft.suggestion = Some(Suggestion {
-                from: from.clone(),
-                replaces,
-            });
-        }
+        draft.waiting = true;
         draft.set_focus(DraftFocus::Cancel);
         draft
     }
@@ -448,19 +434,12 @@ impl SpikeApp {
             .id
             .clone()
             .unwrap_or_else(|| self.own_commands.new_id());
-        let mut command = draft.command(id.clone());
+        let command = draft.command(id.clone());
         let name = command.name.clone();
         let mut place = draft.place;
-        if draft.suggestion.is_some() {
-            let (approved, done) = approve(command, &self.own_commands);
-            // One that changes another command is shown where that one is.
-            place = done.is_none().then_some(APPROVED_PLACE);
-            if let Some(done) = done {
-                self.own_commands.delete(&done);
-            }
-            command = approved;
+        if draft.waiting && !self.is_placed(&id) {
+            place = Some(APPROVED_PLACE);
         }
-        let id = command.id.clone();
         self.own_commands.put(command);
         self.modal = ModalState::None;
         if !self.save_commands(cx) {
@@ -694,22 +673,16 @@ pub(crate) fn command_dialog(
             .child(error.to_string()),
     };
     let new = draft.id.is_none();
-    let suggested = draft.suggestion.is_some();
+    let suggested = draft.waiting;
     let (title, save) = match (suggested, new) {
-        (true, _) => ("Suggested command", "Approve"),
+        (true, _) => ("Waiting for your OK", "Approve"),
         (false, true) => ("New command", "Add"),
         (false, false) => ("Edit command", "Save"),
     };
-    let about = draft.suggestion.as_ref().map(|suggestion| {
-        let change = suggestion
-            .replaces
-            .as_ref()
-            .map(|name| format!(" It would change your command {name}."))
-            .unwrap_or_default();
-        div().text_color(rgb(MUTED)).child(format!(
-            "{} suggests this.{change} It only runs once you approve it, so check what it starts.",
-            suggestion.from
-        ))
+    let about = suggested.then(|| {
+        div().text_color(rgb(MUTED)).child(
+            "This was added or changed outside Oxet. It only runs once you approve it, so check what it starts.",
+        )
     });
     let mut buttons = div().flex().flex_row().items_center().gap_2();
     if !new {
@@ -981,11 +954,8 @@ mod tests {
     #[test]
     fn enter_does_not_approve_a_suggestion_by_accident() {
         let mut command = draft("cmd", "").command("a1".to_string());
-        command.approval = Approval::Waiting {
-            from: "A tool".to_string(),
-            replaces: None,
-        };
-        let review = CommandDraft::review(&command, None, None);
+        command.approval = Approval::Waiting;
+        let review = CommandDraft::review(&command, None);
         assert_eq!(review.focus, DraftFocus::Cancel);
         assert!(review.preview().is_ok(), "it is shown in full");
     }

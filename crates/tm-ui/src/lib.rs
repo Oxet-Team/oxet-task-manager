@@ -1,19 +1,18 @@
 //! GPUI presentation layer for Oxet Task Manager.
 
-mod ai_tools;
 mod app_logo;
 mod command_dialog;
 mod command_store;
 mod customize;
 mod data_table;
 mod details_page;
-#[allow(dead_code)]
 mod format;
 mod hidden_parts;
 mod layout_store;
 mod layout_switcher;
 mod logo;
 mod network_switch;
+mod outside;
 mod own_commands;
 mod performance_page;
 mod process_parts;
@@ -21,11 +20,15 @@ mod process_table;
 mod reveal;
 mod search_box;
 mod services_page;
+mod settings_store;
+mod shared_file;
 mod shortcuts;
+mod skill;
 mod tab_bar;
 mod text_field;
 mod theme;
 mod toolbar;
+mod watch;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::mem::size_of;
@@ -35,7 +38,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
-use ai_tools::{AiBackup, AiNotice, AiTools, ai_settings, restore_dialog};
 use app_logo::AppLogo;
 use command_dialog::{CommandDraft, command_dialog};
 use command_store::CommandStore;
@@ -55,12 +57,15 @@ use gpui::{
 };
 use gpui_platform::application;
 use hidden_parts::hidden_parts_settings;
-use layout_store::{LayoutStore, LegacyTable, SharedSettings, SwitcherPosition, write_safely};
+use layout_store::{
+    LayoutStore, LegacyTable, Loaded, SharedSettings, SwitcherPosition, write_safely,
+};
 use layout_switcher::{
     SwitcherMenu, layouts_settings, page_title, render_switcher_menu, reset_dialog, switcher_tabs,
     title_switcher,
 };
 use network_switch::{network_settings, network_wanted, wanted_data};
+use outside::{Backup, Kept, OutsideChanges, OutsideNotice, outside_settings, restore_dialog};
 use own_commands::{
     ReadyCommand, command_labels_width, commands_settings, delete_dialog, run_dialog,
 };
@@ -73,6 +78,7 @@ use reveal::{PartScrolls, RevealRequest};
 use search_box::{SearchField, search_keeps_focus};
 use serde::{Deserialize, Serialize};
 use services_page::services_view;
+use settings_store::SettingsStore;
 #[cfg(windows)]
 pub use shortcuts::create_desktop_shortcut;
 use tab_bar::{BarShape, bar_menu, render_tab_bar};
@@ -853,14 +859,11 @@ struct UiPrefs {
     /// Network use per app, once someone switched it on or off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     network_use: Option<bool>,
-    /// AI tools the person connects may customize Oxet.
+    /// Show changes others make to Oxet's files.
     #[serde(default)]
-    ai_tools: bool,
-    /// They also get the real names of disks and adapters.
-    #[serde(default)]
-    ai_device_names: bool,
+    load_outside: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    ai_backup: Option<AiBackup>,
+    backup: Option<Backup>,
     #[serde(default)]
     details_sort_column: usize,
     #[serde(default)]
@@ -923,9 +926,8 @@ impl Default for UiPrefs {
             restore_last_page: true,
             refresh_ms: default_refresh_ms(),
             network_use: None,
-            ai_tools: false,
-            ai_device_names: false,
-            ai_backup: None,
+            load_outside: false,
+            backup: None,
             details_sort_column: 0,
             details_sort_descending: false,
             active_layout: default_active_layout(),
@@ -1142,12 +1144,12 @@ struct SpikeApp {
     layouts: LayoutSet,
     layout_store: LayoutStore,
     own_commands: CommandStore,
-    ai: AiTools,
-    ai_tools: bool,
-    ai_device_names: bool,
-    ai_backup: Option<AiBackup>,
+    settings_store: SettingsStore,
+    outside: OutsideChanges,
+    load_outside: bool,
+    backup: Option<Backup>,
     /// What the notice about an AI tool offers.
-    ai_notice: Option<AiNotice>,
+    outside_notice: Option<OutsideNotice>,
     switcher: SwitcherPosition,
     /// The last save failed and the user has been told.
     save_failed: bool,
@@ -1194,7 +1196,11 @@ impl SpikeApp {
                 if this
                     .update(cx, |this, cx| {
                         if !this.paused {
+                            let first = this.snapshot.is_none();
                             this.apply_snapshot(snapshot);
+                            if first {
+                                this.first_look(cx);
+                            }
                             cx.notify();
                         }
                     })
@@ -1251,28 +1257,63 @@ impl SpikeApp {
         let network_use = preferences.network_use;
         let refresh_ms = preferences.refresh_ms;
         refresh_interval.store(refresh_ms, Ordering::Relaxed);
-        let (mut ai, requests) = AiTools::new("");
-        ai.listen(preferences.ai_tools);
+        let (mut outside, changes) = OutsideChanges::new();
         cx.spawn(async move |this, cx| {
             // Ends with the window. Nothing arrives while the switch is off.
-            while let Ok(request) = requests.recv_async().await {
-                let answer = this.update(cx, |this, cx| this.answer_ai(&request, cx));
-                let Ok(answer) = answer else { break };
-                let _ = request.reply.send(answer);
+            while changes.recv_async().await.is_ok() {
+                if this.update(cx, |this, cx| this.look_outside(cx)).is_err() {
+                    break;
+                }
             }
         })
         .detach();
-        let ai_tools = preferences.ai_tools;
-        let ai_device_names = preferences.ai_device_names;
-        let ai_backup = preferences.ai_backup.clone();
-        let own_commands = CommandStore::load(UiPrefs::path().with_file_name("commands.json"));
+        let load_outside = preferences.load_outside;
+        let backup = preferences.backup.clone();
+        let files = outside::folder();
+        // Starting from what Oxet saved last makes later changes stand out.
+        let kept = load_outside.then(Kept::load).flatten();
+        let (kept_layouts, kept_settings, kept_commands) = match kept {
+            Some(kept) => (Some(kept.layouts), Some(kept.settings), Some(kept.commands)),
+            None => (None, None, None),
+        };
+        let mut settings_store = SettingsStore::new(files.join("settings.json"));
+        let settings = settings_store.load(kept_settings);
+        let theme_mode = settings
+            .theme
+            .map_or(theme_mode, |theme| ThemeMode::from_pref(&theme));
+        let open_layout = settings
+            .open_layout
+            .unwrap_or_else(|| preferences.active_layout.clone());
+        let commands_path = files.join("commands.json");
+        let mut own_commands = kept_commands
+            .and_then(|text| CommandStore::load_kept(commands_path.clone(), text))
+            .unwrap_or_else(|| CommandStore::load(commands_path));
         let mut layout_store = LayoutStore::new(LayoutStore::default_dir());
-        let loaded = layout_store.load(
-            &preferences.layout_order,
-            &preferences.active_layout,
-            &preferences.legacy_table(),
-            &preferences.shared_settings(),
-        );
+        let shared = preferences.shared_settings();
+        let loaded = kept_layouts
+            .and_then(|texts| {
+                let order = &preferences.layout_order;
+                layout_store.load_kept(&texts, order, &open_layout, &shared)
+            })
+            .map(|set| Loaded {
+                set,
+                damaged: Vec::new(),
+            })
+            .unwrap_or_else(|| {
+                layout_store.load(
+                    &preferences.layout_order,
+                    &open_layout,
+                    &preferences.legacy_table(),
+                    &shared,
+                )
+            });
+        layout_store.shared = load_outside;
+        settings_store.file.shared = load_outside;
+        own_commands.file.shared = load_outside;
+        outside.watch(load_outside, &files);
+        if load_outside {
+            skill::renew_all();
+        }
         let switcher = SwitcherPosition::from_pref(&preferences.switcher);
         let last_view = if preferences.restore_last_page {
             View::from_pref(preferences.view).unwrap_or(View::Processes)
@@ -1368,11 +1409,11 @@ impl SpikeApp {
             layouts: loaded.set,
             layout_store,
             own_commands,
-            ai,
-            ai_tools,
-            ai_device_names,
-            ai_backup,
-            ai_notice: None,
+            settings_store,
+            outside,
+            load_outside,
+            backup,
+            outside_notice: None,
             switcher,
             save_failed: false,
             switcher_menu: None,
@@ -1389,9 +1430,15 @@ impl SpikeApp {
     }
 
     /// The person did not ask for this one, so it stays longer.
-    fn show_ai_notice(&mut self, message: &str, offers: AiNotice, cx: &mut Context<Self>) {
-        self.show_notice_for(NOTICE_DURATION * 3, true, message, cx);
-        self.ai_notice = Some(offers);
+    fn show_outside_notice(
+        &mut self,
+        ok: bool,
+        message: &str,
+        offers: Option<OutsideNotice>,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_notice_for(NOTICE_DURATION * 3, ok, message, cx);
+        self.outside_notice = offers;
     }
 
     fn show_notice_for(&mut self, time: Duration, ok: bool, message: &str, cx: &mut Context<Self>) {
@@ -1399,7 +1446,7 @@ impl SpikeApp {
         let seq = self.notice_seq;
         self.notice = Some((ok, message.to_string()));
         self.notice_undo = None;
-        self.ai_notice = None;
+        self.outside_notice = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(time).await;
@@ -1407,7 +1454,7 @@ impl SpikeApp {
                 if this.notice_seq == seq {
                     this.notice = None;
                     this.notice_undo = None;
-                    this.ai_notice = None;
+                    this.outside_notice = None;
                     cx.notify();
                 }
             });
@@ -1424,9 +1471,8 @@ impl SpikeApp {
         preferences.restore_last_page = self.restore_last_page;
         preferences.refresh_ms = self.refresh_ms;
         preferences.network_use = self.network_use;
-        preferences.ai_tools = self.ai_tools;
-        preferences.ai_device_names = self.ai_device_names;
-        preferences.ai_backup = self.ai_backup.clone();
+        preferences.load_outside = self.load_outside;
+        preferences.backup = self.backup.clone();
         preferences.active_layout = self.layouts.active().id.clone();
         preferences.layout_order = self
             .layouts
@@ -1534,7 +1580,9 @@ impl SpikeApp {
         let layouts = self
             .layout_store
             .save(&self.layouts, self.customize.is_none());
-        settings.and(layouts)
+        let shared = self.settings_store.save(self.theme_mode, &self.layouts);
+        self.keep_texts();
+        settings.and(layouts).and(shared.map(|_| ()))
     }
 
     fn capture_window_bounds(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -1587,6 +1635,7 @@ impl SpikeApp {
         self.processes.extend(snapshot.processes.iter().cloned());
         self.snapshot = Some(snapshot);
         self.rebuild_rows();
+        self.describe_devices();
     }
 
     fn rebuild_rows(&mut self) {
@@ -1759,9 +1808,7 @@ impl SpikeApp {
         self.restore_last_page = true;
         self.refresh_ms = 1000;
         self.network_use = None;
-        self.ai.listen(false);
-        self.ai_tools = false;
-        self.ai_device_names = false;
+        self.set_load_outside(false, cx);
         self.refresh_interval.store(1000, Ordering::Relaxed);
         self.layouts.reset_built_ins();
         self.switcher = SwitcherPosition::default();
@@ -2850,8 +2897,9 @@ impl Render for SpikeApp {
                 .notice_undo
                 .as_ref()
                 .is_some_and(|undo| undo.applies_to(&self.layouts));
-            let offers = self.ai_notice.clone().filter(|offers| {
-                *offers != AiNotice::Undo || self.ai.can_undo(&self.layouts, self.theme_mode)
+            let offers = self.outside_notice.clone().filter(|offers| {
+                *offers != OutsideNotice::Undo
+                    || self.outside.can_undo(&self.layouts, self.theme_mode)
             });
             root = root.child(
                 div()
@@ -2894,8 +2942,8 @@ impl Render for SpikeApp {
                     }))
                     .children(offers.map(|offers| {
                         let label = match offers {
-                            AiNotice::Undo => "Undo",
-                            AiNotice::Review(_) => "Look at it",
+                            OutsideNotice::Undo => "Undo",
+                            OutsideNotice::Review(_) => "Look at it",
                         };
                         div().flex_shrink_0().child(flat_action_button(
                             "notice-ai",
@@ -2904,8 +2952,8 @@ impl Render for SpikeApp {
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 match &offers {
-                                    AiNotice::Undo => this.undo_ai(cx),
-                                    AiNotice::Review(id) => this.review_command(id, cx),
+                                    OutsideNotice::Undo => this.undo_outside(cx),
+                                    OutsideNotice::Review(id) => this.review_command(id, cx),
                                 }
                             }),
                         ))
@@ -4115,7 +4163,7 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
             "Your commands",
             commands_settings(app, cx),
         ))
-        .child(settings_section("AI tools", ai_settings(app, cx)))
+        .child(settings_section("Files and AI tools", outside_settings(app, cx)))
         .child(settings_section(
             "Integration",
             network_settings(app, cx)
@@ -4947,12 +4995,12 @@ mod tests {
     }
 
     #[test]
-    fn ai_tools_are_off_until_someone_turns_them_on() {
+    fn changes_from_outside_are_off_until_someone_turns_them_on() {
         let fresh = UiPrefs::default();
-        assert!(!fresh.ai_tools && !fresh.ai_device_names);
+        assert!(!fresh.load_outside);
         // Also after an update from a version that did not have them.
         let old: UiPrefs = serde_json::from_str("{}").unwrap();
-        assert!(!old.ai_tools && !old.ai_device_names);
+        assert!(!old.load_outside);
     }
 
     #[test]

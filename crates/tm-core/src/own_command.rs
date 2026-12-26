@@ -40,11 +40,8 @@ const SHELLS: [&str; 20] = [
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Approval {
     Approved,
-    /// Suggested by a tool. `replaces` is the command it would change.
-    Waiting {
-        from: String,
-        replaces: Option<String>,
-    },
+    /// Added or changed outside Oxet, and not agreed to yet.
+    Waiting,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -711,10 +708,7 @@ mod tests {
     #[test]
     fn a_waiting_command_cannot_be_prepared() {
         let mut waiting = command(r"C:\a.exe", "");
-        waiting.approval = Approval::Waiting {
-            from: "A tool".to_string(),
-            replaces: None,
-        };
+        waiting.approval = Approval::Waiting;
         assert_eq!(waiting.prepare(None), Err(CommandError::Waiting));
         // The person has to see what it would run.
         assert_eq!(

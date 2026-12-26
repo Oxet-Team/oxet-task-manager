@@ -1,7 +1,6 @@
 //! Framework-free domain model, rate calculations, and query helpers for Oxet
 //! Task Manager.
 
-mod assist;
 mod command;
 mod devices;
 mod end_prompt;
@@ -9,16 +8,13 @@ mod format;
 mod group;
 mod layout;
 mod model;
+mod outside;
 mod own_command;
 mod parts;
 mod query;
 mod tracker;
 mod tree;
 
-pub use assist::{
-    AssistError, Changed, DeviceNames, Edit, MAX_EDITS, MAX_LAYOUTS, NamedDevice, Touched,
-    change_layout, create_layout, rename_layout, switch_layout,
-};
 pub use command::{ActionResult, AppCommand, ProcessTarget, ServiceAction};
 pub use devices::{
     DeviceRef, DeviceSetup, GraphSize, ListSide, PerformanceSetup, Scope, device_refs,
@@ -39,6 +35,7 @@ pub use model::{
     ProcessReading, ProcessSnapshot, ServiceSnapshot, ServiceState, Snapshot, SystemReading,
     SystemSnapshot, TaskManagerIntegration, clean_description, one_line, reveal,
 };
+pub use outside::{Touched, device_aliases};
 pub use own_command::{
     Approval, CommandError, CommandTarget, MAX_COMMAND_NAME, OwnCommand, Prepared,
 };
