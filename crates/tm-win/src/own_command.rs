@@ -33,7 +33,6 @@ use windows::core::{PCWSTR, PWSTR};
 use crate::integration::process_is_elevated;
 use crate::process_list;
 
-const EXTENSIONS: [&str; 4] = ["exe", "com", "bat", "cmd"];
 const ERROR_CANCELLED: u32 = 1223;
 
 /// Rights a command starts with, compared with Oxet's own.
@@ -137,49 +136,6 @@ fn check(
 /// Apps from the Microsoft Store are links that only starting them follows.
 fn is_program(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|file| !file.is_dir())
-}
-
-/// Full path of a program someone typed. Folders in `PATH` count, but never
-/// the current folder.
-pub fn find_program(typed: &str) -> Option<String> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    find_in(typed.trim().trim_matches('"'), std::env::split_paths(&path))
-}
-
-fn find_in(typed: &str, folders: impl Iterator<Item = PathBuf>) -> Option<String> {
-    if typed.is_empty() {
-        return None;
-    }
-    let path = Path::new(typed);
-    if path.is_absolute() {
-        return is_program(path).then(|| typed.to_string());
-    }
-    if typed.contains(['\\', '/', ':']) {
-        return None;
-    }
-    let known = path.extension().is_some_and(|extension| {
-        EXTENSIONS
-            .iter()
-            .any(|known| extension.eq_ignore_ascii_case(known))
-    });
-    let names: Vec<String> = if known {
-        vec![typed.to_string()]
-    } else {
-        EXTENSIONS
-            .iter()
-            .map(|extension| format!("{typed}.{extension}"))
-            .collect()
-    };
-    folders
-        .filter(|folder| folder.is_absolute())
-        .flat_map(|folder| {
-            names
-                .iter()
-                .map(move |name| folder.join(name))
-                .collect::<Vec<_>>()
-        })
-        .find(|candidate| is_program(candidate))
-        .map(|found| found.display().to_string())
 }
 
 fn system_folder() -> PathBuf {
@@ -490,33 +446,6 @@ mod tests {
         let read = read_back(&command.command_line());
         assert_eq!(read[0], r"C:\My Apps\a.exe");
         assert_eq!(read[1..], arguments);
-    }
-
-    #[test]
-    fn programs_are_not_looked_up_in_the_current_folder() {
-        let folder = Folder::new("find");
-        std::fs::write(folder.0.join("oxet-find.exe"), "x").unwrap();
-        let find = |typed: &str, folders: &[&Path]| {
-            find_in(typed, folders.iter().map(|folder| folder.to_path_buf()))
-        };
-        let full = folder.0.join("oxet-find.exe").display().to_string();
-        assert_eq!(find("oxet-find", &[&folder.0]), Some(full.clone()));
-        assert_eq!(find("oxet-find.exe", &[&folder.0]), Some(full.clone()));
-        assert_eq!(find(&full, &[]), Some(full));
-        // `.` is the current folder, however it got into `PATH`.
-        let here = format!("oxet-here-{}.exe", std::process::id());
-        std::fs::write(&here, "x").unwrap();
-        let found = find(&here, &[Path::new("."), Path::new("")]);
-        std::fs::remove_file(&here).unwrap();
-        assert_eq!(found, None);
-        assert_eq!(find(r"sub\oxet-find", &[&folder.0]), None);
-        assert_eq!(find("", &[&folder.0]), None);
-        assert!(
-            find_program("cmd")
-                .unwrap()
-                .to_lowercase()
-                .ends_with(r"\cmd.exe")
-        );
     }
 
     #[test]

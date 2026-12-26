@@ -35,5 +35,3 @@ pub use integration::{
     remove_task_manager_replacement_for_current_exe, set_task_manager_replacement,
     write_integration_result,
 };
-#[cfg(windows)]
-pub use own_command::find_program;

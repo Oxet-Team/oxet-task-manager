@@ -2,11 +2,14 @@
 //! rules for tabs a layout hides.
 
 use gpui::{AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Styled, div, px};
-use tm_core::{AppCommand, Area, LayoutContent};
+use tm_core::{
+    AppCommand, Area, CommandTarget, LayoutContent, ProcessTarget, own_command_id, part,
+};
 
 use crate::customize::customize_row;
 use crate::layout_switcher::{page_title, title_switcher};
 use crate::network_switch::NetworkSwitch;
+use crate::own_commands::command_button;
 use crate::search_box::{SearchField, search_box};
 use crate::theme::rgb;
 use crate::toolbar::{
@@ -106,6 +109,7 @@ fn menu_group(id: &str) -> u8 {
     match id {
         "expand" => 0,
         "end" | "end_tree" | "efficiency" => 1,
+        id if own_command_id(id).is_some() => 3,
         _ => 2,
     }
 }
@@ -225,7 +229,7 @@ fn toolbar_part(app: &SpikeApp, id: &'static str, cx: &mut Context<SpikeApp>) ->
                 }),
             )
         }
-        _ => div().into_any_element(),
+        _ => command_button(app, id, cx).unwrap_or_else(|| div().into_any_element()),
     }
 }
 
@@ -287,7 +291,7 @@ pub(crate) fn render_menu(
     element.child(customize_row(cx)).into_any_element()
 }
 
-fn menu_part(id: &str, menu: &MenuState, cx: &mut Context<SpikeApp>) -> AnyElement {
+fn menu_part(id: &'static str, menu: &MenuState, cx: &mut Context<SpikeApp>) -> AnyElement {
     match id {
         "expand" => {
             let root = menu.group_root;
@@ -411,7 +415,31 @@ fn menu_part(id: &str, menu: &MenuState, cx: &mut Context<SpikeApp>) -> AnyEleme
             )
             .into_any_element()
         }
-        _ => div().into_any_element(),
+        _ => {
+            let area = match menu.source {
+                MenuSource::Processes => Area::Menu,
+                MenuSource::Details => Area::DetailsMenu,
+            };
+            let (Some(command), Some(spec)) = (own_command_id(id), part(area, id)) else {
+                return div().into_any_element();
+            };
+            let target = CommandTarget {
+                process: ProcessTarget {
+                    key: menu.process.key,
+                    name: menu.process.name.clone(),
+                    efficiency_mode: menu.process.efficiency_mode,
+                },
+                path: menu.path.clone(),
+            };
+            menu_item(
+                id,
+                spec.label,
+                cx.listener(move |this, _, window, cx| {
+                    this.run_own(command, Some(target.clone()), window, cx);
+                }),
+            )
+            .into_any_element()
+        }
     }
 }
 
@@ -441,6 +469,15 @@ mod tests {
 
     fn simple() -> LayoutContent {
         LayoutContent::built_in(BuiltIn::Simple)
+    }
+
+    #[test]
+    fn commands_get_their_own_divider() {
+        let ids = ["end", "copy_details", "command:a", "command:b"];
+        assert_eq!(
+            shape(&menu_rows(&ids, |_| true)),
+            ["end", "|", "copy_details", "|", "command:a", "command:b"]
+        );
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! GPUI presentation layer for Oxet Task Manager.
 
 mod app_logo;
+mod command_dialog;
 mod command_store;
 mod customize;
 mod data_table;
@@ -10,6 +11,7 @@ mod layout_store;
 mod layout_switcher;
 mod logo;
 mod network_switch;
+mod own_commands;
 mod performance_page;
 mod process_parts;
 mod process_table;
@@ -18,6 +20,7 @@ mod search_box;
 mod services_page;
 mod shortcuts;
 mod tab_bar;
+mod text_field;
 mod theme;
 mod toolbar;
 
@@ -30,6 +33,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use app_logo::AppLogo;
+use command_dialog::{CommandDraft, command_dialog};
 use command_store::CommandStore;
 use customize::{
     CommandGate, CustomizeState, GateError, PartMenu, QuickUndo, Spots, Zone, customize_bar,
@@ -53,6 +57,9 @@ use layout_switcher::{
     title_switcher,
 };
 use network_switch::{network_settings, network_wanted, wanted_data};
+use own_commands::{
+    ReadyCommand, command_labels_width, commands_settings, delete_dialog, run_dialog,
+};
 use performance_page::{DeviceMenu, device_menu, performance_view};
 use process_parts::{render_menu, render_toolbar, shortcut_view, view_after_layout_change};
 use process_table::{
@@ -72,9 +79,17 @@ use tm_core::{
     ProcessSnapshot, ProcessTarget, SavedSort, ServiceAction, ServiceSnapshot, Side, Snapshot,
     SystemSnapshot, TabBar, TaskManagerIntegration, build_process_groups, end_task_prompt,
     filter_processes, format_bytes, format_disk_rate, format_gpu_percent, format_network_rate,
-    format_percent, format_percent_header, process_tree,
+    format_percent, format_percent_header, own_command_id, process_tree,
 };
 use toolbar::icons_only;
+
+/// Developer builds have a name of their own, so they run next to an installed
+/// Oxet and never move its window.
+pub const WINDOW_TITLE: &str = if cfg!(debug_assertions) {
+    "Oxet Task Manager (developer build)"
+} else {
+    "Oxet Task Manager"
+};
 
 trait RestrictUniformListScroll {
     fn restrict_scroll_to_axis(self) -> Self;
@@ -1035,6 +1050,14 @@ enum ModalState {
     ConfirmReset {
         all: bool,
     },
+    /// Adding or changing one of the person's own commands.
+    Command(Box<CommandDraft>),
+    /// One of them is about to run.
+    RunOwn(Box<ReadyCommand>),
+    DeleteCommand {
+        id: String,
+        name: String,
+    },
 }
 
 struct SpikeApp {
@@ -1101,7 +1124,6 @@ struct SpikeApp {
     services_selected: Option<String>,
     layouts: LayoutSet,
     layout_store: LayoutStore,
-    #[allow(dead_code)]
     own_commands: CommandStore,
     switcher: SwitcherPosition,
     /// The last save failed and the user has been told.
@@ -2226,6 +2248,28 @@ impl SpikeApp {
                 cx.notify();
                 return;
             }
+            ModalState::Command(_) => {
+                self.handle_draft_key(event, cx);
+                return;
+            }
+            ModalState::RunOwn(_) => {
+                if key == "escape" {
+                    self.modal = ModalState::None;
+                } else if key == "enter" {
+                    self.run_confirmed(cx);
+                }
+                cx.notify();
+                return;
+            }
+            ModalState::DeleteCommand { id, name } => {
+                if key == "escape" {
+                    self.modal = ModalState::None;
+                } else if key == "enter" {
+                    self.delete_command(&id, &name, cx);
+                }
+                cx.notify();
+                return;
+            }
             ModalState::ConfirmReset { all } => {
                 if key == "escape" {
                     self.modal = ModalState::None;
@@ -2470,7 +2514,19 @@ impl Render for SpikeApp {
         self.bar_shape = shape;
         let page_width = shape.page_width(window_width);
         let compact = shape.small_page(window_width);
-        self.icon_toolbar = icons_only(page_width, self.switcher == SwitcherPosition::Title);
+        let content = &self.layouts.active().content;
+        let toolbar = match self.view {
+            View::Details => content.visible(Area::DetailsToolbar),
+            _ => content.visible(Area::Toolbar),
+        };
+        let own = toolbar
+            .iter()
+            .filter(|part| own_command_id(part.id).is_some())
+            .map(|part| part.label);
+        self.icon_toolbar = icons_only(
+            page_width - command_labels_width(own),
+            self.switcher == SwitcherPosition::Title,
+        );
         self.spots.borrow_mut().clear();
         let available = (page_width - 32.0).max(320.0);
         let chip_room = self.add_chip_room(Zone::Area(Area::Columns));
@@ -2793,6 +2849,19 @@ impl Render for SpikeApp {
             .children(customize_popups(self, viewport, cx));
 
         match modal_state {
+            ModalState::Command(draft) => {
+                let card = command_dialog(&draft, cx);
+                // A stray click must not throw away what was typed.
+                root = root.children(modal_layer(card, false, cx));
+            }
+            ModalState::RunOwn(ready) => {
+                let card = run_dialog(&ready, cx);
+                root = root.children(modal_layer(card, true, cx));
+            }
+            ModalState::DeleteCommand { id, name } => {
+                let card = delete_dialog(&id, &name, cx);
+                root = root.children(modal_layer(card, true, cx));
+            }
             ModalState::ConfirmReset { all } => {
                 let backdrop = div()
                     .id("tm-reset-backdrop")
@@ -3450,6 +3519,31 @@ impl Render for SpikeApp {
     }
 }
 
+/// Darkens the page and centers a dialog on it.
+fn modal_layer(
+    card: AnyElement,
+    click_closes: bool,
+    cx: &mut Context<SpikeApp>,
+) -> [AnyElement; 2] {
+    let cover = || div().absolute().top_0().left_0().size_full();
+    let backdrop = cover()
+        .id("modal-backdrop")
+        .occlude()
+        .bg(rgb(0x000000))
+        .opacity(0.55)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                if click_closes {
+                    this.modal = ModalState::None;
+                    cx.notify();
+                }
+            }),
+        );
+    let center = cover().flex().items_center().justify_center().child(card);
+    [backdrop.into_any_element(), center.into_any_element()]
+}
+
 fn flat_button(
     id: &'static str,
     label: &'static str,
@@ -3921,6 +4015,10 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
         .child(settings_section(
             "Hidden parts",
             hidden_parts_settings(app, cx),
+        ))
+        .child(settings_section(
+            "Your commands",
+            commands_settings(app, cx),
         ))
         .child(settings_section(
             "Integration",
@@ -4485,7 +4583,7 @@ fn current_window_rect(maximized: bool) -> Option<SavedWindow> {
     };
     use windows::core::PCWSTR;
 
-    let title = wide_string("Oxet Task Manager");
+    let title = wide_string(WINDOW_TITLE);
     unsafe {
         let hwnd = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())).ok()?;
         if hwnd.0.is_null() {
@@ -4520,7 +4618,7 @@ fn restore_window_placement(saved: SavedWindow) {
     };
     use windows::core::PCWSTR;
 
-    let title = wide_string("Oxet Task Manager");
+    let title = wide_string(WINDOW_TITLE);
     let mut shown = false;
     for _ in 0..60 {
         std::thread::sleep(Duration::from_millis(50));
@@ -4574,7 +4672,7 @@ fn restore_window_placement(saved: SavedWindow) {
     };
     use windows::core::PCWSTR;
 
-    let title: Vec<u16> = "Oxet Task Manager"
+    let title: Vec<u16> = WINDOW_TITLE
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -4671,7 +4769,7 @@ pub fn run(
                 WindowOptions {
                     window_bounds: Some(window_bounds),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("Oxet Task Manager".into()),
+                        title: Some(WINDOW_TITLE.into()),
                         ..Default::default()
                     }),
                     window_min_size: Some(size(px(840.0), px(580.0))),

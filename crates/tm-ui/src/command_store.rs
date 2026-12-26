@@ -1,9 +1,6 @@
 //! The person's own commands, in one file for the whole app. A layout only
 //! says where a command is shown, so sharing a layout never shares a command.
 
-// The dialog that uses the rest comes next.
-#![allow(dead_code)]
-
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io;
 use std::path::{Path, PathBuf};

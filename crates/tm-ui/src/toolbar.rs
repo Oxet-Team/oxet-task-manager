@@ -5,9 +5,10 @@ use gpui::{
     AnyElement, App, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     ParentElement, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use tm_core::Area;
+use tm_core::{Area, own_command_id};
 
 use crate::customize::{Flow, Zone, add_chip, editable, with_part_menu, with_zone_menu};
+use crate::own_commands::COMMAND_ICON;
 use crate::process_table::text_tooltip;
 use crate::theme::rgb;
 use crate::{MUTED, SpikeApp, TEXT, flat_action_button, flat_button, toolbar_button};
@@ -41,6 +42,7 @@ pub(crate) fn part_icon(area: Area, id: &str) -> Option<&'static str> {
         (Area::PerformanceToolbar, "tab_view") => "\u{E9D2}",
         (Area::PerformanceToolbar, "view_all") => "\u{E80A}",
         (Area::PerformanceToolbar, "all_adapters") => "\u{E839}",
+        (_, id) if own_command_id(id).is_some() => COMMAND_ICON,
         _ => return None,
     })
 }

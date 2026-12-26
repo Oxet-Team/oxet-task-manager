@@ -12,6 +12,7 @@ use tm_core::{
 
 use crate::customize::{Zone, header_add_chip};
 use crate::data_table::{HEADER_HEIGHT, page_columns, page_header, page_toolbar, table_card};
+use crate::own_commands::command_button;
 use crate::process_table::{heat_hex, metric_cell};
 use crate::search_box::SearchField;
 use crate::theme::rgb;
@@ -97,7 +98,10 @@ pub(crate) fn details_view(
         app,
         "Details",
         SearchField::Details,
-        |_, _, _| {
+        |app, id, cx| {
+            if let Some(button) = command_button(app, id, cx) {
+                return button;
+            }
             div()
                 .text_xs()
                 .text_color(rgb(DIM))

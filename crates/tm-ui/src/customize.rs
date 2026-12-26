@@ -14,9 +14,9 @@ use gpui::{
 use std::cell::RefCell;
 use std::rc::Rc;
 use tm_core::{
-    AppCommand, Area, DeviceKind, DeviceRef, EditHistory, GraphSize, LayoutContent, LayoutError,
-    LayoutSet, ListSide, Page, PartSpec, PerformanceSetup, Scope, Side, TabBar, TabStyle, catalog,
-    own_parts, part,
+    AppCommand, Area, COMMAND_AREAS, DeviceKind, DeviceRef, EditHistory, GraphSize, LayoutContent,
+    LayoutError, LayoutSet, ListSide, Page, PartSpec, PerformanceSetup, Scope, Side, TabBar,
+    TabStyle, catalog, own_command_id, own_parts, part,
 };
 
 use crate::reveal::{RevealRequest, reveal_marker};
@@ -253,6 +253,8 @@ enum Addable {
     Device(DeviceRef, String),
     /// Every device of a kind that was hidden as a whole.
     Kind(DeviceKind),
+    /// Opens the dialog for one of the person's own.
+    NewCommand(Area),
 }
 
 impl Addable {
@@ -261,6 +263,15 @@ impl Addable {
             Self::Part(part) => part.label.to_string(),
             Self::Device(_, title) => title.clone(),
             Self::Kind(kind) => format!("All {}", kind.plural()),
+            Self::NewCommand(_) => "New command…".to_string(),
+        }
+    }
+
+    fn about(&self) -> String {
+        match self {
+            Self::Part(part) => part.about.to_string(),
+            Self::Device(..) | Self::Kind(_) => self.label(),
+            Self::NewCommand(_) => "Add a program of your own.".to_string(),
         }
     }
 }
@@ -283,6 +294,11 @@ fn addable_parts(
                 .filter(|part| !content.shows_for(area, part.id, &place.scope))
                 .filter(|part| area != Area::Bar || place.shape.has_room_for(part.id))
                 .map(Addable::Part)
+                .chain(
+                    COMMAND_AREAS
+                        .contains(&area)
+                        .then_some(Addable::NewCommand(area)),
+                )
                 .collect::<Vec<_>>();
             (title, parts)
         })
@@ -1221,7 +1237,12 @@ impl SpikeApp {
                     self.select_resource(device.item.key, cx);
                 }
             }
-            Some(Focus::Part(..)) | None => {}
+            Some(Focus::Part(_, id)) => {
+                if let Some(command) = own_command_id(id) {
+                    self.edit_command(command, cx);
+                }
+            }
+            None => {}
         }
     }
 
@@ -1244,12 +1265,30 @@ impl SpikeApp {
         });
     }
 
+    /// Show a part that was just made.
+    pub(crate) fn add_part(
+        &mut self,
+        part: &'static PartSpec,
+        index: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.add(Addable::Part(part), index, cx);
+    }
+
     /// Add something at a position of its zone, or at the end. An undo step
     /// while customizing, and a notice with Undo otherwise.
     fn add(&mut self, chosen: Addable, index: Option<usize>, cx: &mut Context<Self>) {
         let scope = self.place().scope;
         let present = self.present_refs();
         self.close_popups();
+        if let Addable::NewCommand(area) = chosen {
+            if let Some(state) = &mut self.customize {
+                state.add = None;
+                state.add_row = None;
+            }
+            self.new_command(Some((area, index)), cx);
+            return;
+        }
         let change = |layouts: &mut LayoutSet| {
             put(layouts, &chosen, &scope, index, &present);
             Ok(())
@@ -1267,7 +1306,7 @@ impl SpikeApp {
                 .iter()
                 .position(|shown| shown.reference.id == device.id)
                 .map(Focus::Device),
-            Addable::Kind(_) => None,
+            Addable::Kind(_) | Addable::NewCommand(_) => None,
         };
         if let Some(state) = &mut self.customize {
             state.add = None;
@@ -1300,6 +1339,7 @@ fn put(
             }
         }
         Addable::Kind(kind) => layouts.show_kind(*kind),
+        Addable::NewCommand(_) => {}
     }
 }
 
@@ -1952,6 +1992,29 @@ fn part_menu(
                 )
                 .child(format!("Hide {label}"))
         });
+    let command = clicked.and_then(|(_, id)| own_command_id(id));
+    let edit = command.map(|id| {
+        popup_row("part-menu-edit-command")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.close_popups();
+                    this.edit_command(id, cx);
+                }),
+            )
+            .child("Edit command…")
+    });
+    let delete = command.map(|id| {
+        popup_row("part-menu-delete-command")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, _, cx| {
+                    this.close_popups();
+                    this.ask_to_delete_command(id, cx);
+                }),
+            )
+            .child("Delete command…")
+    });
     let position = (zone == Zone::Area(Area::Tabs)).then(|| {
         popup_row("part-menu-position")
             .on_mouse_down(
@@ -1966,8 +2029,10 @@ fn part_menu(
             .child("Tabs position…")
     });
     let customize = (!customizing).then(|| customize_row(cx));
-    let rows = [hide.is_some(), position.is_some(), customize.is_some()]
+    let rows = [&hide, &edit, &delete, &position]
         .into_iter()
+        .map(Option::is_some)
+        .chain([customize.is_some()])
         .filter(|shown| *shown)
         .count();
     let own = rows as f32 * 30.0 + 10.0;
@@ -1976,6 +2041,8 @@ fn part_menu(
     let content = div()
         .id("part-menu")
         .children(hide)
+        .children(edit)
+        .children(delete)
         .children(list)
         .children(position)
         .children(customize);
@@ -2079,10 +2146,7 @@ fn add_list(
                 0x2b2b2b
             };
             let label = choice.label();
-            let about = match &choice {
-                Addable::Part(spec) => spec.about.to_string(),
-                Addable::Device(..) | Addable::Kind(_) => label.clone(),
-            };
+            let about = choice.about();
             list = list.child(
                 popup_row(("add-row", row))
                     .relative()
@@ -2381,8 +2445,8 @@ mod tests {
             let place = place(Page::Processes);
             addable_parts(&set.active().content, &place, Zone::Area(area))
         };
-        // Simple hides no menu items.
-        assert!(offered(Area::Menu).is_empty());
+        // Simple hides no menu items, but a command can always be added.
+        assert_eq!(offered(Area::Menu)[0].1, [Addable::NewCommand(Area::Menu)]);
         let columns = offered(Area::Columns);
         assert_eq!(columns[0].0, "Columns");
         assert!(columns[0].1.iter().all(|choice| choice.label() != "CPU"));
@@ -2600,12 +2664,13 @@ mod tests {
                 .flat_map(|(_, parts)| parts)
                 .map(|choice| match choice {
                     Addable::Part(part) => part.id,
+                    Addable::NewCommand(_) => "new command",
                     other => panic!("{other:?}"),
                 })
                 .collect()
         };
         assert_eq!(listed(Page::Details, Area::DetailsColumns), ["path"]);
-        assert!(listed(Page::Details, Area::DetailsToolbar).is_empty());
+        assert_eq!(listed(Page::Details, Area::DetailsToolbar), ["new command"]);
         assert_eq!(listed(Page::Services, Area::ServicesToolbar), ["stop"]);
         assert_eq!(listed(Page::Services, Area::Tabs), ["services", "logo"]);
         // Areas of another page are not on screen.

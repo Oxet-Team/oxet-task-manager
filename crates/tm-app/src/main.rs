@@ -165,17 +165,19 @@ fn acquire_single_instance() -> bool {
     };
     use windows::core::PCWSTR;
 
-    let name: Vec<u16> = "Local\\OxetTaskManagerSingleInstance"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let name = if cfg!(debug_assertions) {
+        "Local\\OxetTaskManagerDeveloperInstance"
+    } else {
+        "Local\\OxetTaskManagerSingleInstance"
+    };
+    let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: `name` is a NUL-terminated wide string for the duration of the call.
     let Ok(mutex) = (unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }) else {
         return true;
     };
     // SAFETY: `GetLastError` reads the calling thread's last error code.
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        let title: Vec<u16> = "Oxet Task Manager"
+        let title: Vec<u16> = tm_ui::WINDOW_TITLE
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
