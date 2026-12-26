@@ -12,6 +12,9 @@ description = "Per-process network byte counts for Oxet, and the service that pr
 name = "oxet-network-helper"
 path = "src/main.rs"
 
+[build-dependencies]
+embed-resource = "2"
+
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Win32_Foundation",

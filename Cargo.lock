@@ -4665,7 +4665,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tm-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "env_logger",
  "flume",
@@ -4679,11 +4679,11 @@ dependencies = [
 
 [[package]]
 name = "tm-core"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "tm-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flume",
  "log",
@@ -4695,14 +4695,15 @@ dependencies = [
 
 [[package]]
 name = "tm-net"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
+ "embed-resource 2.5.2",
  "windows 0.62.2",
 ]
 
 [[package]]
 name = "tm-ui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "embed-resource 2.5.2",
  "flume",
@@ -4719,7 +4720,7 @@ dependencies = [
 
 [[package]]
 name = "tm-win"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "thiserror",
  "tm-core",
