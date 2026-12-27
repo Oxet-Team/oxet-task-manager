@@ -1,12 +1,15 @@
 //! Processes toolbar and context menu, drawn from the active layout, plus the
 //! rules for tabs a layout hides.
 
-use gpui::{AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Styled, div, px};
+use gpui::{
+    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled, div,
+    px,
+};
 use tm_core::{
     AppCommand, Area, CommandTarget, LayoutContent, ProcessTarget, own_command_id, part,
 };
 
-use crate::customize::customize_row;
+use crate::customize::{customize_row, popup_row};
 use crate::layout_switcher::{page_title, title_switcher};
 use crate::network_switch::NetworkSwitch;
 use crate::own_commands::command_button;
@@ -16,7 +19,7 @@ use crate::toolbar::{
     ButtonLook, ToolButton, editable_toolbar, part_icon, tool_button, toolbar_row,
 };
 use crate::{
-    MenuSource, MenuState, ModalState, SpikeApp, TEXT, View, menu_item, menu_item_disabled,
+    DIM, MenuSource, MenuState, ModalState, SpikeApp, TEXT, View, menu_item, menu_item_disabled,
 };
 
 const MENU_WIDTH: f32 = 230.0;
@@ -110,6 +113,7 @@ fn menu_group(id: &str) -> u8 {
         "expand" => 0,
         "end" | "end_tree" | "efficiency" => 1,
         id if own_command_id(id).is_some() => 3,
+        "group_by" => 4,
         _ => 2,
     }
 }
@@ -402,6 +406,20 @@ fn menu_part(id: &'static str, menu: &MenuState, cx: &mut Context<SpikeApp>) -> 
             )
             .into_any_element()
         }
+        "group_by" => {
+            let at = gpui::point(menu.x, menu.y);
+            popup_row("tm-menu-group-by")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_group_menu(at, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .child("Group by")
+                .child(div().text_color(rgb(DIM)).child("›"))
+                .into_any_element()
+        }
         "copy_details" => {
             let details = menu.details.clone();
             menu_item(
@@ -499,7 +517,9 @@ mod tests {
                 "details",
                 "open_in_details",
                 "open_location",
-                "copy_details"
+                "copy_details",
+                "|",
+                "group_by"
             ]
         );
         assert_eq!(shape(&menu_rows(&["end"], |_| true)), ["end"]);

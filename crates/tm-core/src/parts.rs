@@ -246,7 +246,7 @@ pub struct PartSpec {
 }
 
 /// Increase this when adding parts, and use the new value as their `since`.
-pub const CATALOG_REVISION: u32 = 2;
+pub const CATALOG_REVISION: u32 = 3;
 
 const FULL: &[BuiltIn] = &[BuiltIn::Full];
 const FULL_GAMING: &[BuiltIn] = &[BuiltIn::Full, BuiltIn::Gaming];
@@ -542,6 +542,15 @@ static CATALOG: &[PartSpec] = &[
         "copy_details",
         "Copy details",
         "Copies everything known about the process.",
+        EVERY,
+        DataNeeds::NONE,
+    ),
+    spec(
+        3,
+        Area::Menu,
+        "group_by",
+        "Group by",
+        "Chooses the headings: type, name, publisher, what started what, or none.",
         EVERY,
         DataNeeds::NONE,
     ),

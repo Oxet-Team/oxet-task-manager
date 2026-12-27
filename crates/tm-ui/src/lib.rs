@@ -15,6 +15,7 @@ mod network_switch;
 mod outside;
 mod own_commands;
 mod performance_page;
+mod process_groups;
 mod process_parts;
 mod process_table;
 mod reveal;
@@ -31,7 +32,7 @@ mod theme;
 mod toolbar;
 mod watch;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::mem::size_of;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -44,7 +45,7 @@ use command_dialog::{CommandDraft, command_dialog};
 use command_store::CommandStore;
 use customize::{
     CommandGate, CustomizeState, GateError, PartMenu, QuickUndo, Spots, Zone, customize_bar,
-    customize_popups, header_add_chip, with_zone_menu,
+    customize_popups, header_add_chip,
 };
 use data_table::{table_scroll, table_width};
 use details_page::details_view;
@@ -72,9 +73,10 @@ use own_commands::{
     ReadyCommand, command_labels_width, commands_settings, delete_dialog, run_dialog,
 };
 use performance_page::{DeviceMenu, device_menu, performance_view};
+use process_groups::{GroupMenu, group_menu, render_heading};
 use process_parts::{render_menu, render_toolbar, shortcut_view, view_after_layout_change};
 use process_table::{
-    CellContext, ResizeDrag, column_widths, lead_column, process_sort, render_cell, render_header,
+    CellContext, ResizeDrag, column_widths, lead_column, render_cell, render_header,
 };
 use reveal::{PartScrolls, RevealRequest};
 use scroll_bar::{ScrollBarMode, scroll_area, set_scroll_bar_mode};
@@ -88,12 +90,11 @@ use tab_bar::{BarShape, bar_menu, render_tab_bar};
 use theme::{rgb, rgba, set_light_theme};
 use tm_core::{
     ActionResult, AppCommand, Approval, Area, DataNeeds, DiskDeviceSnapshot, EndPrompt,
-    GpuDeviceSnapshot, Layout, LayoutSet, NetworkAccess, NetworkDeviceSnapshot, Page,
-    ProcessCategory, ProcessKey, ProcessSnapshot, ProcessTarget, SavedSort, ServiceAction,
-    ServiceSnapshot, Side, Snapshot, SystemSnapshot, TabBar, TaskManagerIntegration,
-    build_process_groups, end_task_prompt, filter_processes, format_bytes, format_disk_rate,
-    format_gpu_percent, format_network_rate, format_percent, format_percent_header, own_command_id,
-    process_tree,
+    GpuDeviceSnapshot, GroupBy, Layout, LayoutSet, NetworkAccess, NetworkDeviceSnapshot, Page,
+    ProcessKey, ProcessSnapshot, ProcessTarget, SavedSort, ServiceAction, ServiceSnapshot, Side,
+    Snapshot, SystemSnapshot, TabBar, TaskManagerIntegration, end_task_prompt, format_bytes,
+    format_disk_rate, format_gpu_percent, format_network_rate, format_percent,
+    format_percent_header, own_command_id, process_tree,
 };
 use toolbar::icons_only;
 
@@ -788,6 +789,9 @@ struct FlatProcess {
     group_root: ProcessKey,
     group_size: usize,
     is_root: bool,
+    /// Rows above this one that it belongs to.
+    depth: usize,
+    parent: Option<ProcessKey>,
     has_children: bool,
     expanded: bool,
     targets: Vec<ProcessTarget>,
@@ -797,7 +801,11 @@ struct FlatProcess {
 #[derive(Clone)]
 #[allow(clippy::large_enum_variant)]
 enum RowKind {
-    Section(String),
+    Section {
+        id: String,
+        title: String,
+        open: bool,
+    },
     Process(FlatProcess),
 }
 
@@ -809,14 +817,26 @@ struct FlatRow {
 impl FlatRow {
     fn process_key(&self) -> Option<ProcessKey> {
         match &self.kind {
-            RowKind::Section(_) => None,
+            RowKind::Section { .. } => None,
             RowKind::Process(p) => Some(p.process.key),
+        }
+    }
+
+    fn is(&self, key: ProcessKey) -> bool {
+        self.process_key() == Some(key)
+    }
+
+    /// ID of a heading.
+    fn heading(&self) -> Option<&str> {
+        match &self.kind {
+            RowKind::Section { id, .. } => Some(id),
+            RowKind::Process(_) => None,
         }
     }
 
     fn process(&self) -> Option<&FlatProcess> {
         match &self.kind {
-            RowKind::Section(_) => None,
+            RowKind::Section { .. } => None,
             RowKind::Process(p) => Some(p),
         }
     }
@@ -881,6 +901,10 @@ struct UiPrefs {
     layout_order: Vec<String>,
     #[serde(default = "default_switcher")]
     switcher: String,
+    /// Closed headings in Processes, by layout. Not in the layout itself,
+    /// which people share: a heading can be a publisher on this PC.
+    #[serde(default)]
+    closed_headings: BTreeMap<String, BTreeSet<String>>,
 }
 
 fn default_active_layout() -> String {
@@ -944,6 +968,7 @@ impl Default for UiPrefs {
             active_layout: default_active_layout(),
             layout_order: Vec::new(),
             switcher: default_switcher(),
+            closed_headings: BTreeMap::new(),
         }
     }
 }
@@ -1094,8 +1119,14 @@ struct SpikeApp {
     snapshot: Option<Snapshot>,
     processes: Vec<ProcessSnapshot>,
     rows: Vec<FlatRow>,
+    /// Groups that are open.
     expanded: HashSet<ProcessKey>,
+    /// Processes in the tree with what they started hidden.
+    closed_branches: HashSet<ProcessKey>,
     selected: Option<ProcessKey>,
+    /// A heading instead of a process.
+    selected_heading: Option<String>,
+    group_menu: Option<GroupMenu>,
     commands: CommandGate,
     menu: Option<MenuState>,
     modal: ModalState,
@@ -1369,7 +1400,10 @@ impl SpikeApp {
             processes: Vec::new(),
             rows: Vec::new(),
             expanded: HashSet::new(),
+            closed_branches: HashSet::new(),
             selected: None,
+            selected_heading: None,
+            group_menu: None,
             commands: CommandGate::new(commands),
             menu: None,
             modal: ModalState::None,
@@ -1496,6 +1530,10 @@ impl SpikeApp {
             .map(|layout| layout.id.clone())
             .collect();
         preferences.switcher = self.switcher.pref_value().to_string();
+        let kept = &preferences.layout_order;
+        preferences
+            .closed_headings
+            .retain(|layout, closed| !closed.is_empty() && kept.contains(layout));
         preferences
     }
 
@@ -1656,100 +1694,6 @@ impl SpikeApp {
         self.describe_devices();
     }
 
-    fn rebuild_rows(&mut self) {
-        let searching = !self.query.trim().is_empty();
-        let matching: HashSet<ProcessKey> = filter_processes(&self.processes, &self.query)
-            .iter()
-            .map(|process| process.key)
-            .collect();
-        let groups = build_process_groups(
-            &self.processes,
-            process_sort(&self.layouts.active().content),
-        );
-        let mut rows = Vec::new();
-        for category in ProcessCategory::ALL {
-            let mut category_rows = Vec::new();
-            let mut group_count = 0usize;
-            for group in groups.iter().filter(|g| g.category == category) {
-                if searching
-                    && !group
-                        .members
-                        .iter()
-                        .any(|member| matching.contains(&member.key))
-                {
-                    continue;
-                }
-                group_count += 1;
-                let has_children = group.members.len() > 1;
-                let expanded = has_children && (searching || self.expanded.contains(&group.root));
-                let targets: Vec<ProcessTarget> = group
-                    .members
-                    .iter()
-                    .map(|member| ProcessTarget {
-                        key: member.key,
-                        name: member.name.clone(),
-                        efficiency_mode: member.efficiency_mode,
-                    })
-                    .collect();
-                let icon = self.resolve_icon(group.aggregate.executable_path.as_deref());
-                category_rows.push(FlatRow {
-                    kind: RowKind::Process(FlatProcess {
-                        process: group.aggregate.clone(),
-                        group_root: group.root,
-                        group_size: group.members.len(),
-                        is_root: true,
-                        has_children,
-                        expanded,
-                        targets,
-                        icon,
-                    }),
-                });
-                if expanded {
-                    for child in group.members.iter().skip(1) {
-                        let child_icon = self.resolve_icon(child.executable_path.as_deref());
-                        category_rows.push(FlatRow {
-                            kind: RowKind::Process(FlatProcess {
-                                process: child.clone(),
-                                group_root: group.root,
-                                group_size: group.members.len(),
-                                is_root: false,
-                                has_children: false,
-                                expanded: false,
-                                targets: vec![ProcessTarget {
-                                    key: child.key,
-                                    name: child.name.clone(),
-                                    efficiency_mode: child.efficiency_mode,
-                                }],
-                                icon: child_icon,
-                            }),
-                        });
-                    }
-                }
-            }
-            if group_count > 0 {
-                rows.push(FlatRow {
-                    kind: RowKind::Section(format!("{} ({group_count})", category.title())),
-                });
-                rows.extend(category_rows);
-            }
-        }
-        self.rows = rows;
-        if let Some(selected) = self.selected
-            && !self
-                .rows
-                .iter()
-                .any(|row| row.process_key() == Some(selected))
-        {
-            self.selected = None;
-        }
-        if let Some(menu) = &self.menu {
-            let key = self.selected.unwrap_or(menu.group_root);
-            if !self.rows.iter().any(|row| row.process_key() == Some(key)) {
-                self.menu = None;
-            }
-        }
-    }
-
     fn tree_targets_for(&self, data: &FlatProcess) -> Vec<ProcessTarget> {
         let Some(snapshot) = &self.snapshot else {
             return data.targets.clone();
@@ -1816,6 +1760,7 @@ impl SpikeApp {
 
     fn reset_layout(&mut self, cx: &mut Context<Self>) {
         self.layouts.reset_active();
+        self.open_all_headings();
         self.after_layout_change();
         self.persist_preferences(cx);
         self.show_notice(true, "Layout reset.", cx);
@@ -1847,14 +1792,6 @@ impl SpikeApp {
         cx.notify();
     }
 
-    fn toggle_group(&mut self, root: ProcessKey, cx: &mut Context<Self>) {
-        if !self.expanded.remove(&root) {
-            self.expanded.insert(root);
-        }
-        self.rebuild_rows();
-        cx.notify();
-    }
-
     fn send_command(&mut self, command: AppCommand, cx: &mut Context<Self>) {
         match self.commands.send(command) {
             Ok(()) => {}
@@ -1880,8 +1817,7 @@ impl SpikeApp {
             return;
         };
         let Some(data) = row.process() else { return };
-        self.selected = Some(key);
-        self.query_focused = false;
+        self.select_process(key);
         self.modal = ModalState::None;
         let details = process_details(&data.process, self.collected());
         let tree_targets = self.tree_targets_for(data);
@@ -1890,8 +1826,8 @@ impl SpikeApp {
             x,
             y,
             group_root: data.group_root,
-            has_children: data.group_size > 1,
-            expanded: self.expanded.contains(&data.group_root),
+            has_children: data.has_children || data.group_size > 1,
+            expanded: self.is_open(data.group_root),
             targets: data.targets.clone(),
             tree_targets,
             process: data.process.clone(),
@@ -1986,62 +1922,6 @@ impl SpikeApp {
         let details = process_details(&data.process, self.collected());
         cx.write_to_clipboard(ClipboardItem::new_string(details));
         self.show_notice(true, "Process details copied to the clipboard.", cx);
-    }
-
-    fn select_process_row(
-        &mut self,
-        offset: isize,
-        absolute: Option<usize>,
-        cx: &mut Context<Self>,
-    ) {
-        let indices: Vec<usize> = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| matches!(row.kind, RowKind::Process(_)))
-            .map(|(index, _)| index)
-            .collect();
-        if indices.is_empty() {
-            return;
-        }
-        let current = self.selected.and_then(|key| {
-            indices
-                .iter()
-                .position(|&index| self.rows[index].process_key() == Some(key))
-        });
-        let next = match absolute {
-            Some(0) => 0,
-            Some(_) => indices.len() - 1,
-            None => match current {
-                Some(position) => {
-                    (position as isize + offset).clamp(0, indices.len() as isize - 1) as usize
-                }
-                None => {
-                    if offset >= 0 {
-                        0
-                    } else {
-                        indices.len() - 1
-                    }
-                }
-            },
-        };
-        let index = indices[next];
-        if let Some(key) = self.rows[index].process_key() {
-            self.selected = Some(key);
-            self.query_focused = false;
-            self.list_scroll
-                .scroll_to_item(index, ScrollStrategy::Nearest);
-            cx.notify();
-        }
-    }
-
-    fn toggle_selected_group(&mut self, cx: &mut Context<Self>) {
-        let Some(data) = self.selected_row() else {
-            return;
-        };
-        if data.is_root && data.has_children {
-            self.toggle_group(data.group_root, cx);
-        }
     }
 
     fn filtered_details(&self) -> Vec<ProcessSnapshot> {
@@ -2429,6 +2309,10 @@ impl SpikeApp {
             self.handle_customize_key(event, cx);
             return;
         }
+        if self.group_menu.is_some() {
+            self.handle_group_menu_key(key, cx);
+            return;
+        }
         if self.part_menu.is_some() || self.bar_menu.is_some() || self.device_menu.is_some() {
             if key == "escape" {
                 self.part_menu = None;
@@ -2602,6 +2486,8 @@ impl SpikeApp {
                 }
             }
             "enter" => self.toggle_selected_group(cx),
+            "right" => self.step_row(true, cx),
+            "left" => self.step_row(false, cx),
             "escape" => {
                 if !self.query.is_empty() {
                     self.query.clear();
@@ -2681,6 +2567,7 @@ impl Render for SpikeApp {
         let collected = self.collected();
 
         let entity = cx.entity();
+        let tree = self.group_by() == GroupBy::StartedBy;
         let row_count = self.rows.len();
         let total_memory = self
             .snapshot
@@ -2729,27 +2616,15 @@ impl Render for SpikeApp {
                                     continue;
                                 };
                                 match row.kind {
-                                    RowKind::Section(title) => {
-                                        let heading = div()
-                                            .id(("sec", index))
-                                            .flex()
-                                            .items_center()
-                                            .w_full()
-                                            .h(px(32.0))
-                                            .px_3()
-                                            .bg(rgb(TABLE_BG))
-                                            .text_color(rgb(TEXT))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .child(title);
-                                        let zone = Zone::Area(Area::Columns);
-                                        items.push(
-                                            with_zone_menu(heading, zone, cx).into_any_element(),
-                                        );
+                                    RowKind::Section { id, title, open } => {
+                                        items
+                                            .push(render_heading(this, index, id, title, open, cx));
                                     }
                                     RowKind::Process(data) => {
                                         let key = data.process.key;
                                         let group_root = data.group_root;
-                                        let is_group = data.is_root && data.has_children;
+                                        // In a tree only the arrow opens and closes.
+                                        let is_group = data.has_children && !tree;
                                         let selected = this.selected == Some(key);
                                         let left_entity = entity.clone();
                                         let right_entity = entity.clone();
@@ -2766,13 +2641,9 @@ impl Render for SpikeApp {
                                                     if this.customizing() {
                                                         return;
                                                     }
-                                                    this.selected = Some(key);
-                                                    this.query_focused = false;
+                                                    this.select_process(key);
                                                     if is_group {
-                                                        if !this.expanded.remove(&group_root) {
-                                                            this.expanded.insert(group_root);
-                                                        }
-                                                        this.rebuild_rows();
+                                                        this.toggle_group(group_root, cx);
                                                     }
                                                     cx.notify();
                                                 });
@@ -2805,6 +2676,7 @@ impl Render for SpikeApp {
                                             total_ram: total_memory,
                                             lead,
                                             selected,
+                                            tree: tree.then(|| entity.clone()),
                                         };
                                         for &(id, width) in &widths {
                                             row =
@@ -3012,6 +2884,7 @@ impl Render for SpikeApp {
             .children(render_switcher_menu(self, viewport, cx))
             .children(bar_menu(self, viewport, cx))
             .children(device_menu(self, viewport, cx))
+            .children(group_menu(self, viewport, cx))
             .children(customize_popups(self, viewport, cx));
 
         match modal_state {
@@ -5037,6 +4910,7 @@ mod tests {
         assert!(preferences.layout_order.is_empty());
         assert_eq!(preferences.switcher, "sidebar");
         assert_eq!(preferences.widths[4], 140.0);
+        assert!(preferences.closed_headings.is_empty());
     }
 
     #[test]

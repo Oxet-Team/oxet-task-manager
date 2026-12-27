@@ -612,6 +612,7 @@ impl SpikeApp {
         self.part_menu = None;
         self.bar_menu = None;
         self.device_menu = None;
+        self.group_menu = None;
         self.switcher_menu = None;
     }
 
@@ -940,7 +941,7 @@ impl SpikeApp {
         self.open_zone_menu(Zone::of(area), Some((area, id)), event.position, cx);
     }
 
-    fn open_zone_menu(
+    pub(crate) fn open_zone_menu(
         &mut self,
         zone: Zone,
         part: Option<(Area, &'static str)>,
@@ -985,6 +986,7 @@ impl SpikeApp {
         self.part_menu = None;
         self.bar_menu = None;
         self.device_menu = None;
+        self.group_menu = None;
         if had_menu {
             return;
         }
@@ -998,7 +1000,10 @@ impl SpikeApp {
     }
 
     pub(crate) fn popup_open(&self) -> bool {
-        self.part_menu.is_some() || self.bar_menu.is_some() || self.device_menu.is_some()
+        self.part_menu.is_some()
+            || self.bar_menu.is_some()
+            || self.device_menu.is_some()
+            || self.group_menu.is_some()
     }
 
     /// Every key press while customizing. Nothing here reaches the normal
@@ -1261,6 +1266,7 @@ impl SpikeApp {
     }
 
     fn reset_customized(&mut self, cx: &mut Context<Self>) {
+        self.open_all_headings();
         self.edit_layout(cx, |layouts| {
             layouts.reset_active();
             Ok(())

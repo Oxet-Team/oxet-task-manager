@@ -10,9 +10,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tm_core::{
-    Area, BuiltIn, CATALOG_REVISION, DeviceKind, DeviceRef, DeviceSetup, GraphSize, Layout,
-    LayoutContent, LayoutError, LayoutSet, ListSide, PerformanceSetup, SavedSort, Side, TabBar,
-    TabStyle, catalog, device_aliases, part,
+    Area, BuiltIn, CATALOG_REVISION, DeviceKind, DeviceRef, DeviceSetup, GraphSize, GroupBy,
+    Layout, LayoutContent, LayoutError, LayoutSet, ListSide, PerformanceSetup, SavedSort, Side,
+    TabBar, TabStyle, catalog, device_aliases, part,
 };
 
 use crate::format::{MAX_FILE, Mistake, check, layout_shape, merge, without_mark};
@@ -156,7 +156,10 @@ struct ContentFile {
     name_auto_grow: bool,
     sort_column: String,
     sort_descending: bool,
-    /// Everything added after v0.2. Missing in older files.
+    /// Missing in files from before v0.4.
+    #[serde(default)]
+    group_by: String,
+    /// The other pages. Missing in files from v0.2.
     #[serde(default)]
     pages: Option<PagesFile>,
 }
@@ -337,6 +340,7 @@ impl From<&LayoutContent> for ContentFile {
             name_auto_grow: content.name_auto_grow,
             sort_column: content.sort.column.clone(),
             sort_descending: content.sort.descending,
+            group_by: content.group_by.id().to_string(),
             pages: Some(PagesFile {
                 parts: content
                     .lists
@@ -375,6 +379,7 @@ impl ContentFile {
                 column: self.sort_column,
                 descending: self.sort_descending,
             },
+            group_by: GroupBy::from_id(&self.group_by).unwrap_or_default(),
             details_sort: SharedSettings::default().details_sort,
             tab_bar: TabBar::default(),
             performance: PerformanceSetup::default(),
@@ -1129,6 +1134,7 @@ mod tests {
         assert_eq!(content.parts(Area::Menu), ["end", "details"]);
         assert_eq!(content.width(Area::Columns, "publisher"), Some(230.0));
         assert_eq!(content.sort.column, "ram");
+        assert_eq!(content.group_by, GroupBy::Type);
         assert_eq!(content.details_sort, shared.details_sort);
         assert!(content.performance.view_all && content.performance.show_all_adapters);
         for part in catalog().iter().filter(|part| part.since == 2) {
@@ -1179,6 +1185,7 @@ mod tests {
         set.hide_in(&only, Area::Numbers(DeviceKind::Disk), "model")
             .unwrap();
         set.set_performance(|page| page.list_side = ListSide::Bottom);
+        set.set_group_by(GroupBy::StartedBy);
         set.move_part(Area::DetailsColumns, "path", 0);
         set.set_width(Area::DetailsColumns, "path", 400.0);
         set.set_width(Area::ServicesColumns, "name", 300.0);
@@ -1454,6 +1461,7 @@ mod tests {
         let (dir, mut store, mut set) = shared();
         set.hide(Area::Toolbar, "run").unwrap();
         set.set_width(Area::Columns, "cpu", 99.0);
+        set.set_group_by(GroupBy::Publisher);
         store.save(&set, true).unwrap();
         dir.write(
             "full.json",
@@ -1466,6 +1474,7 @@ mod tests {
         assert!(!full.content.shows(Area::Toolbar, "run"));
         assert_eq!(full.content.width(Area::Columns, "cpu"), Some(99.0));
         assert_eq!(full.content.sort.column, "name", "CPU is hidden now");
+        assert_eq!(full.content.group_by, GroupBy::Publisher);
     }
 
     #[test]
@@ -1494,6 +1503,10 @@ mod tests {
             (
                 r#"{ "content": { "pages": { "performance": { "hidden": ["disk:A"] } } } }"#,
                 "Keep at least one device.",
+            ),
+            (
+                r#"{ "content": { "group_by": "publishers" } }"#,
+                "Did you mean \"publisher\"?",
             ),
             (r#"{ "name": "Gaming" }"#, "already used"),
             (r#"{ "name": " " }"#, "Enter a name."),

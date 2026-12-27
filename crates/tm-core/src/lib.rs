@@ -12,6 +12,7 @@ mod outside;
 mod own_command;
 mod parts;
 mod query;
+mod section;
 mod tracker;
 mod tree;
 
@@ -44,5 +45,6 @@ pub use parts::{
     forget_own_part, own_command_id, own_part_id, own_parts, part, set_own_part,
 };
 pub use query::{ProcessSort, ProcessSortColumn, SortDirection, filter_processes, sort_processes};
+pub use section::{GroupBy, Section, sections};
 pub use tracker::RateTracker;
-pub use tree::{is_child_of, process_tree};
+pub use tree::{TreeRow, is_child_of, process_tree, tree_rows};

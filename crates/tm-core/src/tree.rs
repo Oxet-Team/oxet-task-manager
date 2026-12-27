@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::model::{ProcessKey, ProcessSnapshot};
+use crate::query::{ProcessSort, sort_processes};
 
 /// The idle process and the kernel. All of Windows runs below them.
 const KERNEL_PIDS: [u32; 2] = [0, 4];
@@ -59,6 +60,98 @@ pub fn process_tree<'a>(
             .filter(|process| included.contains(&process.key) && !known.contains(&process.key)),
     );
     tree
+}
+
+/// One line of the process table as a tree.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeRow {
+    pub process: ProcessSnapshot,
+    /// 0 for a process whose parent is not running or not known.
+    pub depth: usize,
+    pub parent: Option<ProcessKey>,
+    pub has_children: bool,
+    pub open: bool,
+}
+
+/// Every process below the one that started it, siblings in the chosen order.
+/// What is below a closed one is left out. With `only`, the result has just
+/// those processes and the ones above them, all open.
+pub fn tree_rows(
+    processes: &[ProcessSnapshot],
+    sort: ProcessSort,
+    closed: &HashSet<ProcessKey>,
+    only: Option<&HashSet<ProcessKey>>,
+) -> Vec<TreeRow> {
+    let mut sorted = processes.to_vec();
+    sort_processes(&mut sorted, sort);
+    let by_pid: HashMap<u32, usize> = sorted
+        .iter()
+        .enumerate()
+        .map(|(index, process)| (process.key.pid, index))
+        .collect();
+    let parents: Vec<Option<usize>> = sorted
+        .iter()
+        .map(|process| {
+            let parent = *by_pid.get(&process.parent_pid)?;
+            is_child_of(process, &sorted[parent]).then_some(parent)
+        })
+        .collect();
+    let mut children = vec![Vec::new(); sorted.len()];
+    for (index, parent) in parents.iter().enumerate() {
+        if let Some(parent) = parent {
+            children[*parent].push(index);
+        }
+    }
+    let mut wanted = vec![only.is_none(); sorted.len()];
+    if let Some(only) = only {
+        for (index, process) in sorted.iter().enumerate() {
+            let mut above = only.contains(&process.key).then_some(index);
+            while let Some(index) = above.filter(|index| !wanted[*index]) {
+                wanted[index] = true;
+                above = parents[index];
+            }
+        }
+    }
+
+    let mut rows = Vec::new();
+    let mut seen = vec![false; sorted.len()];
+    let without_parent = (0..sorted.len()).filter(|index| parents[*index].is_none());
+    // Processes that claim to have started each other have no first one, so
+    // whatever was not reached starts a tree of its own.
+    for root in without_parent.chain(0..sorted.len()) {
+        let mut next = vec![(root, 0, false)];
+        while let Some((index, depth, hidden)) = next.pop() {
+            if !wanted[index] || std::mem::replace(&mut seen[index], true) {
+                continue;
+            }
+            let process = &sorted[index];
+            let below: Vec<usize> = children[index]
+                .iter()
+                .copied()
+                .filter(|child| wanted[*child] && !seen[*child])
+                .collect();
+            let has_children = !below.is_empty();
+            let open = has_children && (only.is_some() || !closed.contains(&process.key));
+            if !hidden {
+                let parent = (depth > 0).then(|| parents[index]).flatten();
+                rows.push(TreeRow {
+                    process: process.clone(),
+                    depth,
+                    parent: parent.map(|parent| sorted[parent].key),
+                    has_children,
+                    open,
+                });
+            }
+            let hidden = hidden || !open;
+            next.extend(
+                below
+                    .into_iter()
+                    .rev()
+                    .map(|child| (child, depth + 1, hidden)),
+            );
+        }
+    }
+    rows
 }
 
 #[cfg(test)]
@@ -165,5 +258,102 @@ mod tests {
     fn a_root_that_exited_starts_no_tree() {
         let processes = [process(20, 600, 10)];
         assert_eq!(tree_pids(&processes, &[key(10, 500)]), [] as [u32; 0]);
+    }
+
+    /// Rows as "depth:pid", with + for closed ones.
+    fn shape(
+        processes: &[ProcessSnapshot],
+        closed: &[ProcessKey],
+        only: Option<&[ProcessKey]>,
+    ) -> Vec<String> {
+        let closed = closed.iter().copied().collect();
+        let only: Option<HashSet<ProcessKey>> = only.map(|keys| keys.iter().copied().collect());
+        tree_rows(processes, ProcessSort::default(), &closed, only.as_ref())
+            .iter()
+            .map(|row| {
+                let mark = if row.has_children && !row.open {
+                    "+"
+                } else {
+                    ""
+                };
+                format!("{}:{}{mark}", row.depth, row.process.key.pid)
+            })
+            .collect()
+    }
+
+    /// 10 started 20 and 40, 20 started 30. 50 stands alone.
+    fn family() -> [ProcessSnapshot; 5] {
+        let mut busy = process(40, 800, 10);
+        busy.cpu_percent = 5.0;
+        [
+            process(30, 700, 20),
+            process(20, 600, 10),
+            process(10, 500, 1),
+            busy,
+            process(50, 100, 1),
+        ]
+    }
+
+    #[test]
+    fn the_table_shows_each_process_below_its_parent() {
+        assert_eq!(
+            shape(&family(), &[], None),
+            ["0:10", "1:40", "1:20", "2:30", "0:50"]
+        );
+        let rows = tree_rows(&family(), ProcessSort::default(), &HashSet::new(), None);
+        assert_eq!(rows[3].parent, Some(key(20, 600)));
+        assert_eq!(rows[0].parent, None);
+        assert!(rows[0].has_children && rows[0].open);
+        assert!(!rows[1].has_children && !rows[1].open);
+    }
+
+    #[test]
+    fn a_closed_row_hides_everything_below_it() {
+        assert_eq!(shape(&family(), &[key(10, 500)], None), ["0:10+", "0:50"]);
+        assert_eq!(
+            shape(&family(), &[key(20, 600)], None),
+            ["0:10", "1:40", "1:20+", "0:50"]
+        );
+    }
+
+    #[test]
+    fn a_search_keeps_the_way_to_what_it_finds() {
+        let found = [key(30, 700)];
+        assert_eq!(
+            shape(&family(), &[key(10, 500)], Some(&found)),
+            ["0:10", "1:20", "2:30"]
+        );
+        assert_eq!(shape(&family(), &[], Some(&[])), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn no_process_is_ever_missing_from_the_table() {
+        // A reused PID, an unknown start time, the kernel, and two that claim
+        // to have started each other.
+        let processes = [
+            process(10, 500, 1),
+            process(20, 100, 10),
+            process(30, 0, 10),
+            process(4, 1, 0),
+            process(600, 5, 4),
+            process(70, 900, 80),
+            process(80, 900, 70),
+            process(90, 950, 80),
+        ];
+        let mut pids: Vec<u32> =
+            tree_rows(&processes, ProcessSort::default(), &HashSet::new(), None)
+                .iter()
+                .map(|row| row.process.key.pid)
+                .collect();
+        pids.sort_unstable();
+        assert_eq!(pids, [4, 10, 20, 30, 70, 80, 90, 600]);
+        for key in [key(70, 900), key(80, 900), key(90, 950)] {
+            let found = shape(&processes, &[], Some(&[key]));
+            assert!(
+                found
+                    .iter()
+                    .any(|row| row.ends_with(&format!(":{}", key.pid)))
+            );
+        }
     }
 }

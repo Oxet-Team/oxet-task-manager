@@ -9,6 +9,7 @@ use crate::parts::{
     Area, BuiltIn, CATALOG_REVISION, COMMAND_AREAS, DataNeeds, DeviceKind, Page, PartSpec, catalog,
     own_parts, part,
 };
+use crate::section::GroupBy;
 
 /// Columns that tell rows apart. At least one always stays visible.
 const IDENTITY_COLUMNS: [&str; 3] = ["name", "process_name", "pid"];
@@ -128,6 +129,7 @@ pub struct LayoutContent {
     pub widths: BTreeMap<Area, BTreeMap<String, f32>>,
     pub name_auto_grow: bool,
     pub sort: SavedSort,
+    pub group_by: GroupBy,
     pub details_sort: SavedSort,
     pub tab_bar: TabBar,
     pub performance: PerformanceSetup,
@@ -168,6 +170,7 @@ impl LayoutContent {
             widths: BTreeMap::new(),
             name_auto_grow: true,
             sort: SavedSort::natural("cpu"),
+            group_by: GroupBy::default(),
             details_sort: SavedSort::natural("name"),
             tab_bar: TabBar::default(),
             performance: PerformanceSetup::default(),
@@ -831,6 +834,10 @@ impl LayoutSet {
         self.active_mut().content.sort = sort;
     }
 
+    pub fn set_group_by(&mut self, by: GroupBy) {
+        self.active_mut().content.group_by = by;
+    }
+
     pub fn set_details_sort(&mut self, sort: SavedSort) {
         self.active_mut().content.details_sort = sort;
     }
@@ -957,6 +964,7 @@ impl LayoutSet {
                 widths: std::mem::take(&mut layout.content.widths),
                 name_auto_grow: layout.content.name_auto_grow,
                 sort: layout.content.sort.clone(),
+                group_by: layout.content.group_by,
                 details_sort: layout.content.details_sort.clone(),
                 tab_bar: layout.content.tab_bar,
                 performance: std::mem::take(&mut layout.content.performance),
@@ -1080,7 +1088,7 @@ mod tests {
             ids(BuiltIn::Simple, Area::Tabs),
             ["processes", "performance"]
         );
-        assert_eq!(ids(BuiltIn::Simple, Area::Menu).len(), 8);
+        assert_eq!(ids(BuiltIn::Simple, Area::Menu).len(), 9);
     }
 
     #[test]
@@ -1354,6 +1362,7 @@ mod tests {
         let mut set = LayoutSet::built_ins();
         set.set_width(Area::Columns, "cpu", 99.0);
         set.set_sort(sort("name", false));
+        set.set_group_by(GroupBy::Publisher);
         let user = set.create_from_active();
         set.switch("gaming");
         set.hide(Area::Columns, "gpu").unwrap();
@@ -1373,6 +1382,7 @@ mod tests {
         let full = by_id(&set, "full");
         assert_eq!(full.content.width(Area::Columns, "cpu"), Some(99.0));
         assert_eq!(full.content.sort, sort("name", false));
+        assert_eq!(full.content.group_by, GroupBy::Publisher);
         assert_eq!(full.revision, NEXT);
         assert_eq!(by_id(&set, "gaming").revision, CATALOG_REVISION);
     }
@@ -1396,12 +1406,14 @@ mod tests {
         set.set_width(Area::Columns, "cpu", 90.0);
         set.set_name_auto_grow(false);
         set.set_sort(sort("name", false));
+        set.set_group_by(GroupBy::Nothing);
         assert!(!set.active().edited);
         set.hide(Area::Columns, "gpu").unwrap();
         assert!(set.active().edited);
         set.reset_active();
         assert!(!set.active().edited);
         assert!(set.active().content.widths.is_empty());
+        assert_eq!(set.active().content.group_by, GroupBy::Type);
     }
 
     #[test]
