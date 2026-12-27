@@ -8,6 +8,7 @@ use gpui::{
 use tm_core::{Area, DeviceKind, DeviceRef, HiddenPart, Page, PerformanceSetup, Scope};
 
 use crate::reveal::reveal_marker;
+use crate::scroll_bar::scroll_bars;
 use crate::search_box::{SearchField, search_box};
 use crate::theme::rgb;
 use crate::{DIM, MUTED, SpikeApp, TEXT, flat_action_button};
@@ -295,7 +296,12 @@ pub(crate) fn hidden_parts_settings(app: &SpikeApp, cx: &mut Context<SpikeApp>) 
                 "Everything the current layout hides, on every page. Adding something back also brings back its page.",
             ))
             .child(search_box(app, SearchField::HiddenParts, cx).w_full())
-            .child(list)
+            .child(scroll_bars(
+                "hidden-parts-bar",
+                list,
+                Some(&app.part_scrolls.hidden_parts),
+                None,
+            ))
             .into_any_element(),
     ]
 }

@@ -2,13 +2,15 @@
 
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ParentElement, ScrollHandle, StatefulInteractiveElement, Styled, div, px,
+    MouseMoveEvent, ParentElement, ScrollHandle, StatefulInteractiveElement, Styled,
+    UniformListScrollHandle, div, px,
 };
 use tm_core::{Area, LayoutContent, PartSpec};
 
 use crate::customize::{Flow, Zone, editable, part_spot, with_zone_menu};
 use crate::layout_switcher::{page_title, title_switcher};
 use crate::process_table::{MAX_WIDTH, column_style};
+use crate::scroll_bar::{STRIP, ScrollBars, scroll_bars};
 use crate::search_box::{SearchField, page_toolbar_ids, search_box};
 use crate::theme::rgb;
 use crate::toolbar::{editable_toolbar, toolbar_row};
@@ -185,11 +187,45 @@ fn resume_button(cx: &mut Context<SpikeApp>) -> AnyElement {
     )
 }
 
+/// Width of a table with columns this wide. One that has to scroll sideways
+/// ends in room for the scroll bar of its rows, which would cover numbers.
+pub(crate) fn table_width(columns: f32, available: f32) -> f32 {
+    if columns > available {
+        columns + STRIP
+    } else {
+        available
+    }
+}
+
+/// Scrolls a table sideways, with a scroll bar for that and one for its rows.
+pub(crate) fn table_scroll(
+    id: &'static str,
+    h_scroll: &ScrollHandle,
+    rows: Option<&UniformListScrollHandle>,
+    table: gpui::Div,
+) -> ScrollBars {
+    let rows = rows.map(|rows| rows.0.borrow().base_handle.clone());
+    let area = div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .min_w(px(0.0))
+        .track_scroll(h_scroll)
+        .overflow_x_scroll()
+        .restrict_scroll_to_axis()
+        .child(table);
+    scroll_bars(id, area, rows.as_ref(), Some(h_scroll))
+}
+
 /// Rounded frame around a header and its rows, scrolling sideways.
 pub(crate) fn table_card(
     id: &'static str,
     table_width: f32,
     h_scroll: &ScrollHandle,
+    // The rows, unless there are none.
+    rows: Option<&UniformListScrollHandle>,
     header: AnyElement,
     body: AnyElement,
     add_chip: Option<AnyElement>,
@@ -214,19 +250,7 @@ pub(crate) fn table_card(
         .border_1()
         .border_color(rgb(0x333333))
         .bg(rgb(TABLE_BG))
-        .child(
-            div()
-                .id(id)
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h(px(0.0))
-                .min_w(px(0.0))
-                .track_scroll(h_scroll)
-                .overflow_x_scroll()
-                .restrict_scroll_to_axis()
-                .child(table),
-        )
+        .child(table_scroll(id, h_scroll, rows, table))
         .children(add_chip);
     div()
         .flex()
@@ -267,6 +291,13 @@ mod tests {
         assert_eq!(changed[4], ("group", 333.0));
         // Processes has a Name column too, with its own width.
         assert_eq!(content.width(Area::Columns, "name"), None);
+    }
+
+    #[test]
+    fn a_table_that_scrolls_sideways_has_room_for_a_scroll_bar() {
+        assert_eq!(table_width(500.0, 800.0), 800.0);
+        assert_eq!(table_width(800.0, 800.0), 800.0);
+        assert_eq!(table_width(900.0, 800.0), 900.0 + STRIP);
     }
 
     #[test]

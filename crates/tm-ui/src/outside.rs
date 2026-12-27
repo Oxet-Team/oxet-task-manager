@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flume::{Receiver, Sender};
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement,
+    AnyElement, Axis, Context, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, div, px,
 };
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,7 @@ use crate::command_store::CommandStore;
 use crate::format::Mistake;
 use crate::layout_store::{LayoutStore, LegacyTable, SharedSettings, write_safely};
 use crate::own_commands::row_button;
+use crate::scroll_bar::scroll_area;
 use crate::settings_store::SettingsStore;
 use crate::skill::skill_rows;
 use crate::theme::rgb;
@@ -829,7 +830,9 @@ pub(crate) fn restore_dialog(layouts: &[Layout], cx: &mut Context<SpikeApp>) -> 
                 .child("Restore layouts"),
         )
         .child(div().text_color(rgb(MUTED)).child(text))
-        .children((!layouts.is_empty()).then_some(list))
+        .children(
+            (!layouts.is_empty()).then(|| scroll_area("restore-list-bar", Axis::Vertical, list)),
+        )
         .child(
             div()
                 .flex()

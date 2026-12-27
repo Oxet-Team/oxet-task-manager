@@ -14,6 +14,7 @@ use crate::customize::{
     keep_block_in_view, popup, popup_row, with_part_menu, with_zone_menu,
 };
 use crate::layout_switcher::{page_title, title_switcher};
+use crate::scroll_bar::scroll_bars;
 use crate::theme::rgb;
 use crate::toolbar::{ButtonLook, ToolButton, editable_toolbar, part_icon, tool_button};
 use crate::{
@@ -1175,7 +1176,9 @@ fn device_page(
         );
     }
     let zone = Zone::Area(Area::Sections(kind));
-    with_zone_menu(page.children(add_chip(app, zone, cx)), zone, cx).into_any_element()
+    let page = with_zone_menu(page.children(add_chip(app, zone, cx)), zone, cx);
+    let place = Some(&app.part_scrolls.device_page);
+    scroll_bars("perf-detail-bar", page, place, None).into_any_element()
 }
 
 fn toolbar_part(app: &SpikeApp, id: &str, cx: &mut Context<SpikeApp>) -> AnyElement {
@@ -1324,7 +1327,8 @@ fn tiles(
         grid = grid.child(row);
     }
     let grid = grid.children(add_chip(app, Zone::Devices, cx));
-    with_zone_menu(grid, Zone::Devices, cx).into_any_element()
+    let grid = with_zone_menu(grid, Zone::Devices, cx);
+    scroll_bars("perf-all-bar", grid, Some(&app.part_scrolls.tiles), None).into_any_element()
 }
 
 pub(crate) fn performance_view(
@@ -1420,6 +1424,13 @@ pub(crate) fn performance_view(
         }
     }));
     let list = with_zone_menu(list, Zone::Devices, cx);
+    let place = Some(&app.part_scrolls.devices);
+    let (down, sideways) = if stacked {
+        (place, None)
+    } else {
+        (None, place)
+    };
+    let list = scroll_bars("perf-tab-bar", list, down, sideways);
     let detail = device_page(app, system, &open, small, cx);
     let body = div().flex().flex_1().min_w(px(0.0)).min_h(px(0.0));
     let body = match side {
