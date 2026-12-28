@@ -51,7 +51,7 @@ Right-click a heading or a process and choose **Group by**:
 | Group by | What you see |
 |---|---|
 | **Type** | Apps, Background processes and Windows processes |
-| **Name** | One heading per letter |
+| **Alphabet** | One heading per letter of the name. Layout files call this `name`. |
 | **Publisher** | One heading per company, as the program file names it. That is not proof of who made it. |
 | **Started by** | A tree of which process started which |
 | **None** | One list, sorted by the column you chose |

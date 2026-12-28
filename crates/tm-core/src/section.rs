@@ -13,7 +13,7 @@ pub enum GroupBy {
     /// Apps, background processes and Windows processes.
     #[default]
     Type,
-    /// First letter of the name.
+    /// First letter of the name. Shown as "Alphabet".
     Name,
     Publisher,
     /// A tree of which process started which, without headings.
@@ -45,7 +45,7 @@ impl GroupBy {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Type => "Type",
-            Self::Name => "Name",
+            Self::Name => "Alphabet",
             Self::Publisher => "Publisher",
             Self::StartedBy => "Started by",
             Self::Nothing => "None",
@@ -205,6 +205,13 @@ mod tests {
 
     fn named(title: &str, pids: &[u32]) -> (String, Vec<u32>) {
         (title.to_string(), pids.to_vec())
+    }
+
+    #[test]
+    fn grouping_by_letter_is_called_alphabet_and_keeps_its_file_name() {
+        assert_eq!(GroupBy::Name.label(), "Alphabet");
+        assert_eq!(GroupBy::Name.id(), "name");
+        assert_eq!(GroupBy::from_id("name"), Some(GroupBy::Name));
     }
 
     #[test]

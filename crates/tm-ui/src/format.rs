@@ -240,7 +240,7 @@ pub(crate) fn layout_shape() -> Shape {
         field("sort_descending", "Largest first", Flag),
         field(
             "group_by",
-            "Headings of Processes. \"started_by\" is a tree of which process started which, \"none\" one list.",
+            "Headings of Processes. \"name\" is the alphabet, one heading per letter. \"started_by\" is a tree of which process started which, \"none\" one list.",
             Choice(GroupBy::ALL.map(GroupBy::id).to_vec()),
         ),
         field("pages", "Everything outside Processes", pages),
