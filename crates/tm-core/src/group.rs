@@ -15,13 +15,20 @@ pub enum ProcessCategory {
 }
 
 impl ProcessCategory {
-    pub const ALL: [Self; 3] = [Self::Apps, Self::Background, Self::Windows];
-
     pub fn title(self) -> &'static str {
         match self {
             Self::Apps => "Apps",
             Self::Background => "Background processes",
             Self::Windows => "Windows processes",
+        }
+    }
+
+    /// Name used to remember a closed heading.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Apps => "apps",
+            Self::Background => "background",
+            Self::Windows => "windows",
         }
     }
 }
@@ -117,9 +124,8 @@ pub fn build_process_groups(processes: &[ProcessSnapshot], sort: ProcessSort) ->
         });
     }
 
-    // Sort aggregates with the same comparator as individual rows, then group
-    // by category. This keeps section order stable while letting users sort
-    // groups by any metric column.
+    // Sort aggregates with the same comparator as individual rows. Headings
+    // come later, in `sections`.
     let mut aggregates: Vec<ProcessSnapshot> =
         groups.iter().map(|group| group.aggregate.clone()).collect();
     sort_processes(&mut aggregates, sort);
@@ -133,7 +139,6 @@ pub fn build_process_groups(processes: &[ProcessSnapshot], sort: ProcessSort) ->
             ordered.push(group);
         }
     }
-    ordered.sort_by_key(|group| group.category);
     ordered
 }
 
@@ -376,7 +381,8 @@ mod tests {
         windows.has_window = false;
 
         let groups = build_process_groups(&[app, background, windows], sort_by_cpu());
-        let categories: Vec<ProcessCategory> = groups.iter().map(|g| g.category).collect();
+        let mut categories: Vec<ProcessCategory> = groups.iter().map(|g| g.category).collect();
+        categories.sort_unstable();
         assert_eq!(
             categories,
             [
@@ -436,7 +442,11 @@ mod tests {
         real.is_windows_image = true;
         let groups = build_process_groups(&[fake, real], sort_by_cpu());
         assert_eq!(groups.len(), 2);
-        assert_eq!(groups[0].category, ProcessCategory::Background);
-        assert_eq!(groups[1].category, ProcessCategory::Windows);
+        let category = |pid: u32| {
+            let group = groups.iter().find(|group| group.root.pid == pid);
+            group.unwrap().category
+        };
+        assert_eq!(category(1), ProcessCategory::Background);
+        assert_eq!(category(2), ProcessCategory::Windows);
     }
 }

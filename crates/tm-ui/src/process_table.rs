@@ -1,9 +1,9 @@
 //! Processes table drawn from whichever columns the active layout shows.
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext, Context, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, Pixels, Render, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Window, div, img, px,
+    AnyElement, AnyView, App, AppContext, Context, Entity, InteractiveElement, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, Pixels, Render,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img, px,
 };
 use tm_core::{
     Area, DataNeeds, LayoutContent, PartSpec, ProcessSnapshot, ProcessSort, ProcessSortColumn,
@@ -13,6 +13,7 @@ use tm_core::{
 
 use crate::customize::{Flow, Zone, editable, part_spot, with_zone_menu};
 use crate::data_table::{part_key, resize_handle};
+use crate::process_groups::{arrow, tree_arrow};
 use crate::theme::{self, rgb};
 use crate::{
     DIM, DetailsColumn, FlatProcess, GREEN, HEADER_BG, HEAT_BASE, HEAT_TOP, MUTED, SpikeApp, TEXT,
@@ -475,6 +476,8 @@ pub(crate) struct CellContext {
     pub total_ram: u64,
     pub lead: &'static str,
     pub selected: bool,
+    /// Set while the table is a tree, whose arrows are buttons.
+    pub tree: Option<Entity<SpikeApp>>,
 }
 
 pub(crate) fn render_cell(
@@ -515,7 +518,7 @@ pub(crate) fn render_cell(
         _ => None,
     };
     let cell = if id == context.lead {
-        lead_cell(data, text, width, color)
+        lead_cell(data, text, width, color, context.tree.clone())
     } else {
         text_cell(&text, width, color)
     };
@@ -535,19 +538,24 @@ pub(crate) fn render_cell(
     }
 }
 
+/// Steps a row is moved to the right at most.
+const MAX_INDENT: usize = 8;
+
 /// Expand arrow, icon, and text.
-fn lead_cell(data: &FlatProcess, text: String, width: f32, color: u32) -> gpui::Div {
-    let indent = if data.is_root { 0.0 } else { 16.0 };
-    let mut arrow = div()
-        .w(px(16.0))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_color(rgb(MUTED));
-    if data.is_root && data.has_children {
-        arrow = arrow.child(if data.expanded { "▾" } else { "▸" });
-    }
+fn lead_cell(
+    data: &FlatProcess,
+    text: String,
+    width: f32,
+    color: u32,
+    tree: Option<Entity<SpikeApp>>,
+) -> gpui::Div {
+    // Deep trees keep room for the name.
+    let indent = 16.0 * data.depth.min(MAX_INDENT) as f32;
+    let arrow: AnyElement = match tree {
+        _ if !data.has_children => div().w(px(16.0)).flex_shrink_0().into_any_element(),
+        Some(app) => tree_arrow(data.process.key, data.expanded, app).into_any_element(),
+        None => arrow(data.expanded).into_any_element(),
+    };
     let icon: AnyElement = match data.icon.clone() {
         Some(icon) => img(icon)
             .w(px(16.0))

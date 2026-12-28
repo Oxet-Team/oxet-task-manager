@@ -14,7 +14,7 @@
 
 ![The Processes tab](images/processes-dark.png)
 
-Processes are listed in three groups: **Apps**, **Background processes** and **Windows processes**. Click the arrow of an app, or double-click its row, to see the processes that belong to it.
+Processes are listed under three headings: **Apps**, **Background processes** and **Windows processes**. Click a heading to close or open it, and click an app to see the processes that belong to it.
 
 | Column | What it shows |
 |---|---|
@@ -43,6 +43,23 @@ Click a column header to sort. Drag its edge to change the width.
 | **Copy details** | Copies everything as text |
 
 Oxet checks that it is still the same process before it ends one, and it refuses to end itself or a process Windows needs. If Windows denies access, Oxet says so. **Settings > Integration > Run as administrator** restarts it with more rights.
+
+### Group by
+
+Right-click a heading or a process and choose **Group by**:
+
+| Group by | What you see |
+|---|---|
+| **Type** | Apps, Background processes and Windows processes |
+| **Alphabet** | One heading per letter of the name. Layout files call this `name`. |
+| **Publisher** | One heading per company, as the program file names it. That is not proof of who made it. |
+| **Started by** | A tree of which process started which |
+| **None** | One list, sorted by the column you chose |
+
+- Each layout has its own choice. Closed headings stay closed after a restart.
+- A search looks inside closed headings too.
+- In the tree, each row shows only its own use, and **End task** ends only that process. **End process tree** also ends everything below it. Click the arrow to hide what a process started.
+- A process whose parent has exited is at the left edge of the tree.
 
 ### Network use per app
 
@@ -91,7 +108,8 @@ All Windows services with their PID, description, status and group. **Start**, *
 | <kbd>Ctrl</kbd>+<kbd>E</kbd> | Customize mode |
 | <kbd>Ctrl</kbd>+<kbd>F</kbd>, or just type | Search |
 | <kbd>↑</kbd> <kbd>↓</kbd> <kbd>Home</kbd> <kbd>End</kbd> <kbd>PgUp</kbd> <kbd>PgDn</kbd> | Select a row |
-| <kbd>Enter</kbd> | Open or close a group |
+| <kbd>Enter</kbd> | Open or close a heading or group |
+| <kbd>→</kbd> <kbd>←</kbd> | Open and go in, close and go out |
 | <kbd>Delete</kbd> | End task, after you confirm |
 | <kbd>Ctrl</kbd>+<kbd>C</kbd> | Copy the details of the selected process |
 | <kbd>Esc</kbd> | Clear the search, or close what is open |

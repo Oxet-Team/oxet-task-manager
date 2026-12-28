@@ -7,8 +7,8 @@ use std::fmt;
 
 use serde_json::{Map, Value, json};
 use tm_core::{
-    Area, COMMAND_AREAS, DeviceKind, GraphSize, ListSide, Side, TabStyle, catalog, one_line,
-    own_command_id, part,
+    Area, COMMAND_AREAS, DeviceKind, GraphSize, GroupBy, ListSide, Side, TabStyle, catalog,
+    one_line, own_command_id, part,
 };
 
 /// Larger files are not read. Oxet's own are far smaller.
@@ -238,6 +238,11 @@ pub(crate) fn layout_shape() -> Shape {
             Column(Area::Columns),
         ),
         field("sort_descending", "Largest first", Flag),
+        field(
+            "group_by",
+            "Headings of Processes. \"name\" is the alphabet, one heading per letter. \"started_by\" is a tree of which process started which, \"none\" one list.",
+            Choice(GroupBy::ALL.map(GroupBy::id).to_vec()),
+        ),
         field("pages", "Everything outside Processes", pages),
     ]);
     Object(vec![

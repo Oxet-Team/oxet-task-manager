@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use gpui::{AnyElement, Context, IntoElement, ParentElement, Styled, div};
 use serde_json::Value;
-use tm_core::{Area, catalog};
+use tm_core::{Area, GroupBy, catalog};
 
 use crate::format::{layout_shape, schema};
 use crate::layout_store::write_safely;
@@ -225,6 +225,7 @@ The names used most:
 - `columns` of Processes: {columns}
 - `toolbar` of Processes: {toolbar}
 - `menu` of Processes: {menu}
+- `group_by`, the headings of Processes: {groups}
 
 Everything else, such as Details, Services and the graphs and numbers of Performance, is in `content.pages`. **Look up the names in `layout.schema.json`, next to this file.** It lists every field and every part, with what it does. Search in it for a word such as "temperature" before you say that Oxet cannot show something.
 
@@ -267,6 +268,7 @@ Add an entry to `commands` in `commands.json`, without an `id`. Keep the other e
         columns = parts(Area::Columns),
         toolbar = parts(Area::Toolbar),
         menu = parts(Area::Menu),
+        groups = GroupBy::ALL.map(|by| format!("`{}`", by.id())).join(", "),
     )
 }
 
@@ -354,7 +356,8 @@ mod tests {
         assert!(skill.starts_with("---\nname: oxet\ndescription: "));
         let description = skill.lines().nth(2).unwrap();
         assert!(description.len() < 1024, "the longest that is allowed");
-        assert!(skill.contains("`ram_full`") && skill.contains("{pid}"));
+        assert!(skill.contains("`ram_full`") && skill.contains("`started_by`"));
+        assert!(skill.contains("{pid}"));
         assert!(!skill.contains("{{"));
     }
 
