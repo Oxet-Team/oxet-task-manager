@@ -37,7 +37,7 @@ fn element_id(kind: &str, id: &str) -> SharedString {
 
 fn reset_question(all: bool, layout: &str) -> String {
     if all {
-        "Reset all settings, Full, Simple and Gaming? Layouts you made are kept. This can't be undone."
+        "Reset all settings, keyboard shortcuts, Full, Simple and Gaming? Layouts you made are kept. This can't be undone."
             .to_string()
     } else {
         format!("Reset {layout} to its original form? This can't be undone.")
@@ -352,7 +352,7 @@ pub(crate) fn render_switcher_menu(
                 )
                 .child("New layout from this one"),
         )
-        .child(customize_row(cx));
+        .child(customize_row(app, cx));
     Some(
         div()
             .id("tm-switcher-backdrop")
@@ -681,7 +681,7 @@ mod tests {
         );
         assert_eq!(
             reset_question(true, "Gaming"),
-            "Reset all settings, Full, Simple and Gaming? Layouts you made are kept. This can't be undone."
+            "Reset all settings, keyboard shortcuts, Full, Simple and Gaming? Layouts you made are kept. This can't be undone."
         );
     }
 

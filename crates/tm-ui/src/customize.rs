@@ -14,9 +14,9 @@ use gpui::{
 use std::cell::RefCell;
 use std::rc::Rc;
 use tm_core::{
-    AppCommand, Area, COMMAND_AREAS, DeviceKind, DeviceRef, EditHistory, GraphSize, LayoutContent,
-    LayoutError, LayoutSet, ListSide, Page, PartSpec, PerformanceSetup, Scope, Side, TabBar,
-    TabStyle, catalog, own_command_id, own_parts, part,
+    AppCommand, Area, COMMAND_AREAS, DeviceKind, DeviceRef, EditHistory, GraphSize, KeyAction,
+    LayoutContent, LayoutError, LayoutSet, ListSide, Page, PartSpec, PerformanceSetup, Scope, Side,
+    TabBar, TabStyle, catalog, own_command_id, own_parts, part,
 };
 
 use crate::reveal::{RevealRequest, reveal_marker};
@@ -2036,7 +2036,7 @@ fn part_menu(
             )
             .child("Tabs position…")
     });
-    let customize = (!customizing).then(|| customize_row(cx));
+    let customize = (!customizing).then(|| customize_row(app, cx));
     let rows = [&hide, &edit, &delete, &position]
         .into_iter()
         .map(Option::is_some)
@@ -2084,14 +2084,17 @@ pub(crate) fn add_here(
 }
 
 /// The "Customize..." entry shared by every menu.
-pub(crate) fn customize_row(cx: &mut Context<SpikeApp>) -> AnyElement {
+pub(crate) fn customize_row(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> AnyElement {
     popup_row("menu-customize")
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, window, cx| this.start_customizing(window, cx)),
         )
         .child("Customize…")
-        .child(div().text_xs().text_color(rgb(DIM)).child("Ctrl+E"))
+        .children(
+            app.shortcut_label(KeyAction::Customize)
+                .map(|keys| div().text_xs().text_color(rgb(DIM)).child(keys)),
+        )
         .into_any_element()
 }
 

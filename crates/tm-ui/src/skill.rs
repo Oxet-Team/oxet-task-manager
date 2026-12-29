@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use gpui::{AnyElement, Context, IntoElement, ParentElement, Styled, div};
 use serde_json::Value;
-use tm_core::{Area, GroupBy, catalog};
+use tm_core::{Area, GroupBy, KeyAction, catalog};
 
 use crate::format::{layout_shape, schema};
 use crate::layout_store::write_safely;
@@ -162,7 +162,11 @@ const DEVICES: &str = r#"{
     }
   }
 }"#;
-const SETTINGS: &str = r#"{ "theme": "light", "open_layout": "gaming-small" }"#;
+const SETTINGS: &str = r#"{
+  "theme": "light",
+  "open_layout": "gaming-small",
+  "shortcuts": { "pause": "f5", "end_task": "none" }
+}"#;
 const COMMAND: &str = r#"{
   "version": 1,
   "commands": [
@@ -174,11 +178,23 @@ const COMMAND: &str = r#"{
   ]
 }"#;
 
+/// Every action with its usual keys.
+fn shortcut_list() -> String {
+    KeyAction::ALL
+        .map(|action| {
+            let keys = action
+                .default()
+                .map_or_else(|| "none".to_string(), |keys| format!("`{}`", keys.id()));
+            format!("- `{}`, {}: {keys}", action.id(), action.label())
+        })
+        .join("\n")
+}
+
 fn text() -> String {
     format!(
         r#"---
 name: oxet
-description: Customize Oxet Task Manager on this Windows PC by editing its JSON files. Use it when someone wants to change how Oxet looks, such as its layouts, tabs, columns, toolbars, menus, Performance page or theme, or wants a command of their own in its menus.
+description: Customize Oxet Task Manager on this Windows PC by editing its JSON files. Use it when someone wants to change how Oxet looks, such as its layouts, tabs, columns, toolbars, menus, Performance page, theme or keyboard shortcuts, or wants a command of their own in its menus.
 ---
 
 {MARK}
@@ -194,7 +210,7 @@ All files are in this folder. Use the full path, in quotes when you use a shell:
 | File | What for |
 |---|---|
 | `layouts\<name>.json` | One layout each. A new file is a new layout. |
-| `settings.json` | Theme and open layout |
+| `settings.json` | Theme, open layout and keyboard shortcuts |
 | `commands.json` | The person's own commands |
 | `last-change.json` | Written by Oxet: how your last change went |
 | `this-pc.json` | Written by Oxet: names for the disks, adapters and GPUs, such as `Disk 0` |
@@ -237,13 +253,20 @@ Performance, with devices named as in `this-pc.json`:
 
 Oxet always keeps one tab, one device, and a column that names each row.
 
-## Theme and open layout
+## Theme, open layout and shortcuts
 
 `settings.json`. Leave out what should stay. The theme is `dark`, `light` or `system`:
 
 ```json
 {SETTINGS}
 ```
+
+`shortcuts` gives an action keys such as `ctrl+shift+p`, `alt+n`, `f5` or `delete`. `none` takes its shortcut away, and `default` brings the usual one back. The file only has the changed ones. The actions, with their usual keys:
+
+{shortcuts}
+
+- Outside Performance, a letter needs `ctrl` or `alt`. Never use both together.
+- Two actions of the same page cannot have the same keys. To move keys, also give the other action new ones or `none`.
 
 ## Commands
 
@@ -268,6 +291,7 @@ Add an entry to `commands` in `commands.json`, without an `id`. Keep the other e
         columns = parts(Area::Columns),
         toolbar = parts(Area::Toolbar),
         menu = parts(Area::Menu),
+        shortcuts = shortcut_list(),
         groups = GroupBy::ALL.map(|by| format!("`{}`", by.id())).join(", "),
     )
 }

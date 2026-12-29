@@ -546,7 +546,7 @@ pub(crate) fn group_menu(
     }
     let content = content
         .child(div().h(px(1.0)).w_full().bg(rgb(0x3a3a3a)).my_1())
-        .child(customize_row(cx));
+        .child(customize_row(app, cx));
     let height = 30.0 * (GroupBy::ALL.len() + 1) as f32 + 44.0;
     Some(popup(menu.at, height, viewport, content, cx))
 }

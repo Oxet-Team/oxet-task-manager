@@ -101,6 +101,8 @@ All Windows services with their PID, description, status and group. **Start**, *
 
 ## Keyboard shortcuts
 
+You can change most of them in **Settings > Keyboard shortcuts**. These are the usual ones:
+
 | Keys | What they do |
 |---|---|
 | <kbd>Ctrl</kbd>+<kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd> | Processes, Performance, Details, Services |
@@ -120,6 +122,17 @@ All Windows services with their PID, description, status and group. **Start**, *
 | <kbd>1</kbd> … <kbd>9</kbd> | Open a device |
 | <kbd>V</kbd> | View all |
 | <kbd>A</kbd> | Show all adapters |
+
+### Change a shortcut
+
+- Click the keys of an action in Settings, then press the new ones. <kbd>Esc</kbd> cancels.
+- If another action has these keys, Oxet asks first. **Use here** takes them away from the other one.
+- **Clear** leaves an action without a shortcut. **Reset** brings back the usual one, and **Reset all** brings back all of them.
+- **Run new task**, **Pause**, **End process tree**, **Efficiency mode** and **Open file location** have no shortcut until you give them one.
+- The arrows, <kbd>Enter</kbd>, <kbd>Esc</kbd> and <kbd>Tab</kbd> always work the same, and so do the keys in dialogs and Customize mode.
+- A letter alone starts a search, so outside Performance a letter needs <kbd>Ctrl</kbd> or <kbd>Alt</kbd>. <kbd>Ctrl</kbd>+<kbd>Alt</kbd> together cannot be used, because it types characters on many keyboards.
+
+Your shortcuts are for all layouts. They are also in `settings.json`, under `shortcuts`.
 
 | In Customize mode | What they do |
 |---|---|
@@ -240,7 +253,7 @@ To share a layout, send its file. The other person puts it in the same folder.
 
 **Restore layouts** brings back how things were before a round of changes.
 
-`settings.json` has the theme and the open layout: `{ "theme": "light", "open_layout": "gaming" }`.
+`settings.json` has the theme, the open layout and your changed shortcuts: `{ "theme": "light", "open_layout": "gaming", "shortcuts": { "pause": "f5" } }`.
 
 ### Commands from outside
 
@@ -291,7 +304,7 @@ Everything is in `%LOCALAPPDATA%\Oxet\Task Manager`:
 | File | What is in it |
 |---|---|
 | `layouts\` | One file for each layout |
-| `settings.json` | The theme and the open layout |
+| `settings.json` | The theme, the open layout and your changed shortcuts |
 | `commands.json` | Your own commands |
 | `ui-state.json` | Everything else, such as the window position |
 | `before-change\` | The copy from before something was changed outside Oxet |

@@ -8,6 +8,7 @@ mod data_table;
 mod details_page;
 mod format;
 mod hidden_parts;
+mod keyboard;
 mod layout_store;
 mod layout_switcher;
 mod logo;
@@ -60,6 +61,7 @@ use gpui::{
 };
 use gpui_platform::application;
 use hidden_parts::hidden_parts_settings;
+use keyboard::{KeyEdit, keyboard_settings};
 use layout_store::{
     LayoutStore, LegacyTable, Loaded, SharedSettings, SwitcherPosition, write_safely,
 };
@@ -74,7 +76,7 @@ use own_commands::{
 };
 use performance_page::{DeviceMenu, device_menu, performance_view};
 use process_groups::{GroupMenu, group_menu, render_heading};
-use process_parts::{render_menu, render_toolbar, shortcut_view, view_after_layout_change};
+use process_parts::{render_menu, render_toolbar, view_after_layout_change};
 use process_table::{
     CellContext, ResizeDrag, column_widths, lead_column, render_cell, render_header,
 };
@@ -83,17 +85,17 @@ use scroll_bar::{ScrollBarMode, scroll_area, set_scroll_bar_mode};
 use search_box::{SearchField, search_keeps_focus};
 use serde::{Deserialize, Serialize};
 use services_page::services_view;
-use settings_store::SettingsStore;
+use settings_store::{Chosen, SettingsStore};
 #[cfg(windows)]
 pub use shortcuts::create_desktop_shortcut;
 use tab_bar::{BarShape, bar_menu, render_tab_bar};
 use theme::{rgb, rgba, set_light_theme};
 use tm_core::{
     ActionResult, AppCommand, Approval, Area, DataNeeds, DiskDeviceSnapshot, EndPrompt,
-    GpuDeviceSnapshot, GroupBy, Layout, LayoutSet, NetworkAccess, NetworkDeviceSnapshot, Page,
-    ProcessKey, ProcessSnapshot, ProcessTarget, SavedSort, ServiceAction, ServiceSnapshot, Side,
-    Snapshot, SystemSnapshot, TabBar, TaskManagerIntegration, end_task_prompt, format_bytes,
-    format_disk_rate, format_gpu_percent, format_network_rate, format_percent,
+    GpuDeviceSnapshot, GroupBy, KeyAction, Layout, LayoutSet, NetworkAccess, NetworkDeviceSnapshot,
+    Page, ProcessKey, ProcessSnapshot, ProcessTarget, SavedSort, ServiceAction, ServiceSnapshot,
+    Shortcuts, Side, Snapshot, SystemSnapshot, TabBar, TaskManagerIntegration, end_task_prompt,
+    format_bytes, format_disk_rate, format_gpu_percent, format_network_rate, format_percent,
     format_percent_header, own_command_id, process_tree,
 };
 use toolbar::icons_only;
@@ -905,6 +907,9 @@ struct UiPrefs {
     /// which people share: a heading can be a publisher on this PC.
     #[serde(default)]
     closed_headings: BTreeMap<String, BTreeSet<String>>,
+    /// Changed keyboard shortcuts, also in `settings.json`.
+    #[serde(default)]
+    shortcuts: BTreeMap<String, String>,
 }
 
 fn default_active_layout() -> String {
@@ -969,6 +974,7 @@ impl Default for UiPrefs {
             layout_order: Vec::new(),
             switcher: default_switcher(),
             closed_headings: BTreeMap::new(),
+            shortcuts: BTreeMap::new(),
         }
     }
 }
@@ -1167,6 +1173,9 @@ struct SpikeApp {
     appearance_subscription: Option<Subscription>,
     theme_mode: ThemeMode,
     scroll_bars: ScrollBarMode,
+    shortcuts: Shortcuts,
+    /// Set while someone changes a shortcut in Settings.
+    key_edit: Option<KeyEdit>,
     confirm_end_task: bool,
     restore_last_page: bool,
     refresh_ms: u64,
@@ -1322,6 +1331,9 @@ impl SpikeApp {
         };
         let mut settings_store = SettingsStore::new(files.join("settings.json"));
         let settings = settings_store.load(kept_settings);
+        let shortcuts = Shortcuts::default()
+            .with_usable(&preferences.shortcuts)
+            .with_usable(&settings.shortcuts.unwrap_or_default());
         let theme_mode = settings
             .theme
             .map_or(theme_mode, |theme| ThemeMode::from_pref(&theme));
@@ -1441,6 +1453,8 @@ impl SpikeApp {
             appearance_subscription: None,
             theme_mode,
             scroll_bars,
+            shortcuts,
+            key_edit: None,
             confirm_end_task,
             restore_last_page,
             refresh_ms,
@@ -1516,6 +1530,7 @@ impl SpikeApp {
         preferences.perf_resource = self.selected_resource.pref_value();
         preferences.theme = self.theme_mode.pref_value().to_string();
         preferences.scroll_bars = self.scroll_bars.pref_value().to_string();
+        preferences.shortcuts = self.shortcuts.entries();
         preferences.confirm_end_task = self.confirm_end_task;
         preferences.restore_last_page = self.restore_last_page;
         preferences.refresh_ms = self.refresh_ms;
@@ -1549,6 +1564,7 @@ impl SpikeApp {
             self.details_query_focused = false;
             self.services_query_focused = false;
             self.hidden_query_focused = false;
+            self.key_edit = None;
             self.persist_preferences(cx);
         }
         window.focus(&self.focus, cx);
@@ -1628,6 +1644,14 @@ impl SpikeApp {
         self.rebuild_rows();
     }
 
+    /// What `settings.json` says besides the open layout.
+    fn chosen(&self) -> Chosen {
+        Chosen {
+            theme: self.theme_mode,
+            shortcuts: self.shortcuts.clone(),
+        }
+    }
+
     /// Write settings and layouts without waiting for the timer.
     fn save_now(&mut self) -> std::io::Result<()> {
         self.preferences = self.current_preferences();
@@ -1636,7 +1660,7 @@ impl SpikeApp {
         let layouts = self
             .layout_store
             .save(&self.layouts, self.customize.is_none());
-        let shared = self.settings_store.save(self.theme_mode, &self.layouts);
+        let shared = self.settings_store.save(&self.chosen(), &self.layouts);
         self.keep_texts();
         settings.and(layouts).and(shared.map(|_| ()))
     }
@@ -1776,6 +1800,8 @@ impl SpikeApp {
         self.preferences = defaults;
         self.theme_mode = ThemeMode::Dark;
         self.scroll_bars = ScrollBarMode::default();
+        self.shortcuts = Shortcuts::default();
+        self.key_edit = None;
         self.confirm_end_task = true;
         self.restore_last_page = true;
         self.refresh_ms = 1000;
@@ -1915,11 +1941,8 @@ impl SpikeApp {
         self.send_command(command, cx);
     }
 
-    fn copy_selected_details(&mut self, cx: &mut Context<Self>) {
-        let Some(data) = self.selected_row() else {
-            return;
-        };
-        let details = process_details(&data.process, self.collected());
+    fn copy_details(&mut self, process: &ProcessSnapshot, cx: &mut Context<Self>) {
+        let details = process_details(process, self.collected());
         cx.write_to_clipboard(ClipboardItem::new_string(details));
         self.show_notice(true, "Process details copied to the clipboard.", cx);
     }
@@ -2081,18 +2104,6 @@ impl SpikeApp {
         let query = self.services_query.trim().to_ascii_lowercase();
         let services = &self.snapshot.as_ref()?.system.services;
         listed_service(services, name, &query).cloned()
-    }
-
-    fn request_end_selected_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(process) = self.selected_detail() else {
-            return;
-        };
-        let targets = vec![ProcessTarget {
-            key: process.key,
-            name: process.name.clone(),
-            efficiency_mode: process.efficiency_mode,
-        }];
-        self.open_end_dialog(&process, targets, false, window, cx);
     }
 
     fn tree_targets_for_process(&self, process: &ProcessSnapshot) -> Vec<ProcessTarget> {
@@ -2305,6 +2316,10 @@ impl SpikeApp {
             ModalState::None => {}
         }
 
+        if self.key_edit.is_some() {
+            self.handle_key_edit(event, cx);
+            return;
+        }
         if self.customizing() && self.switcher_menu.is_none() {
             self.handle_customize_key(event, cx);
             return;
@@ -2337,43 +2352,18 @@ impl SpikeApp {
             return;
         }
 
-        if control && !alt && key.eq_ignore_ascii_case("e") {
-            if self.view != View::Settings {
-                self.start_customizing(window, cx);
-            }
-            return;
-        }
-        if control && let Ok(number) = key.parse::<usize>() {
-            if let Some(view) = shortcut_view(number, &self.layouts.active().content) {
-                self.set_view(view, window, cx);
-            }
-            return;
-        }
-        if control && key == "," {
-            self.set_view(View::Settings, window, cx);
-            return;
-        }
-        if control && key.eq_ignore_ascii_case("f") {
-            if let Some(field) = self.view.page().and_then(SearchField::of) {
-                self.focus_search(field, window, cx);
-            }
+        if self.handle_shortcut(event, window, cx) {
             return;
         }
         if self.view == View::Performance {
             if !control && !alt {
                 match key {
-                    "[" | "up" => self.cycle_resource(-1, cx),
-                    "]" | "down" => self.cycle_resource(1, cx),
+                    "up" => self.cycle_resource(-1, cx),
+                    "down" => self.cycle_resource(1, cx),
                     "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => {
                         if let Ok(index) = key.parse::<usize>() {
                             self.select_resource_by_index(index.saturating_sub(1), cx);
                         }
-                    }
-                    "v" => {
-                        self.toggle_view_all(cx);
-                    }
-                    "a" => {
-                        self.toggle_all_adapters(cx);
                     }
                     "escape" if self.performance().view_all => self.toggle_view_all(cx),
                     _ => {}
@@ -2386,16 +2376,6 @@ impl SpikeApp {
             return;
         }
         if self.view == View::Details {
-            if control && key.eq_ignore_ascii_case("c") {
-                if let Some(process) = self.selected_detail() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(process_details(
-                        &process,
-                        self.collected(),
-                    )));
-                    self.show_notice(true, "Process details copied to the clipboard.", cx);
-                }
-                return;
-            }
             match key {
                 "down" => self.select_details_row(1, None, cx),
                 "up" => self.select_details_row(-1, None, cx),
@@ -2403,11 +2383,6 @@ impl SpikeApp {
                 "end" => self.select_details_row(0, Some(usize::MAX), cx),
                 "pageup" => self.select_details_row(-10, None, cx),
                 "pagedown" => self.select_details_row(10, None, cx),
-                "delete" => {
-                    if self.details_selected.is_some() {
-                        self.request_end_selected_details(window, cx);
-                    }
-                }
                 "escape" => {
                     if !self.details_query.is_empty() {
                         self.details_query.clear();
@@ -2466,13 +2441,6 @@ impl SpikeApp {
             }
             return;
         }
-        if control && key.eq_ignore_ascii_case("c") {
-            if self.selected.is_some() {
-                self.copy_selected_details(cx);
-            }
-            return;
-        }
-
         match key {
             "down" => self.select_process_row(1, None, cx),
             "up" => self.select_process_row(-1, None, cx),
@@ -2480,11 +2448,6 @@ impl SpikeApp {
             "end" => self.select_process_row(0, Some(usize::MAX), cx),
             "pageup" => self.select_process_row(-10, None, cx),
             "pagedown" => self.select_process_row(10, None, cx),
-            "delete" => {
-                if self.selected.is_some() {
-                    self.request_end_selected(window, cx);
-                }
-            }
             "enter" => self.toggle_selected_group(cx),
             "right" => self.step_row(true, cx),
             "left" => self.step_row(false, cx),
@@ -2791,7 +2754,7 @@ impl Render for SpikeApp {
                 .as_ref()
                 .is_some_and(|undo| undo.applies_to(&self.layouts));
             let undo_outside =
-                self.outside_notice.undo && self.outside.can_undo(&self.layouts, self.theme_mode);
+                self.outside_notice.undo && self.outside.can_undo(&self.layouts, &self.chosen());
             // It may have been approved or deleted in the meantime.
             let review = self.outside_notice.review.clone().filter(|id| {
                 let command = self.own_commands.get(id);
@@ -4057,6 +4020,15 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
         .px(px(if compact { 16.0 } else { 24.0 }))
         .py_4()
         .gap_4()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                // A click elsewhere is an answer too.
+                if this.key_edit.take().is_some() {
+                    cx.notify();
+                }
+            }),
+        )
         .child(settings_section(
             "Appearance",
             vec![
@@ -4080,6 +4052,10 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
         .child(settings_section(
             "Your commands",
             commands_settings(app, cx),
+        ))
+        .child(settings_section(
+            "Keyboard shortcuts",
+            keyboard_settings(app, cx),
         ))
         .child(settings_section("Files and AI tools", outside_settings(app, cx)))
         .child(settings_section(
@@ -4130,7 +4106,10 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
         .border_b_1()
         .border_color(rgb(0x2a2a2a))
         .child(page_title("Settings", title_switcher(app, cx)))
-        .child(div().text_xs().text_color(rgb(DIM)).child("Ctrl+,"));
+        .children(
+            app.shortcut_label(KeyAction::Settings)
+                .map(|keys| div().text_xs().text_color(rgb(DIM)).child(keys)),
+        );
 
     div()
         .flex()

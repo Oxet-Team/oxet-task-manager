@@ -6,7 +6,7 @@ use gpui::{
     px,
 };
 use tm_core::{
-    AppCommand, Area, CommandTarget, LayoutContent, ProcessTarget, own_command_id, part,
+    AppCommand, Area, CommandTarget, LayoutContent, Page, ProcessTarget, own_command_id, part,
 };
 
 use crate::customize::{customize_row, popup_row};
@@ -36,27 +36,11 @@ pub(crate) fn tab_view(id: &str) -> Option<View> {
     }
 }
 
-/// Ctrl+number stays tied to the same tab, whatever the order.
-const SHORTCUT_TABS: [&str; 4] = ["processes", "performance", "details", "services"];
-
-pub(crate) fn shortcut_view(number: usize, content: &LayoutContent) -> Option<View> {
-    let id = SHORTCUT_TABS.get(number.checked_sub(1)?)?;
-    content.shows(Area::Tabs, id).then(|| tab_view(id))?
-}
-
-/// Shortcut hints for the tabs that are shown.
-pub(crate) fn shortcut_hints(content: &LayoutContent) -> String {
-    SHORTCUT_TABS
-        .iter()
-        .enumerate()
-        .filter_map(|(index, id)| {
-            let tab = tm_core::part(Area::Tabs, id)?;
-            content
-                .shows(Area::Tabs, id)
-                .then(|| format!("Ctrl+{}  {}", index + 1, tab.label))
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+/// The view of a page, if the layout shows its tab.
+pub(crate) fn shown_tab(page: Page, content: &LayoutContent) -> Option<View> {
+    content
+        .shows(Area::Tabs, page.tab())
+        .then(|| tab_view(page.tab()))?
 }
 
 /// Leave a page the layout does not show. Settings is always available.
@@ -292,7 +276,7 @@ pub(crate) fn render_menu(
     if !ids.is_empty() {
         element = element.child(div().h(px(1.0)).w_full().bg(rgb(0x3a3a3a)).my_1());
     }
-    element.child(customize_row(cx)).into_any_element()
+    element.child(customize_row(app, cx)).into_any_element()
 }
 
 fn menu_part(id: &'static str, menu: &MenuState, cx: &mut Context<SpikeApp>) -> AnyElement {
@@ -592,9 +576,8 @@ mod tests {
     #[test]
     fn hidden_tabs_ignore_their_shortcut_and_are_left() {
         let content = simple();
-        assert!(shortcut_view(3, &content).is_none());
-        assert!(shortcut_view(1, &content) == Some(View::Processes));
-        assert!(shortcut_view(9, &content).is_none());
+        assert!(shown_tab(Page::Details, &content).is_none());
+        assert!(shown_tab(Page::Processes, &content) == Some(View::Processes));
         assert!(view_after_layout_change(View::Details, &content) == View::Processes);
         assert!(view_after_layout_change(View::Settings, &content) == View::Settings);
         assert!(view_after_layout_change(View::Performance, &content) == View::Performance);
@@ -605,7 +588,7 @@ mod tests {
         );
         assert!(view_after_layout_change(View::Services, &reordered) == View::Performance);
         // Shortcuts belong to the tab, not its position.
-        assert!(shortcut_view(1, &reordered) == Some(View::Processes));
+        assert!(shown_tab(Page::Processes, &reordered) == Some(View::Processes));
     }
 
     #[test]
