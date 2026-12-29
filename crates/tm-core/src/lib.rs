@@ -1,6 +1,7 @@
 //! Framework-free domain model, rate calculations, and query helpers for Oxet
 //! Task Manager.
 
+mod colors;
 mod command;
 mod devices;
 mod end_prompt;
@@ -18,6 +19,10 @@ mod section;
 mod tracker;
 mod tree;
 
+pub use colors::{
+    ColorEntries, ColorPart, Colors, Hsv, channels, color_entry, color_text, contrast, is_bright,
+    parse_color,
+};
 pub use command::{ActionResult, AppCommand, ProcessTarget, ServiceAction};
 pub use devices::{
     DeviceRef, DeviceSetup, GraphSize, ListSide, PerformanceSetup, Scope, device_refs,

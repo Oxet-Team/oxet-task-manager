@@ -7,8 +7,8 @@ use std::fmt;
 
 use serde_json::{Map, Value, json};
 use tm_core::{
-    Area, COMMAND_AREAS, DeviceKind, GraphSize, GroupBy, KeyAction, ListSide, Side, TabStyle,
-    catalog, one_line, own_command_id, part,
+    Area, COMMAND_AREAS, ColorPart, DeviceKind, GraphSize, GroupBy, KeyAction, ListSide, Side,
+    TabStyle, catalog, color_entry, one_line, own_command_id, part,
 };
 
 /// Larger files are not read. Oxet's own are far smaller.
@@ -25,6 +25,8 @@ pub(crate) struct Field {
 pub(crate) enum Shape {
     /// Only these fields, each of which can be left out.
     Object(Vec<Field>),
+    /// Such as "#e05a2b", or "default".
+    Color,
     /// Any names, or only the listed ones, all with the same kind of value.
     Map(Option<Vec<&'static str>>, Box<Shape>),
     List(Box<Shape>),
@@ -263,6 +265,14 @@ pub(crate) fn layout_shape() -> Shape {
     ])
 }
 
+fn colors() -> Shape {
+    Shape::Object(
+        ColorPart::ALL
+            .map(|part| field(part.id(), part.about(), Shape::Color))
+            .into(),
+    )
+}
+
 /// `settings.json`.
 pub(crate) fn settings_shape() -> Shape {
     Shape::Object(vec![
@@ -271,6 +281,14 @@ pub(crate) fn settings_shape() -> Shape {
             "theme",
             "Colors. \"system\" follows Windows.",
             Shape::Choice(vec!["dark", "light", "system"]),
+        ),
+        field(
+            "colors",
+            "Chosen colors of each theme, such as \"#e05a2b\". \"default\" is the usual one. What is left out stays as it is.",
+            Shape::Object(vec![
+                field("dark", "Colors of the dark theme", colors()),
+                field("light", "Colors of the light theme", colors()),
+            ]),
         ),
         field(
             "open_layout",
@@ -441,6 +459,13 @@ impl Checker<'_> {
             Shape::Text => match value.as_str() {
                 Some(_) => Ok(()),
                 None => Err(self.wrong(path, "text, in quotes")),
+            },
+            Shape::Color => match value.as_str().and_then(color_entry) {
+                Some(_) => Ok(()),
+                None => Err(self.wrong(
+                    path,
+                    "a color in quotes such as \"#e05a2b\", or \"default\"",
+                )),
             },
             Shape::Flag => match value.as_bool() {
                 Some(_) => Ok(()),
@@ -615,6 +640,10 @@ fn describe(shape: &Shape) -> Value {
         Shape::Column(area) => one_part(*area),
         Shape::Choice(choices) => json!({ "enum": choices }),
         Shape::Text => json!({ "type": "string" }),
+        Shape::Color => json!({
+            "type": "string",
+            "pattern": "^(#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})|default)$",
+        }),
         Shape::Flag => json!({ "type": "boolean" }),
         Shape::Width => json!({
             "type": "number",

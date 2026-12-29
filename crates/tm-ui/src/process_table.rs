@@ -214,11 +214,11 @@ fn heat(id: &str, process: &ProcessSnapshot, total_ram: u64) -> f32 {
 
 pub(crate) fn heat_hex(id: &str, process: &ProcessSnapshot, total_ram: u64) -> u32 {
     let t = heat(id, process, total_ram);
-    if theme::is_light() {
-        blend_hex(0xe8f1fb, 0xb6d7fa, t)
-    } else {
-        blend_hex(HEAT_BASE, HEAT_TOP, t)
-    }
+    blend_hex(
+        theme::theme_color(HEAT_BASE),
+        theme::theme_color(HEAT_TOP),
+        t,
+    )
 }
 
 /// System total shown above a metric column's name.
@@ -625,7 +625,7 @@ pub(crate) fn metric_cell(text: String, width: f32, bg: u32) -> gpui::Div {
         .flex_shrink_0()
         .h(px(26.0))
         .px_1()
-        .bg(rgb(bg))
+        .bg(theme::exact(bg))
         .text_color(rgb(color))
         .child(text)
 }

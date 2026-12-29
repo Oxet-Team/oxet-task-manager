@@ -12,7 +12,7 @@ use crate::layout_store::SwitcherPosition;
 use crate::process_table::text_tooltip;
 use crate::scroll_bar::scroll_area;
 use crate::tab_bar::{BarShape, bar_item, side_buttons, style_buttons};
-use crate::theme::rgb;
+use crate::theme::{MENU_LIT, ON_ACCENT, rgb};
 use crate::{
     DIM, MUTED, ModalState, SpikeApp, TEXT, accent_button, flat_action_button, flat_button,
     menu_button, settings_row,
@@ -37,7 +37,7 @@ fn element_id(kind: &str, id: &str) -> SharedString {
 
 fn reset_question(all: bool, layout: &str) -> String {
     if all {
-        "Reset all settings, keyboard shortcuts, Full, Simple and Gaming? Layouts you made are kept. This can't be undone."
+        "Reset all settings, colors, keyboard shortcuts, Full, Simple and Gaming? Layouts you made are kept. This can't be undone."
             .to_string()
     } else {
         format!("Reset {layout} to its original form? This can't be undone.")
@@ -306,7 +306,7 @@ pub(crate) fn render_switcher_menu(
             .h(px(ROW_HEIGHT))
             .px_3()
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(0x3a3a3a)))
+            .hover(|s| s.bg(rgb(MENU_LIT)))
     };
     let mut list = div()
         .id("tm-switcher-list")
@@ -387,7 +387,7 @@ impl Render for DraggedLayout {
             .py_1()
             .rounded_md()
             .bg(rgb(0x2f6fb0))
-            .text_color(rgb(0xffffff))
+            .text_color(rgb(ON_ACCENT))
             .text_sm()
             .child(self.name.clone())
     }
@@ -681,7 +681,7 @@ mod tests {
         );
         assert_eq!(
             reset_question(true, "Gaming"),
-            "Reset all settings, keyboard shortcuts, Full, Simple and Gaming? Layouts you made are kept. This can't be undone."
+            "Reset all settings, colors, keyboard shortcuts, Full, Simple and Gaming? Layouts you made are kept. This can't be undone."
         );
     }
 
