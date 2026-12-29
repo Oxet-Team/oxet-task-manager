@@ -1,10 +1,11 @@
-//! `settings.json`: the theme and the open layout, for people and tools.
+//! `settings.json`: the theme, the open layout and the changed shortcuts, for
+//! people and tools.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use tm_core::LayoutSet;
+use tm_core::{LayoutSet, Shortcuts};
 
 use crate::ThemeMode;
 use crate::format::{Mistake, check, settings_shape, without_mark};
@@ -18,6 +19,16 @@ pub(crate) struct Settings {
     pub theme: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_layout: Option<String>,
+    /// Keys by action. Only the changed ones when Oxet writes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcuts: Option<BTreeMap<String, String>>,
+}
+
+/// What the person chose in Oxet, besides the open layout.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Chosen {
+    pub theme: ThemeMode,
+    pub shortcuts: Shortcuts,
 }
 
 pub(crate) struct SettingsStore {
@@ -56,23 +67,31 @@ impl SettingsStore {
         }
     }
 
-    pub(crate) fn save(&mut self, theme: ThemeMode, set: &LayoutSet) -> std::io::Result<bool> {
+    pub(crate) fn save(&mut self, chosen: &Chosen, set: &LayoutSet) -> std::io::Result<bool> {
         let settings = Settings {
             version: 1,
-            theme: Some(theme.pref_value().to_string()),
+            theme: Some(chosen.theme.pref_value().to_string()),
             open_layout: Some(set.active().id.clone()),
+            shortcuts: chosen
+                .shortcuts
+                .any_changed()
+                .then(|| chosen.shortcuts.entries()),
         };
         self.file.write(serde_json::to_string_pretty(&settings)?)
     }
 
     /// What someone else changed, if it can be used. `None` for nothing.
-    pub(crate) fn outside(&mut self, set: &LayoutSet) -> Option<Result<Settings, Mistake>> {
+    pub(crate) fn outside(
+        &mut self,
+        set: &LayoutSet,
+        now: &Chosen,
+    ) -> Option<Result<Found, Mistake>> {
         let text = match self.file.look() {
             Look::Changed(text) => text,
             Look::Unusable(mistake) => return Some(Err(mistake)),
             Look::Same | Look::Gone | Look::Busy => return None,
         };
-        let result = read(&text, set);
+        let result = read(&text, set, now);
         match &result {
             Ok(_) => self.file.accept(text),
             Err(_) => self.file.refuse(text),
@@ -81,7 +100,14 @@ impl SettingsStore {
     }
 }
 
-fn read(text: &str, set: &LayoutSet) -> Result<Settings, Mistake> {
+/// What the file asks for, on top of what Oxet has now.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Found {
+    pub chosen: Chosen,
+    pub open_layout: Option<String>,
+}
+
+fn read(text: &str, set: &LayoutSet, now: &Chosen) -> Result<Found, Mistake> {
     let value = check(text, &settings_shape(), &BTreeSet::new())?;
     let settings: Settings =
         serde_json::from_value(value).map_err(|error| Mistake::new(error.to_string()))?;
@@ -99,13 +125,95 @@ fn read(text: &str, set: &LayoutSet) -> Result<Settings, Mistake> {
             known.join(", ")
         )));
     }
-    Ok(settings)
+    let shortcuts = now
+        .shortcuts
+        .with(&settings.shortcuts.unwrap_or_default())
+        .map_err(|mistake| Mistake {
+            line: line_of(text, &mistake.action),
+            message: mistake.message,
+        })?;
+    Ok(Found {
+        chosen: Chosen {
+            theme: settings
+                .theme
+                .map_or(now.theme, |theme| ThemeMode::from_pref(&theme)),
+            shortcuts,
+        },
+        open_layout: settings.open_layout,
+    })
+}
+
+/// The line of a shortcut in the file.
+fn line_of(text: &str, action: &str) -> Option<usize> {
+    let start = text.find("\"shortcuts\"")?;
+    let at = start + text[start..].find(&format!("\"{action}\""))?;
+    Some(text[..at].matches('\n').count() + 1)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::command_store::tests::Folder;
+
+    fn chosen(theme: ThemeMode) -> Chosen {
+        Chosen {
+            theme,
+            shortcuts: Shortcuts::default(),
+        }
+    }
+
+    #[test]
+    fn shortcuts_can_be_changed_from_outside() {
+        let folder = Folder::new("shared-shortcuts");
+        let path = folder.0.join("settings.json");
+        let mut store = SettingsStore::new(path.clone());
+        store.file.shared = true;
+        let set = LayoutSet::built_ins();
+        let mut now = chosen(ThemeMode::Dark);
+        assert!(store.save(&now, &set).unwrap());
+        // The usual ones are not in the file, so a later version can add some.
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("shortcuts")
+        );
+
+        std::fs::write(
+            &path,
+            r#"{ "shortcuts": { "pause": "F5", "search": "none" } }"#,
+        )
+        .unwrap();
+        now = store.outside(&set, &now).unwrap().unwrap().chosen;
+        assert_eq!(now.theme, ThemeMode::Dark);
+        assert!(store.save(&now, &set).unwrap());
+        let kept = SettingsStore::new(path.clone()).load(None);
+        assert_eq!(kept.shortcuts, Some(now.shortcuts.entries()));
+        assert_eq!(now.shortcuts.entries()["pause"], "f5");
+        assert_eq!(now.shortcuts.entries()["search"], "none");
+
+        for (text, line, reason) in [
+            (
+                "{ \"shortcuts\": {\n \"end_task\": \"x\" } }",
+                2,
+                "Hold Ctrl or Alt too",
+            ),
+            (
+                "{\n \"shortcuts\": {\n \"end_task\": \"f5\" } }",
+                3,
+                "\"pause\" uses f5 too",
+            ),
+            (
+                "{\n \"shortcuts\": { \"serch\": \"f6\" } }",
+                2,
+                "Did you mean \"search\"?",
+            ),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let mistake = store.outside(&set, &now).unwrap().unwrap_err();
+            assert!(mistake.message.contains(reason), "{mistake}");
+            assert_eq!(mistake.line, Some(line), "{mistake}");
+        }
+    }
 
     #[test]
     fn the_theme_and_the_open_layout_can_be_changed_from_outside() {
@@ -114,19 +222,18 @@ mod tests {
         let mut store = SettingsStore::new(path.clone());
         store.file.shared = true;
         let set = LayoutSet::built_ins();
+        let dark = chosen(ThemeMode::Dark);
+        let light = chosen(ThemeMode::Light);
         assert_eq!(store.load(None), Settings::default());
-        assert!(store.save(ThemeMode::Dark, &set).unwrap());
-        assert_eq!(store.outside(&set), None);
+        assert!(store.save(&dark, &set).unwrap());
+        assert_eq!(store.outside(&set, &dark), None);
 
         std::fs::write(&path, r#"{ "theme": "light" }"#).unwrap();
-        assert!(
-            !store.save(ThemeMode::Dark, &set).unwrap(),
-            "looked at first"
-        );
-        let settings = store.outside(&set).unwrap().unwrap();
-        assert_eq!(settings.theme.as_deref(), Some("light"));
-        assert_eq!(settings.open_layout, None);
-        assert!(store.save(ThemeMode::Light, &set).unwrap());
+        assert!(!store.save(&dark, &set).unwrap(), "looked at first");
+        let found = store.outside(&set, &dark).unwrap().unwrap();
+        assert_eq!(found.chosen, light);
+        assert_eq!(found.open_layout, None);
+        assert!(store.save(&light, &set).unwrap());
         assert_eq!(
             SettingsStore::new(path.clone()).load(None).theme.as_deref(),
             Some("light")
@@ -142,13 +249,13 @@ mod tests {
             ("", "not valid JSON"),
         ] {
             std::fs::write(&path, text).unwrap();
-            let mistake = store.outside(&set).unwrap().unwrap_err();
+            let mistake = store.outside(&set, &dark).unwrap().unwrap_err();
             assert!(mistake.message.contains(reason), "{mistake}");
-            assert_eq!(store.outside(&set), None, "named once");
+            assert_eq!(store.outside(&set, &dark), None, "named once");
         }
         // The text with the mistake is kept, and the file works again.
-        assert!(store.save(ThemeMode::Dark, &set).unwrap());
+        assert!(store.save(&dark, &set).unwrap());
         assert!(folder.0.join("settings.json.damaged").is_file());
-        assert_eq!(store.outside(&set), None);
+        assert_eq!(store.outside(&set, &dark), None);
     }
 }

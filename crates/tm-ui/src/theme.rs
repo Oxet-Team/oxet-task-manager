@@ -63,6 +63,7 @@ fn theme_color(hex: u32) -> u32 {
         0x2d6db5 => 0x9cc8f5, // heat top
         0x2f6fb0 => 0x2563eb, // accent button
         0x303030 => 0xe8e8e8, // button / baseline
+        0x31363d => 0xd6e6f8, // shortcut row under the mouse
         0x333333 => 0xd0d0d0, // table border
         0x33383c => 0xdbeafe, // selected row
         0x343434 => 0xd0d0d0, // borders / separators

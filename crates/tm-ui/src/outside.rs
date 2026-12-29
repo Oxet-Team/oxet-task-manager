@@ -22,12 +22,12 @@ use crate::format::Mistake;
 use crate::layout_store::{LayoutStore, LegacyTable, SharedSettings, write_safely};
 use crate::own_commands::row_button;
 use crate::scroll_bar::scroll_area;
-use crate::settings_store::SettingsStore;
+use crate::settings_store::{Chosen, SettingsStore};
 use crate::skill::skill_rows;
 use crate::theme::rgb;
 use crate::watch::Watcher;
 use crate::{
-    DIM, MUTED, ModalState, SpikeApp, TEXT, ThemeMode, UiPrefs, accent_button, flat_action_button,
+    DIM, MUTED, ModalState, SpikeApp, TEXT, UiPrefs, accent_button, flat_action_button,
     flat_button, format_started_time, menu_button, settings_row,
 };
 
@@ -90,17 +90,26 @@ impl Kept {
 /// One change from outside.
 struct Step {
     layouts: Touched,
-    theme_before: ThemeMode,
-    theme_after: ThemeMode,
+    before: Chosen,
+    after: Chosen,
 }
 
 impl Step {
-    fn new(before: (&LayoutSet, ThemeMode), after: (&LayoutSet, ThemeMode)) -> Self {
+    fn new(before: (&LayoutSet, &Chosen), after: (&LayoutSet, &Chosen)) -> Self {
         Self {
             layouts: Touched::between(before.0, after.0),
-            theme_before: before.1,
-            theme_after: after.1,
+            before: before.1.clone(),
+            after: after.1.clone(),
         }
+    }
+}
+
+/// A choice without a change to it. `None` if it is something else by now.
+fn take_back<T: Clone + PartialEq>(now: &T, before: &T, after: &T) -> Option<T> {
+    if before == after {
+        Some(now.clone())
+    } else {
+        (now == after).then(|| before.clone())
     }
 }
 
@@ -158,22 +167,18 @@ impl OutsideChanges {
 
     /// How things would be without the last change. `None` when there is
     /// none, or when the person has changed the same thing since.
-    fn without_last(
-        &self,
-        layouts: &LayoutSet,
-        theme: ThemeMode,
-    ) -> Option<(LayoutSet, ThemeMode)> {
+    fn without_last(&self, layouts: &LayoutSet, now: &Chosen) -> Option<(LayoutSet, Chosen)> {
         let step = self.steps.last()?;
-        let theme = match step.theme_before == step.theme_after {
-            true => theme,
-            false if theme == step.theme_after => step.theme_before,
-            false => return None,
+        let (before, after) = (&step.before, &step.after);
+        let chosen = Chosen {
+            theme: take_back(&now.theme, &before.theme, &after.theme)?,
+            shortcuts: take_back(&now.shortcuts, &before.shortcuts, &after.shortcuts)?,
         };
-        Some((step.layouts.take_back(layouts)?, theme))
+        Some((step.layouts.take_back(layouts)?, chosen))
     }
 
-    pub(crate) fn can_undo(&self, layouts: &LayoutSet, theme: ThemeMode) -> bool {
-        self.without_last(layouts, theme).is_some()
+    pub(crate) fn can_undo(&self, layouts: &LayoutSet, now: &Chosen) -> bool {
+        self.without_last(layouts, now).is_some()
     }
 }
 
@@ -188,6 +193,7 @@ struct Report {
     deleted: Vec<String>,
     opened: Option<String>,
     theme: bool,
+    shortcuts: bool,
     /// ID and name of commands that wait for an OK, the newest first.
     waiting: Vec<(String, String)>,
     mistakes: Vec<(String, Mistake)>,
@@ -208,7 +214,11 @@ impl Report {
 
     /// Whether the person sees something else now, which can be undone.
     fn changes(&self) -> bool {
-        self.theme || self.opened.is_some() || !self.changed.is_empty() || !self.new.is_empty()
+        self.theme
+            || self.shortcuts
+            || self.opened.is_some()
+            || !self.changed.is_empty()
+            || !self.new.is_empty()
     }
 
     fn text(&self) -> String {
@@ -235,6 +245,9 @@ impl Report {
         }
         if self.theme {
             said.push("The theme was changed outside Oxet.".to_string());
+        }
+        if self.shortcuts {
+            said.push("Keyboard shortcuts were changed outside Oxet.".to_string());
         }
         if !self.kept.is_empty() {
             said.push(format!(
@@ -303,7 +316,7 @@ impl Report {
 /// What the files say now, on top of what Oxet shows.
 struct Seen {
     layouts: LayoutSet,
-    theme: ThemeMode,
+    chosen: Chosen,
     report: Report,
     /// Someone is still writing one of the files.
     busy: bool,
@@ -312,13 +325,13 @@ struct Seen {
 fn look(
     (store, settings, commands): (&mut LayoutStore, &mut SettingsStore, &mut CommandStore),
     layouts: &LayoutSet,
-    theme: ThemeMode,
+    now: &Chosen,
     present: &[DeviceRef],
 ) -> Seen {
     let found = store.outside(layouts, present);
     let mut seen = Seen {
         layouts: layouts.clone(),
-        theme,
+        chosen: now.clone(),
         busy: found.busy,
         report: Report {
             kept: found.kept,
@@ -336,15 +349,14 @@ fn look(
         }
         seen.layouts.restore(layout);
     }
-    match settings.outside(&seen.layouts) {
+    match settings.outside(&seen.layouts, now) {
         None => {}
         Some(Err(mistake)) => report.mistakes.push(("settings.json".to_string(), mistake)),
-        Some(Ok(settings)) => {
-            if let Some(chosen) = settings.theme {
-                seen.theme = ThemeMode::from_pref(&chosen);
-                report.theme = seen.theme != theme;
-            }
-            if let Some(open) = settings.open_layout
+        Some(Ok(found)) => {
+            report.theme = found.chosen.theme != now.theme;
+            report.shortcuts = found.chosen.shortcuts != now.shortcuts;
+            seen.chosen = found.chosen;
+            if let Some(open) = found.open_layout
                 && open != layouts.active().id
             {
                 seen.layouts.switch(&open);
@@ -451,6 +463,7 @@ impl SpikeApp {
             return self.look_later(cx);
         }
         let present = self.present_refs();
+        let chosen = self.chosen();
         let seen = look(
             (
                 &mut self.layout_store,
@@ -458,7 +471,7 @@ impl SpikeApp {
                 &mut self.own_commands,
             ),
             &self.layouts,
-            self.theme_mode,
+            &chosen,
             &present,
         );
         if seen.busy {
@@ -484,11 +497,12 @@ impl SpikeApp {
             }
         }
         if report.changes() {
-            let before = (&self.layouts, self.theme_mode);
+            let before = (&self.layouts, &chosen);
             self.outside
-                .record(Step::new(before, (&seen.layouts, seen.theme)));
+                .record(Step::new(before, (&seen.layouts, &seen.chosen)));
             self.layouts = seen.layouts;
-            self.theme_mode = seen.theme;
+            self.theme_mode = seen.chosen.theme;
+            self.shortcuts = seen.chosen.shortcuts;
             self.after_layout_change();
         }
         write_json("last-change.json", &report.json(&local_time(now)));
@@ -575,6 +589,7 @@ impl SpikeApp {
             || self.menu.is_some()
             || self.switcher_menu.is_some()
             || self.popup_open()
+            || self.key_edit.is_some()
             || self.resizing.is_some()
     }
 
@@ -585,10 +600,11 @@ impl SpikeApp {
             // Customize mode has undo steps of its own.
             return cx.notify();
         }
-        if let Some((layouts, theme)) = self.outside.without_last(&self.layouts, self.theme_mode) {
+        if let Some((layouts, chosen)) = self.outside.without_last(&self.layouts, &self.chosen()) {
             self.outside.steps.pop();
             self.layouts = layouts;
-            self.theme_mode = theme;
+            self.theme_mode = chosen.theme;
+            self.shortcuts = chosen.shortcuts;
             self.after_layout_change();
             self.persist_preferences(cx);
         }
@@ -738,7 +754,7 @@ pub(crate) fn outside_settings(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> Ve
     // What was changed stays within reach after turning it off.
     rows.extend(waiting_rows(app, cx));
     if let Some(backup) = &app.backup {
-        let undo = app.outside.can_undo(&app.layouts, app.theme_mode);
+        let undo = app.outside.can_undo(&app.layouts, &app.chosen());
         let control = div()
             .flex()
             .flex_row()
@@ -861,8 +877,9 @@ pub(crate) fn restore_dialog(layouts: &[Layout], cx: &mut Context<SpikeApp>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ThemeMode;
     use crate::command_store::tests::Folder;
-    use tm_core::Area;
+    use tm_core::{Area, Shortcuts};
 
     struct Files {
         folder: Folder,
@@ -870,7 +887,7 @@ mod tests {
         settings: SettingsStore,
         commands: CommandStore,
         set: LayoutSet,
-        theme: ThemeMode,
+        chosen: Chosen,
         changes: OutsideChanges,
     }
 
@@ -882,7 +899,10 @@ mod tests {
                 settings: SettingsStore::new(folder.0.join("settings.json")),
                 commands: CommandStore::load(folder.0.join("commands.json")),
                 set: LayoutSet::built_ins(),
-                theme: ThemeMode::Dark,
+                chosen: Chosen {
+                    theme: ThemeMode::Dark,
+                    shortcuts: Shortcuts::default(),
+                },
                 changes: OutsideChanges::new().0,
                 folder,
             };
@@ -895,7 +915,7 @@ mod tests {
 
         fn save(&mut self) {
             self.layouts.save(&self.set, true).unwrap();
-            self.settings.save(self.theme, &self.set).unwrap();
+            self.settings.save(&self.chosen, &self.set).unwrap();
         }
 
         fn write(&self, name: &str, text: &str) {
@@ -905,22 +925,22 @@ mod tests {
         /// Like [`SpikeApp::look_outside`], without a window.
         fn look(&mut self) -> Report {
             let files = (&mut self.layouts, &mut self.settings, &mut self.commands);
-            let seen = look(files, &self.set, self.theme, &[]);
+            let seen = look(files, &self.set, &self.chosen, &[]);
             if seen.report.changes() {
-                let step = Step::new((&self.set, self.theme), (&seen.layouts, seen.theme));
+                let step = Step::new((&self.set, &self.chosen), (&seen.layouts, &seen.chosen));
                 self.changes.record(step);
-                (self.set, self.theme) = (seen.layouts, seen.theme);
+                (self.set, self.chosen) = (seen.layouts, seen.chosen);
             }
             self.save();
             seen.report
         }
 
         fn undo(&mut self) -> bool {
-            let Some(before) = self.changes.without_last(&self.set, self.theme) else {
+            let Some(before) = self.changes.without_last(&self.set, &self.chosen) else {
                 return false;
             };
             self.changes.steps.pop();
-            (self.set, self.theme) = before;
+            (self.set, self.chosen) = before;
             self.save();
             true
         }
@@ -947,18 +967,41 @@ mod tests {
         );
         assert_eq!(report.json("now")["ok"], true);
         assert_eq!(
-            (files.set.active().name.as_str(), files.theme),
+            (files.set.active().name.as_str(), files.chosen.theme),
             ("Stream", ThemeMode::Light)
         );
         assert!(files.look().is_empty(), "said once");
         assert!(files.undo());
-        assert_eq!((&files.set, files.theme), (&before, ThemeMode::Dark));
+        assert_eq!((&files.set, files.chosen.theme), (&before, ThemeMode::Dark));
         assert!(!files.folder.0.join("layouts/stream.json").exists());
         assert!(
             files.look().is_empty(),
             "undoing is not a change from outside"
         );
         assert!(!files.undo());
+    }
+
+    #[test]
+    fn shortcuts_from_outside_can_be_undone() {
+        let mut files = Files::new("shortcuts");
+        files.write("settings.json", r#"{ "shortcuts": { "pause": "f5" } }"#);
+        assert_eq!(
+            files.look().text(),
+            "Keyboard shortcuts were changed outside Oxet."
+        );
+        assert_eq!(files.chosen.shortcuts.entries()["pause"], "f5");
+        // A theme chosen since then has nothing to do with it.
+        files.chosen.theme = ThemeMode::Light;
+        files.save();
+        assert!(files.undo());
+        assert_eq!(files.chosen.shortcuts, Shortcuts::default());
+        assert_eq!(files.chosen.theme, ThemeMode::Light);
+        assert!(files.look().is_empty());
+
+        files.write("settings.json", r#"{ "shortcuts": { "pause": "f5" } }"#);
+        files.look();
+        files.chosen.shortcuts.clear(tm_core::KeyAction::Search);
+        assert!(!files.undo(), "the person changed them since");
     }
 
     #[test]
@@ -974,7 +1017,7 @@ mod tests {
         assert!(!files.undo());
         files.write("settings.json", r#"{ "theme": "light" }"#);
         files.look();
-        files.theme = ThemeMode::System;
+        files.chosen.theme = ThemeMode::System;
         assert!(!files.undo());
     }
 
@@ -1095,8 +1138,12 @@ mod tests {
     fn undo_steps_do_not_pile_up() {
         let (mut changes, _received) = OutsideChanges::new();
         let layouts = LayoutSet::built_ins();
+        let chosen = Chosen {
+            theme: ThemeMode::Dark,
+            shortcuts: Shortcuts::default(),
+        };
         for _ in 0..MAX_STEPS * 2 {
-            let now = (&layouts, ThemeMode::Dark);
+            let now = (&layouts, &chosen);
             changes.record(Step::new(now, now));
         }
         assert_eq!(changes.steps.len(), MAX_STEPS);

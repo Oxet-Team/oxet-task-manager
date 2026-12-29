@@ -6,6 +6,7 @@ mod devices;
 mod end_prompt;
 mod format;
 mod group;
+mod keys;
 mod layout;
 mod model;
 mod outside;
@@ -26,6 +27,7 @@ pub use format::{
     format_percent_header,
 };
 pub use group::{ProcessCategory, ProcessGroup, build_process_groups};
+pub use keys::{KeyAction, Keys, ShortcutMistake, Shortcuts};
 pub use layout::{
     EditHistory, HiddenPart, Layout, LayoutContent, LayoutError, LayoutSet, SavedSort, Side,
     TabBar, TabStyle,

@@ -9,8 +9,9 @@ use tm_core::{Area, PartSpec, Side, TabBar, TabStyle, part};
 use crate::customize::{
     Flow, Zone, add_chip, customize_row, editable, popup, popup_row, with_part_menu, with_zone_menu,
 };
+use crate::keyboard::shortcut_hints;
 use crate::layout_switcher::bar_switcher;
-use crate::process_parts::{shortcut_hints, tab_view};
+use crate::process_parts::tab_view;
 use crate::process_table::text_tooltip;
 use crate::scroll_bar::scroll_bars;
 use crate::theme::rgb;
@@ -245,7 +246,7 @@ fn extra(
         "logo" => logo(app, shape),
         "label" => small_text().child("MONITOR").into_any_element(),
         _ => small_text()
-            .child(shortcut_hints(content))
+            .child(shortcut_hints(&app.shortcuts, content))
             .into_any_element(),
     };
     Some(bar_part(app, shape, spec, body, cx))
@@ -430,7 +431,7 @@ pub(crate) fn bar_menu(
             cx,
         ));
     }
-    menu = menu.child(line()).child(customize_row(cx));
+    menu = menu.child(line()).child(customize_row(app, cx));
     Some(popup(at, 294.0, viewport, menu, cx))
 }
 

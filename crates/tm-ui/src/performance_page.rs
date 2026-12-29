@@ -225,7 +225,7 @@ pub(crate) fn device_menu(
                 .child(format!("Hide all {}", menu.kind.plural()))
         }))
         .children(add)
-        .child(customize_row(cx));
+        .child(customize_row(app, cx));
     Some(popup(menu.at, own + add_height, viewport, content, cx))
 }
 

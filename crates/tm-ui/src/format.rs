@@ -7,8 +7,8 @@ use std::fmt;
 
 use serde_json::{Map, Value, json};
 use tm_core::{
-    Area, COMMAND_AREAS, DeviceKind, GraphSize, GroupBy, ListSide, Side, TabStyle, catalog,
-    one_line, own_command_id, part,
+    Area, COMMAND_AREAS, DeviceKind, GraphSize, GroupBy, KeyAction, ListSide, Side, TabStyle,
+    catalog, one_line, own_command_id, part,
 };
 
 /// Larger files are not read. Oxet's own are far smaller.
@@ -276,6 +276,14 @@ pub(crate) fn settings_shape() -> Shape {
             "open_layout",
             "ID of the open layout: its file name without .json",
             Shape::Text,
+        ),
+        field(
+            "shortcuts",
+            "Keys by action, such as \"ctrl+shift+p\", \"f5\" or \"delete\". \"none\" is no shortcut, \"default\" the usual one. What is left out stays as it is.",
+            Shape::Map(
+                Some(KeyAction::ALL.map(KeyAction::id).to_vec()),
+                Box::new(Shape::Text),
+            ),
         ),
     ])
 }
