@@ -4830,6 +4830,8 @@ pub fn run(
                         SpikeApp::new(snapshots, commands, results, prefs, interval, needs, cx)
                     });
                     app.update(cx, |this, cx| {
+                        // Without this, no key works until the first click.
+                        window.focus(&this.focus, cx);
                         this.bounds_subscription =
                             Some(cx.observe_window_bounds(window, |this, window, cx| {
                                 this.capture_window_bounds(window, cx);
