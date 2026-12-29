@@ -8,7 +8,7 @@
 | [Performance](#performance) | [Layouts](#layouts) | [What the numbers mean](#what-the-numbers-mean) |
 | [Details](#details) | [Your own commands](#your-own-commands) | [Install, update, remove](#install-update-remove) |
 | [Services](#services) | [Files and AI tools](#files-and-ai-tools) | [Known limits](#known-limits) |
-| [Keyboard shortcuts](#keyboard-shortcuts), [Scroll bars](#scroll-bars) | [Replace Windows Task Manager](#replace-windows-task-manager) | [For developers](#for-developers) |
+| [Command center](#command-center), [Keyboard shortcuts](#keyboard-shortcuts), [Scroll bars](#scroll-bars) | [Replace Windows Task Manager](#replace-windows-task-manager) | [For developers](#for-developers) |
 
 ## Processes
 
@@ -99,6 +99,23 @@ One flat table with every process: name, PID, status, user name, CPU, RAM, commi
 
 All Windows services with their PID, description, status and group. **Start**, **Stop** and **Restart** are in the toolbar. Stop and Restart ask first, and most services need Oxet to run as administrator.
 
+## Command center
+
+Press <kbd>Ctrl</kbd>+<kbd>K</kbd> and type what you want. <kbd>↑</kbd> and <kbd>↓</kbd> choose, <kbd>Enter</kbd> uses it, and <kbd>Esc</kbd> closes it.
+
+| Type | To |
+|---|---|
+| A tab or a layout, such as `details` or `gaming` | Open it |
+| An action, such as `pause` or `group by` | Do it |
+| A program, or its PID | Select it in Processes, or in Details if Processes is hidden |
+| A setting, such as `theme` | Show it in Settings |
+| The name of [your own command](#your-own-commands) | Run it |
+
+- Actions for a process are for the selected one, and its name is beside them. To end a program, find it first, then press <kbd>Ctrl</kbd>+<kbd>K</kbd> again and type `end`.
+- Nothing skips a question: **End task** asks here too, unless you turned that off in Settings.
+- Words can be in any order, so `tree end` finds **End process tree**.
+- Buttons you hid from a layout can still be used here.
+
 ## Keyboard shortcuts
 
 You can change most of them in **Settings > Keyboard shortcuts**. These are the usual ones:
@@ -109,6 +126,7 @@ You can change most of them in **Settings > Keyboard shortcuts**. These are the 
 | <kbd>Ctrl</kbd>+<kbd>,</kbd> | Settings |
 | <kbd>Ctrl</kbd>+<kbd>E</kbd> | Customize mode |
 | <kbd>Ctrl</kbd>+<kbd>F</kbd>, or just type | Search |
+| <kbd>Ctrl</kbd>+<kbd>K</kbd> | [Command center](#command-center) |
 | <kbd>↑</kbd> <kbd>↓</kbd> <kbd>Home</kbd> <kbd>End</kbd> <kbd>PgUp</kbd> <kbd>PgDn</kbd> | Select a row |
 | <kbd>Enter</kbd> | Open or close a heading or group |
 | <kbd>→</kbd> <kbd>←</kbd> | Open and go in, close and go out |

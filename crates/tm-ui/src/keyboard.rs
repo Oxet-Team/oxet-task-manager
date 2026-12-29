@@ -61,13 +61,13 @@ fn try_keys(shortcuts: &mut Shortcuts, action: KeyAction, keys: Keys) -> Option<
 }
 
 /// The pressed keys. The Windows key belongs to Windows.
-fn pressed(event: &KeyDownEvent) -> Option<Keys> {
+pub(crate) fn pressed(event: &KeyDownEvent) -> Option<Keys> {
     let held = event.keystroke.modifiers;
     (!held.platform).then(|| Keys::new(held.control, held.alt, held.shift, &event.keystroke.key))
 }
 
 /// The tab an action opens.
-fn tab_of(action: KeyAction) -> Option<Page> {
+pub(crate) fn tab_of(action: KeyAction) -> Option<Page> {
     match action {
         KeyAction::Processes => Some(Page::Processes),
         KeyAction::Performance => Some(Page::Performance),
@@ -77,12 +77,14 @@ fn tab_of(action: KeyAction) -> Option<Page> {
     }
 }
 
-/// Shortcut hints for the tabs that are shown.
+/// Shortcut hints for the tabs that are shown and the Command center.
 pub(crate) fn shortcut_hints(shortcuts: &Shortcuts, content: &LayoutContent) -> String {
     KeyAction::ALL
         .into_iter()
         .filter_map(|action| {
-            shown_tab(tab_of(action)?, content)?;
+            if action != KeyAction::CommandCenter {
+                shown_tab(tab_of(action)?, content)?;
+            }
             let keys = shortcuts.keys(action)?;
             Some(format!("{}  {}", keys.label(), action.label()))
         })
@@ -108,7 +110,12 @@ impl SpikeApp {
         true
     }
 
-    fn run_shortcut(&mut self, action: KeyAction, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn run_shortcut(
+        &mut self,
+        action: KeyAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match action {
             KeyAction::Processes
             | KeyAction::Performance
@@ -130,6 +137,7 @@ impl SpikeApp {
                     self.focus_search(field, window, cx);
                 }
             }
+            KeyAction::CommandCenter => self.open_command_center(window, cx),
             KeyAction::RunTask => self.open_run_dialog(window, cx),
             KeyAction::Pause => {
                 self.paused = !self.paused;
@@ -172,7 +180,9 @@ impl SpikeApp {
     }
 
     /// The selected process, what End task ends, and what ending its tree does.
-    fn shortcut_target(&self) -> Option<(ProcessSnapshot, Vec<ProcessTarget>, Vec<ProcessTarget>)> {
+    pub(crate) fn shortcut_target(
+        &self,
+    ) -> Option<(ProcessSnapshot, Vec<ProcessTarget>, Vec<ProcessTarget>)> {
         match self.view {
             View::Processes => {
                 let data = self.selected_row()?;
@@ -532,11 +542,12 @@ mod tests {
         };
         assert_eq!(
             hints(&shortcuts, &set),
-            "Ctrl+1  Processes\nCtrl+2  Performance\nCtrl+3  Details\nCtrl+4  Services"
+            "Ctrl+1  Processes\nCtrl+2  Performance\nCtrl+3  Details\nCtrl+4  Services\nCtrl+K  Command center"
         );
         shortcuts.give(KeyAction::Details, Keys::parse("f3").unwrap());
         shortcuts.clear(KeyAction::Performance);
         set.hide(Area::Tabs, "services").unwrap();
+        shortcuts.clear(KeyAction::CommandCenter);
         assert_eq!(hints(&shortcuts, &set), "Ctrl+1  Processes\nF3  Details");
     }
 

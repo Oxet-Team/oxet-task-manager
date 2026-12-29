@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use gpui::{
     AnyElement, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Pixels, Point, ScrollStrategy, Styled, div, px,
+    Pixels, Point, ScrollStrategy, Styled, Window, div, px,
 };
 use tm_core::{
     Area, GroupBy, LayoutSet, ProcessKey, ProcessSnapshot, ProcessSort, ProcessTarget, Section,
@@ -16,7 +16,7 @@ use crate::customize::{Zone, customize_row, popup, popup_row};
 use crate::process_table::process_sort;
 use crate::theme::rgb;
 use crate::{
-    DIM, FlatProcess, FlatRow, MUTED, RowKind, SELECTED_BG, SpikeApp, TABLE_BG, TEXT,
+    DIM, FlatProcess, FlatRow, MUTED, RowKind, SELECTED_BG, SpikeApp, TABLE_BG, TEXT, View,
     process_targets,
 };
 
@@ -54,6 +54,30 @@ pub(crate) fn rows(source: &RowSource) -> Vec<FlatRow> {
         add_section(&mut rows, section, source);
     }
     rows
+}
+
+/// What has to be open to see a process: a heading, and what it is below.
+fn way_to(source: &RowSource, key: ProcessKey) -> (Option<String>, Vec<ProcessKey>) {
+    let rows = rows(&RowSource {
+        found: Some(HashSet::from([key])),
+        ..*source
+    });
+    let heading = rows
+        .iter()
+        .find_map(|row| row.heading())
+        .map(str::to_string);
+    let mut above = Vec::new();
+    let mut at = key;
+    while let Some(parent) = rows
+        .iter()
+        .find(|row| row.is(at))
+        .and_then(|row| row.process()?.parent)
+        .filter(|parent| !above.contains(parent))
+    {
+        above.push(parent);
+        at = parent;
+    }
+    (heading, above)
 }
 
 /// A row of the tree stands for one process only, so ending it never ends
@@ -256,6 +280,51 @@ impl SpikeApp {
         self.query_focused = false;
     }
 
+    /// Open Processes with a process selected and in sight.
+    pub(crate) fn show_in_processes(
+        &mut self,
+        key: ProcessKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.query.clear();
+        self.set_view(View::Processes, window, cx);
+        let layout = self.layouts.active();
+        let by = layout.content.group_by;
+        let (heading, above) = way_to(
+            &RowSource {
+                processes: &self.processes,
+                sort: process_sort(&layout.content),
+                by,
+                found: None,
+                closed_headings: None,
+                open_groups: &self.expanded,
+                closed_branches: &self.closed_branches,
+            },
+            key,
+        );
+        let closed = self.preferences.closed_headings.get_mut(&layout.id);
+        if let Some(heading) = heading
+            && closed.is_some_and(|closed| closed.remove(&heading))
+        {
+            self.persist_preferences(cx);
+        }
+        for parent in above {
+            if by == GroupBy::StartedBy {
+                self.closed_branches.remove(&parent);
+            } else {
+                self.expanded.insert(parent);
+            }
+        }
+        self.rebuild_rows();
+        if let Some(index) = self.rows.iter().position(|row| row.is(key)) {
+            self.select_row(index, cx);
+            // The list keeps sorting itself, so leave room above and below.
+            self.list_scroll
+                .scroll_to_item(index, ScrollStrategy::Center);
+        }
+    }
+
     fn select_row(&mut self, index: usize, cx: &mut Context<Self>) {
         match self.rows.get(index).map(|row| &row.kind) {
             Some(RowKind::Process(data)) => {
@@ -329,7 +398,7 @@ impl SpikeApp {
         cx.notify();
     }
 
-    fn set_group_by(&mut self, by: GroupBy, cx: &mut Context<Self>) {
+    pub(crate) fn set_group_by(&mut self, by: GroupBy, cx: &mut Context<Self>) {
         self.group_menu = None;
         self.update_layouts(cx, |layouts| choose(layouts, by));
         // Keep the selected process in sight. It moved to another heading.
@@ -644,6 +713,32 @@ mod tests {
         assert!(setup.shape().is_empty());
         setup.found = None;
         assert_eq!(setup.shape()[..2], ["Apps (1)", "Background processes (1)"]);
+    }
+
+    #[test]
+    fn a_process_can_be_brought_into_sight() {
+        let way = |by, pid| {
+            let closed_branches = HashSet::from([key(1)]);
+            let (heading, above) = way_to(
+                &RowSource {
+                    processes: &browser(),
+                    sort: ProcessSort::default(),
+                    by,
+                    found: None,
+                    closed_headings: None,
+                    open_groups: &HashSet::new(),
+                    closed_branches: &closed_branches,
+                },
+                key(pid),
+            );
+            (heading, above.iter().map(|key| key.pid).collect::<Vec<_>>())
+        };
+        let apps = || Some("type:apps".to_string());
+        assert_eq!(way(GroupBy::Type, 3), (apps(), vec![1]));
+        assert_eq!(way(GroupBy::Type, 1), (apps(), vec![]));
+        assert_eq!(way(GroupBy::StartedBy, 4), (None, vec![1]));
+        // It has ended.
+        assert_eq!(way(GroupBy::Type, 99), (None, vec![]));
     }
 
     #[test]

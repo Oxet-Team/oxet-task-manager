@@ -36,7 +36,7 @@ pub(crate) fn service_value(id: &str, service: &ServiceSnapshot) -> String {
 }
 
 /// Whether an action makes sense for the selected service.
-fn can_run(action: ServiceAction, service: Option<&ServiceSnapshot>) -> bool {
+pub(crate) fn can_run(action: ServiceAction, service: Option<&ServiceSnapshot>) -> bool {
     let Some(service) = service else {
         return false;
     };

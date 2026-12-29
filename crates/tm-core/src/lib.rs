@@ -4,6 +4,7 @@
 mod command;
 mod devices;
 mod end_prompt;
+mod find;
 mod format;
 mod group;
 mod keys;
@@ -22,6 +23,7 @@ pub use devices::{
     DeviceRef, DeviceSetup, GraphSize, ListSide, PerformanceSetup, Scope, device_refs,
 };
 pub use end_prompt::{EndPrompt, end_task_prompt};
+pub use find::match_rank;
 pub use format::{
     format_bytes, format_disk_rate, format_gpu_percent, format_network_rate, format_percent,
     format_percent_header,
