@@ -235,6 +235,8 @@ impl LayoutContent {
             lists: kind
                 .areas()
                 .into_iter()
+                // The CPU and RAM have no small graphs.
+                .filter(|area| Area::ALL.contains(area))
                 .map(|area| (area, self.parts(area).to_vec()))
                 .collect(),
             graph_size: self.graph_size(kind, &Scope::Shared),

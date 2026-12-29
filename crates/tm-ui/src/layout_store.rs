@@ -1681,6 +1681,9 @@ mod tests {
             DeviceKind::Disk,
             GraphSize::Small,
         );
+        for (id, kind) in [("cpu", DeviceKind::Cpu), ("ram", DeviceKind::Ram)] {
+            set.set_graph_size(&Scope::Device(id.to_string()), kind, GraphSize::Small);
+        }
         set.hide_kind(DeviceKind::Gpu, &[]).unwrap();
         store.save(&set, true).unwrap();
         for id in ids(&set) {
@@ -1688,6 +1691,20 @@ mod tests {
             let checked = check(&text, &layout_shape(), &BTreeSet::new());
             assert!(checked.is_ok(), "{id}: {checked:?}");
         }
+    }
+
+    #[test]
+    fn lists_that_0_3_7_wrote_by_mistake_are_fine() {
+        let (dir, mut store, set) = shared();
+        dir.write(
+            "full.json",
+            r#"{ "content": { "pages": { "performance": { "own": { "cpu": {
+                "parts": { "cpu_graphs": [], "cpu_sections": ["numbers"] } } } } } } }"#,
+        );
+        let found = store.outside(&set, &[]);
+        assert!(found.mistakes.is_empty(), "{:?}", found.mistakes);
+        let lists = &found.layouts[0].content.performance.own["cpu"].lists;
+        assert_eq!(lists.len(), 1);
     }
 
     #[test]

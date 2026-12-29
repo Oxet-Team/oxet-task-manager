@@ -135,6 +135,8 @@ pub(crate) fn layout_shape() -> Shape {
                     .into_iter()
                     .filter(|area| area.device_kind().is_some())
                     .map(parts)
+                    // Oxet 0.3.7 and older wrote these by mistake.
+                    .chain(["cpu_graphs", "ram_graphs"].map(|key| field(key, "Not used", Ignored)))
                     .collect(),
             ),
         ),
