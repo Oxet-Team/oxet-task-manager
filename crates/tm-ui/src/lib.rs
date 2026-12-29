@@ -1,6 +1,7 @@
 //! GPUI presentation layer for Oxet Task Manager.
 
 mod app_logo;
+mod command_center;
 mod command_dialog;
 mod command_store;
 mod customize;
@@ -23,6 +24,7 @@ mod reveal;
 mod scroll_bar;
 mod search_box;
 mod services_page;
+mod settings_finder;
 mod settings_store;
 mod shared_file;
 mod shortcuts;
@@ -42,6 +44,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use app_logo::AppLogo;
+use command_center::{CommandCenter, command_center};
 use command_dialog::{CommandDraft, command_dialog};
 use command_store::CommandStore;
 use customize::{
@@ -81,10 +84,11 @@ use process_table::{
     CellContext, ResizeDrag, column_widths, lead_column, render_cell, render_header,
 };
 use reveal::{PartScrolls, RevealRequest};
-use scroll_bar::{ScrollBarMode, scroll_area, set_scroll_bar_mode};
+use scroll_bar::{ScrollBarMode, scroll_area, scroll_bars, set_scroll_bar_mode};
 use search_box::{SearchField, search_keeps_focus};
 use serde::{Deserialize, Serialize};
 use services_page::services_view;
+use settings_finder::{FOUND_BG, FoundSetting, found_marker, set_found_setting};
 use settings_store::{Chosen, SettingsStore};
 #[cfg(windows)]
 pub use shortcuts::create_desktop_shortcut;
@@ -126,7 +130,7 @@ const DETAILS_DIALOG_H: f32 = 552.0;
 const NOTICE_DURATION: Duration = Duration::from_secs(4);
 const HISTORY_LEN: usize = 60;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
     Processes,
     Performance,
@@ -1087,6 +1091,8 @@ struct MenuState {
 #[derive(Clone)]
 enum ModalState {
     None,
+    /// Ctrl+K.
+    Center(Box<CommandCenter>),
     EndTask {
         prompt: EndPrompt,
         targets: Vec<ProcessTarget>,
@@ -1161,6 +1167,9 @@ struct SpikeApp {
     details_h_scroll: ScrollHandle,
     services_h_scroll: ScrollHandle,
     part_scrolls: PartScrolls,
+    center_reveal: RevealRequest,
+    /// The setting that the Command center opened.
+    found_setting: Option<FoundSetting>,
     spots: Spots,
     logo: Option<AppLogo>,
     /// Toolbar buttons show only their icon.
@@ -1442,6 +1451,8 @@ impl SpikeApp {
             details_h_scroll: ScrollHandle::new(),
             services_h_scroll: ScrollHandle::new(),
             part_scrolls: PartScrolls::default(),
+            center_reveal: RevealRequest::default(),
+            found_setting: None,
             spots: Spots::default(),
             logo: None,
             icon_toolbar: false,
@@ -1561,6 +1572,9 @@ impl SpikeApp {
             self.menu = None;
             self.modal = ModalState::None;
             self.query_focused = false;
+            self.found_setting = None;
+            // Settings starts at the top.
+            self.part_scrolls.settings = ScrollHandle::new();
             self.details_query_focused = false;
             self.services_query_focused = false;
             self.hidden_query_focused = false;
@@ -1569,6 +1583,30 @@ impl SpikeApp {
         }
         window.focus(&self.focus, cx);
         cx.notify();
+    }
+
+    /// Open Settings at one of its titles.
+    fn show_setting(&mut self, title: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_view(View::Settings, window, cx);
+        let reveal = RevealRequest::default();
+        reveal.set(true);
+        self.found_setting = Some(FoundSetting {
+            title,
+            reveal,
+            scroll: self.part_scrolls.settings.clone(),
+        });
+    }
+
+    /// Open Details with a process selected.
+    fn show_in_details(&mut self, key: ProcessKey, window: &mut Window, cx: &mut Context<Self>) {
+        self.details_query.clear();
+        self.set_view(View::Details, window, cx);
+        self.details_selected = Some(key);
+        let rows = self.filtered_details();
+        if let Some(index) = rows.iter().position(|process| process.key == key) {
+            self.details_scroll
+                .scroll_to_item(index, ScrollStrategy::Center);
+        }
     }
 
     fn persist_preferences(&mut self, cx: &mut Context<Self>) {
@@ -2190,7 +2228,15 @@ impl SpikeApp {
             .as_deref()
             .filter(|ch| !ch.chars().any(char::is_control));
 
+        // The Enter that opened a dialog is not an answer to it.
+        if event.is_held && key == "enter" && !matches!(self.modal, ModalState::None) {
+            return;
+        }
         match self.modal.clone() {
+            ModalState::Center(_) => {
+                self.handle_center_key(event, window, cx);
+                return;
+            }
             ModalState::RunTask { .. } => {
                 if key == "escape" {
                     self.modal = ModalState::None;
@@ -2851,6 +2897,9 @@ impl Render for SpikeApp {
             .children(customize_popups(self, viewport, cx));
 
         match modal_state {
+            ModalState::Center(center) => {
+                root = root.children(command_center(self, &center, viewport, cx));
+            }
             ModalState::Command(draft) => {
                 let room = viewport.height.as_f32() - 24.0;
                 let card = command_dialog(&draft, room, cx);
@@ -3833,8 +3882,20 @@ fn detail_cell(text: String, width: f32, align_right: bool, color: u32) -> AnyEl
     cell.into_any_element()
 }
 
+/// Show which setting was looked up. The background goes a little past the
+/// text, which stays where it is.
+fn light_up(part: gpui::Div, found: bool) -> gpui::Div {
+    if found {
+        part.mx(px(-12.0)).px(px(12.0)).bg(rgb(FOUND_BG))
+    } else {
+        part
+    }
+}
+
 fn settings_row(title: &str, description: &str, control: AnyElement) -> AnyElement {
-    div()
+    let found = found_marker(title);
+    light_up(div().relative(), found.is_some())
+        .children(found)
         .flex()
         .flex_row()
         .items_center()
@@ -3869,7 +3930,9 @@ fn settings_row(title: &str, description: &str, control: AnyElement) -> AnyEleme
 }
 
 fn settings_section(title: &str, rows: Vec<AnyElement>) -> AnyElement {
-    let mut section = div().flex().flex_col().w_full().child(
+    let found = found_marker(title);
+    let section = light_up(div().relative().flex().flex_col(), found.is_some());
+    let mut section = section.children(found).child(
         div()
             .pt_2()
             .text_xs()
@@ -3884,6 +3947,7 @@ fn settings_section(title: &str, rows: Vec<AnyElement>) -> AnyElement {
 }
 
 fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> AnyElement {
+    set_found_setting(app.found_setting.clone());
     let integration = app
         .snapshot
         .as_ref()
@@ -4016,6 +4080,7 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
         .flex_col()
         .flex_1()
         .min_h(px(0.0))
+        .track_scroll(&app.part_scrolls.settings)
         .overflow_y_scroll()
         .px(px(if compact { 16.0 } else { 24.0 }))
         .py_4()
@@ -4024,7 +4089,8 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
             MouseButton::Left,
             cx.listener(|this, _, _, cx| {
                 // A click elsewhere is an answer too.
-                if this.key_edit.take().is_some() {
+                let found = this.found_setting.take().is_some();
+                if this.key_edit.take().is_some() || found {
                     cx.notify();
                 }
             }),
@@ -4118,7 +4184,12 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
         .min_w(px(0.0))
         .min_h(px(0.0))
         .child(header)
-        .child(scroll_area("settings-bar", Axis::Vertical, content))
+        .child(scroll_bars(
+            "settings-bar",
+            content,
+            Some(&app.part_scrolls.settings),
+            None,
+        ))
         .into_any_element()
 }
 

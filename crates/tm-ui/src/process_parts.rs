@@ -362,9 +362,7 @@ fn menu_part(id: &'static str, menu: &MenuState, cx: &mut Context<SpikeApp>) -> 
                 "Open in Details",
                 cx.listener(move |this, _, window, cx| {
                     this.menu = None;
-                    this.details_selected = Some(key);
-                    this.details_query.clear();
-                    this.set_view(View::Details, window, cx);
+                    this.show_in_details(key, window, cx);
                 }),
             )
             .into_any_element()

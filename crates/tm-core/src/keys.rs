@@ -122,6 +122,7 @@ pub enum KeyAction {
     Settings,
     Customize,
     Search,
+    CommandCenter,
     RunTask,
     Pause,
     EndTask,
@@ -136,7 +137,7 @@ pub enum KeyAction {
 }
 
 impl KeyAction {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Processes,
         Self::Performance,
         Self::Details,
@@ -144,6 +145,7 @@ impl KeyAction {
         Self::Settings,
         Self::Customize,
         Self::Search,
+        Self::CommandCenter,
         Self::RunTask,
         Self::Pause,
         Self::EndTask,
@@ -167,6 +169,7 @@ impl KeyAction {
             Self::Settings => "settings",
             Self::Customize => "customize",
             Self::Search => "search",
+            Self::CommandCenter => "command_center",
             Self::RunTask => "run_task",
             Self::Pause => "pause",
             Self::EndTask => "end_task",
@@ -194,6 +197,7 @@ impl KeyAction {
             Self::Settings => "Settings",
             Self::Customize => "Customize",
             Self::Search => "Search",
+            Self::CommandCenter => "Command center",
             Self::RunTask => "Run new task",
             Self::Pause => "Pause or resume",
             Self::EndTask => "End task",
@@ -217,6 +221,7 @@ impl KeyAction {
             Self::Settings => "ctrl+,",
             Self::Customize => "ctrl+e",
             Self::Search => "ctrl+f",
+            Self::CommandCenter => "ctrl+k",
             Self::EndTask => "delete",
             Self::CopyDetails => "ctrl+c",
             Self::PreviousDevice => "[",
@@ -244,6 +249,7 @@ impl KeyAction {
             | Self::Settings
             | Self::Customize
             | Self::Search
+            | Self::CommandCenter
             | Self::RunTask => None,
             Self::Pause => Some(&[Page::Processes, Page::Performance]),
             Self::EndTask
@@ -262,7 +268,8 @@ impl KeyAction {
         matches!(self, Self::PreviousDevice | Self::NextDevice)
     }
 
-    fn works_on(self, page: Option<Page>) -> bool {
+    /// Whether it does something on a page. `None` as the page is Settings.
+    pub fn works_on(self, page: Option<Page>) -> bool {
         match (self.pages(), page) {
             (None, _) => true,
             (Some(pages), Some(page)) => pages.contains(&page),
@@ -658,6 +665,18 @@ mod tests {
     }
 
     #[test]
+    fn new_shortcuts_of_oxet_give_way_to_ones_in_use() {
+        // From before the Command center existed.
+        let read = Shortcuts::default().with_usable(&entries(&[("search", "ctrl+k")]));
+        assert_eq!(read.keys(KeyAction::Search), Some(keys("ctrl+k")));
+        assert_eq!(read.keys(KeyAction::CommandCenter), None);
+        assert_eq!(
+            Shortcuts::default().action(&keys("ctrl+k"), None),
+            Some(KeyAction::CommandCenter)
+        );
+    }
+
+    #[test]
     fn a_cleared_shortcut_stays_cleared() {
         let mut shortcuts = Shortcuts::default();
         shortcuts.clear(KeyAction::EndTask);
@@ -674,7 +693,7 @@ mod tests {
     #[test]
     fn a_file_changes_only_what_it_names() {
         let start = Shortcuts::default()
-            .with(&entries(&[("pause", "f5"), ("search", "ctrl+k")]))
+            .with(&entries(&[("pause", "f5"), ("search", "ctrl+j")]))
             .unwrap();
         let next = start
             .with(&entries(&[("search", "default"), ("run_task", "Ctrl+N")]))

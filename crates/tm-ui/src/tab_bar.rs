@@ -146,6 +146,17 @@ pub(crate) fn bar_item(
     }
 }
 
+/// Element ID and icon of a tab.
+pub(crate) fn tab_look(view: View) -> (&'static str, &'static str) {
+    match view {
+        View::Processes => ("tm-nav-processes", "\u{E8FD}"),
+        View::Performance => ("tm-nav-performance", "\u{E9D2}"),
+        View::Details => ("tm-nav-details", "\u{E8A5}"),
+        View::Services => ("tm-nav-services", "\u{E90F}"),
+        View::Settings => ("tm-nav-settings", "\u{E713}"),
+    }
+}
+
 fn tab_item(
     app: &SpikeApp,
     shape: BarShape,
@@ -153,13 +164,7 @@ fn tab_item(
     cx: &mut Context<SpikeApp>,
 ) -> Option<AnyElement> {
     let target = tab_view(tab.id)?;
-    let (id, glyph) = match target {
-        View::Processes => ("tm-nav-processes", "\u{E8FD}"),
-        View::Performance => ("tm-nav-performance", "\u{E9D2}"),
-        View::Details => ("tm-nav-details", "\u{E8A5}"),
-        View::Services => ("tm-nav-services", "\u{E90F}"),
-        View::Settings => return None,
-    };
+    let (id, glyph) = tab_look(target);
     let item = bar_item(shape, id, glyph, tab.label.to_string(), app.view == target)
         .on_mouse_down(
             MouseButton::Left,

@@ -63,7 +63,7 @@ fn asks_first(command: &OwnCommand) -> bool {
     command.ask || command.admin
 }
 
-fn target_of(process: &ProcessSnapshot) -> CommandTarget {
+pub(crate) fn target_of(process: &ProcessSnapshot) -> CommandTarget {
     CommandTarget {
         process: ProcessTarget {
             key: process.key,
@@ -85,7 +85,7 @@ impl SpikeApp {
     }
 
     /// Whether a command can be used right now.
-    fn command_works(&self, id: &str) -> bool {
+    pub(crate) fn command_works(&self, id: &str) -> bool {
         self.own_commands
             .get(id)
             .is_some_and(|command| !command.needs_process() || self.command_target().is_some())

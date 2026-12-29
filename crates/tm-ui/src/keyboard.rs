@@ -12,10 +12,13 @@ use crate::own_commands::row_button;
 use crate::process_parts::shown_tab;
 use crate::search_box::SearchField;
 use crate::theme::rgb;
-use crate::{DIM, MUTED, SpikeApp, TEXT, View, flat_action_button, settings_row};
+use crate::{DIM, MUTED, SpikeApp, TEXT, View, flat_action_button, process_targets, settings_row};
 
 /// Behind the shortcut under the mouse, and the one being changed.
 const ROW_LIT: u32 = 0x31363d;
+
+/// A process, what End task ends, and what ending its tree does.
+pub(crate) type ActionTarget = (ProcessSnapshot, Vec<ProcessTarget>, Vec<ProcessTarget>);
 
 /// What Settings is waiting for while someone changes a shortcut.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,13 +64,13 @@ fn try_keys(shortcuts: &mut Shortcuts, action: KeyAction, keys: Keys) -> Option<
 }
 
 /// The pressed keys. The Windows key belongs to Windows.
-fn pressed(event: &KeyDownEvent) -> Option<Keys> {
+pub(crate) fn pressed(event: &KeyDownEvent) -> Option<Keys> {
     let held = event.keystroke.modifiers;
     (!held.platform).then(|| Keys::new(held.control, held.alt, held.shift, &event.keystroke.key))
 }
 
 /// The tab an action opens.
-fn tab_of(action: KeyAction) -> Option<Page> {
+pub(crate) fn tab_of(action: KeyAction) -> Option<Page> {
     match action {
         KeyAction::Processes => Some(Page::Processes),
         KeyAction::Performance => Some(Page::Performance),
@@ -77,12 +80,14 @@ fn tab_of(action: KeyAction) -> Option<Page> {
     }
 }
 
-/// Shortcut hints for the tabs that are shown.
+/// Shortcut hints for the tabs that are shown and the Command center.
 pub(crate) fn shortcut_hints(shortcuts: &Shortcuts, content: &LayoutContent) -> String {
     KeyAction::ALL
         .into_iter()
         .filter_map(|action| {
-            shown_tab(tab_of(action)?, content)?;
+            if action != KeyAction::CommandCenter {
+                shown_tab(tab_of(action)?, content)?;
+            }
             let keys = shortcuts.keys(action)?;
             Some(format!("{}  {}", keys.label(), action.label()))
         })
@@ -108,7 +113,12 @@ impl SpikeApp {
         true
     }
 
-    fn run_shortcut(&mut self, action: KeyAction, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn run_shortcut(
+        &mut self,
+        action: KeyAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match action {
             KeyAction::Processes
             | KeyAction::Performance
@@ -130,38 +140,19 @@ impl SpikeApp {
                     self.focus_search(field, window, cx);
                 }
             }
+            KeyAction::CommandCenter => self.open_command_center(window, cx),
             KeyAction::RunTask => self.open_run_dialog(window, cx),
             KeyAction::Pause => {
                 self.paused = !self.paused;
                 cx.notify();
             }
-            KeyAction::EndTask => {
-                if let Some((process, targets, _)) = self.shortcut_target() {
-                    self.open_end_dialog(&process, targets, false, window, cx);
-                }
-            }
-            KeyAction::EndTree => {
-                if let Some((process, _, tree)) = self.shortcut_target() {
-                    self.open_end_dialog(&process, tree, true, window, cx);
-                }
-            }
-            KeyAction::Efficiency => {
-                if let Some((_, targets, _)) = self.shortcut_target() {
-                    let enabled = !targets.iter().all(|target| target.efficiency_mode);
-                    self.send_command(AppCommand::SetEfficiencyMode { targets, enabled }, cx);
-                }
-            }
-            KeyAction::OpenLocation => {
-                if let Some((process, _, _)) = self.shortcut_target()
-                    && let Some(path) = process.executable_path.clone()
-                {
-                    let display_name = process.display_name().to_string();
-                    self.send_command(AppCommand::OpenFileLocation { display_name, path }, cx);
-                }
-            }
-            KeyAction::CopyDetails => {
-                if let Some((process, _, _)) = self.shortcut_target() {
-                    self.copy_details(&process, cx);
+            KeyAction::EndTask
+            | KeyAction::EndTree
+            | KeyAction::Efficiency
+            | KeyAction::OpenLocation
+            | KeyAction::CopyDetails => {
+                if let Some(target) = self.shortcut_target() {
+                    self.run_on(action, target, window, cx);
                 }
             }
             KeyAction::PreviousDevice => self.cycle_resource(-1, cx),
@@ -171,8 +162,34 @@ impl SpikeApp {
         }
     }
 
-    /// The selected process, what End task ends, and what ending its tree does.
-    fn shortcut_target(&self) -> Option<(ProcessSnapshot, Vec<ProcessTarget>, Vec<ProcessTarget>)> {
+    /// Run an action for a process.
+    pub(crate) fn run_on(
+        &mut self,
+        action: KeyAction,
+        (process, targets, tree): ActionTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            KeyAction::EndTask => self.open_end_dialog(&process, targets, false, window, cx),
+            KeyAction::EndTree => self.open_end_dialog(&process, tree, true, window, cx),
+            KeyAction::Efficiency => {
+                let enabled = !targets.iter().all(|target| target.efficiency_mode);
+                self.send_command(AppCommand::SetEfficiencyMode { targets, enabled }, cx);
+            }
+            KeyAction::OpenLocation => {
+                if let Some(path) = process.executable_path.clone() {
+                    let display_name = process.display_name().to_string();
+                    self.send_command(AppCommand::OpenFileLocation { display_name, path }, cx);
+                }
+            }
+            KeyAction::CopyDetails => self.copy_details(&process, cx),
+            _ => {}
+        }
+    }
+
+    /// The selected process.
+    pub(crate) fn shortcut_target(&self) -> Option<ActionTarget> {
         match self.view {
             View::Processes => {
                 let data = self.selected_row()?;
@@ -181,16 +198,17 @@ impl SpikeApp {
             }
             View::Details => {
                 let process = self.selected_detail()?;
-                let tree = self.tree_targets_for_process(&process);
-                let target = ProcessTarget {
-                    key: process.key,
-                    name: process.name.clone(),
-                    efficiency_mode: process.efficiency_mode,
-                };
-                Some((process, vec![target], tree))
+                Some(self.only_process(process))
             }
             _ => None,
         }
+    }
+
+    /// One process, without the others of its program.
+    pub(crate) fn only_process(&self, process: ProcessSnapshot) -> ActionTarget {
+        let tree = self.tree_targets_for_process(&process);
+        let targets = process_targets(&[&process]);
+        (process, targets, tree)
     }
 
     /// The keys of an action as shown on screen, if it has any.
@@ -532,11 +550,12 @@ mod tests {
         };
         assert_eq!(
             hints(&shortcuts, &set),
-            "Ctrl+1  Processes\nCtrl+2  Performance\nCtrl+3  Details\nCtrl+4  Services"
+            "Ctrl+1  Processes\nCtrl+2  Performance\nCtrl+3  Details\nCtrl+4  Services\nCtrl+K  Command center"
         );
         shortcuts.give(KeyAction::Details, Keys::parse("f3").unwrap());
         shortcuts.clear(KeyAction::Performance);
         set.hide(Area::Tabs, "services").unwrap();
+        shortcuts.clear(KeyAction::CommandCenter);
         assert_eq!(hints(&shortcuts, &set), "Ctrl+1  Processes\nF3  Details");
     }
 
