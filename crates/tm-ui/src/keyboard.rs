@@ -12,10 +12,13 @@ use crate::own_commands::row_button;
 use crate::process_parts::shown_tab;
 use crate::search_box::SearchField;
 use crate::theme::rgb;
-use crate::{DIM, MUTED, SpikeApp, TEXT, View, flat_action_button, settings_row};
+use crate::{DIM, MUTED, SpikeApp, TEXT, View, flat_action_button, process_targets, settings_row};
 
 /// Behind the shortcut under the mouse, and the one being changed.
 const ROW_LIT: u32 = 0x31363d;
+
+/// A process, what End task ends, and what ending its tree does.
+pub(crate) type ActionTarget = (ProcessSnapshot, Vec<ProcessTarget>, Vec<ProcessTarget>);
 
 /// What Settings is waiting for while someone changes a shortcut.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,33 +146,13 @@ impl SpikeApp {
                 self.paused = !self.paused;
                 cx.notify();
             }
-            KeyAction::EndTask => {
-                if let Some((process, targets, _)) = self.shortcut_target() {
-                    self.open_end_dialog(&process, targets, false, window, cx);
-                }
-            }
-            KeyAction::EndTree => {
-                if let Some((process, _, tree)) = self.shortcut_target() {
-                    self.open_end_dialog(&process, tree, true, window, cx);
-                }
-            }
-            KeyAction::Efficiency => {
-                if let Some((_, targets, _)) = self.shortcut_target() {
-                    let enabled = !targets.iter().all(|target| target.efficiency_mode);
-                    self.send_command(AppCommand::SetEfficiencyMode { targets, enabled }, cx);
-                }
-            }
-            KeyAction::OpenLocation => {
-                if let Some((process, _, _)) = self.shortcut_target()
-                    && let Some(path) = process.executable_path.clone()
-                {
-                    let display_name = process.display_name().to_string();
-                    self.send_command(AppCommand::OpenFileLocation { display_name, path }, cx);
-                }
-            }
-            KeyAction::CopyDetails => {
-                if let Some((process, _, _)) = self.shortcut_target() {
-                    self.copy_details(&process, cx);
+            KeyAction::EndTask
+            | KeyAction::EndTree
+            | KeyAction::Efficiency
+            | KeyAction::OpenLocation
+            | KeyAction::CopyDetails => {
+                if let Some(target) = self.shortcut_target() {
+                    self.run_on(action, target, window, cx);
                 }
             }
             KeyAction::PreviousDevice => self.cycle_resource(-1, cx),
@@ -179,10 +162,34 @@ impl SpikeApp {
         }
     }
 
-    /// The selected process, what End task ends, and what ending its tree does.
-    pub(crate) fn shortcut_target(
-        &self,
-    ) -> Option<(ProcessSnapshot, Vec<ProcessTarget>, Vec<ProcessTarget>)> {
+    /// Run an action for a process.
+    pub(crate) fn run_on(
+        &mut self,
+        action: KeyAction,
+        (process, targets, tree): ActionTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            KeyAction::EndTask => self.open_end_dialog(&process, targets, false, window, cx),
+            KeyAction::EndTree => self.open_end_dialog(&process, tree, true, window, cx),
+            KeyAction::Efficiency => {
+                let enabled = !targets.iter().all(|target| target.efficiency_mode);
+                self.send_command(AppCommand::SetEfficiencyMode { targets, enabled }, cx);
+            }
+            KeyAction::OpenLocation => {
+                if let Some(path) = process.executable_path.clone() {
+                    let display_name = process.display_name().to_string();
+                    self.send_command(AppCommand::OpenFileLocation { display_name, path }, cx);
+                }
+            }
+            KeyAction::CopyDetails => self.copy_details(&process, cx),
+            _ => {}
+        }
+    }
+
+    /// The selected process.
+    pub(crate) fn shortcut_target(&self) -> Option<ActionTarget> {
         match self.view {
             View::Processes => {
                 let data = self.selected_row()?;
@@ -191,16 +198,17 @@ impl SpikeApp {
             }
             View::Details => {
                 let process = self.selected_detail()?;
-                let tree = self.tree_targets_for_process(&process);
-                let target = ProcessTarget {
-                    key: process.key,
-                    name: process.name.clone(),
-                    efficiency_mode: process.efficiency_mode,
-                };
-                Some((process, vec![target], tree))
+                Some(self.only_process(process))
             }
             _ => None,
         }
+    }
+
+    /// One process, without the others of its program.
+    pub(crate) fn only_process(&self, process: ProcessSnapshot) -> ActionTarget {
+        let tree = self.tree_targets_for_process(&process);
+        let targets = process_targets(&[&process]);
+        (process, targets, tree)
     }
 
     /// The keys of an action as shown on screen, if it has any.

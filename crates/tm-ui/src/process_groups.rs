@@ -56,6 +56,24 @@ pub(crate) fn rows(source: &RowSource) -> Vec<FlatRow> {
     rows
 }
 
+/// Each program as one row, with everything that belongs to it.
+pub(crate) fn programs(processes: &[ProcessSnapshot]) -> Vec<FlatProcess> {
+    let rows = rows(&RowSource {
+        processes,
+        sort: ProcessSort::default(),
+        by: GroupBy::Nothing,
+        found: None,
+        closed_headings: None,
+        open_groups: &HashSet::new(),
+        closed_branches: &HashSet::new(),
+    });
+    let programs = rows.into_iter().filter_map(|row| match row.kind {
+        RowKind::Process(data) => Some(data),
+        RowKind::Section { .. } => None,
+    });
+    programs.collect()
+}
+
 /// What has to be open to see a process: a heading, and what it is below.
 fn way_to(source: &RowSource, key: ProcessKey) -> (Option<String>, Vec<ProcessKey>) {
     let rows = rows(&RowSource {

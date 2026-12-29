@@ -9,12 +9,13 @@ use gpui::{
     px,
 };
 use tm_core::{
-    AppCommand, Approval, GroupBy, KeyAction, Page, ProcessKey, ProcessSnapshot, ServiceAction,
-    match_rank,
+    AppCommand, Approval, GroupBy, KeyAction, Page, ProcessKey, ProcessSnapshot, ProcessTarget,
+    ServiceAction, match_rank,
 };
 
-use crate::keyboard::{pressed, tab_of};
-use crate::own_commands::COMMAND_ICON;
+use crate::keyboard::{ActionTarget, pressed, tab_of};
+use crate::own_commands::{COMMAND_ICON, target_of};
+use crate::process_groups::programs;
 use crate::process_parts::shown_tab;
 use crate::reveal::reveal_marker;
 use crate::scroll_bar::scroll_bars;
@@ -24,7 +25,7 @@ use crate::settings_finder::{RUN_AS_ADMIN, SETTINGS};
 use crate::tab_bar::tab_look;
 use crate::text_field::{FieldKey, TextField};
 use crate::theme::rgb;
-use crate::{DIM, ModalState, SpikeApp, TEXT, View};
+use crate::{DIM, ModalState, SpikeApp, TEXT, View, process_targets};
 
 /// More are not worth scrolling through: typing another letter is faster.
 const MOST: usize = 50;
@@ -46,6 +47,91 @@ enum Does {
     Layout(String),
     Setting(&'static str),
     Process(ProcessKey),
+    /// Do something with a program that was typed beside it.
+    To(Act, Program),
+}
+
+/// What can be done with a program that is not selected.
+#[derive(Debug, Clone, PartialEq)]
+enum Act {
+    Key(KeyAction),
+    Own { id: String, name: String },
+}
+
+impl Act {
+    /// What to type for it, in small letters.
+    fn names(&self) -> Vec<String> {
+        let names: &[&str] = match self {
+            Self::Own { name, .. } => &[name],
+            Self::Key(KeyAction::EndTask) => &["end task", "end", "kill", "close", "stop"],
+            Self::Key(KeyAction::EndTree) => &["end process tree", "end tree", "kill tree"],
+            Self::Key(KeyAction::Efficiency) => &[
+                "efficiency mode",
+                "efficiency",
+                "turn on efficiency mode",
+                "turn off efficiency mode",
+            ],
+            Self::Key(KeyAction::OpenLocation) => &["open file location", "file location"],
+            Self::Key(KeyAction::CopyDetails) => &["copy details", "copy"],
+            Self::Key(_) => &[],
+        };
+        let words = |name: &&str| {
+            let name = name.to_lowercase();
+            name.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        names.iter().map(words).collect()
+    }
+
+    /// The entry for doing it with a program, if that works.
+    fn entry(
+        &self,
+        process: &ProcessSnapshot,
+        targets: &[ProcessTarget],
+        alone: bool,
+    ) -> Option<Entry> {
+        let key = process.key;
+        let does = Does::To(self.clone(), Program { key, alone });
+        let entry = match self {
+            Self::Own { name, .. } => Entry::new(Kind::Own, name, does),
+            Self::Key(action) => {
+                Entry::new(Kind::Action, name_for(*action, process, targets)?, does)
+            }
+        };
+        let name = process.display_name();
+        let mut about = if name == process.name {
+            format!("{name} · PID {}", key.pid)
+        } else {
+            format!("{name} · {} · PID {}", process.name, key.pid)
+        };
+        let all = matches!(self, Self::Key(KeyAction::EndTask | KeyAction::Efficiency));
+        if all && targets.len() > 1 {
+            about += &format!(" · {} processes", targets.len());
+        }
+        Some(entry.about(about))
+    }
+}
+
+/// What an action for a process is called right now, if it works.
+fn name_for(
+    action: KeyAction,
+    process: &ProcessSnapshot,
+    targets: &[ProcessTarget],
+) -> Option<&'static str> {
+    match action {
+        KeyAction::OpenLocation if process.executable_path.is_none() => None,
+        KeyAction::Efficiency if targets.iter().all(|target| target.efficiency_mode) => {
+            Some("Turn off efficiency mode")
+        }
+        _ => Some(action.label()),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Program {
+    key: ProcessKey,
+    /// Only this process, because its PID was typed. Otherwise everything the
+    /// program's row in Processes stands for.
+    alone: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +219,67 @@ fn find(entries: Vec<Entry>, typed: &str) -> (Vec<Entry>, usize) {
     (found.collect(), count)
 }
 
+/// Entries for an action and a program typed together, such as "end steam".
+/// The action's name has to be complete, so that a few letters cannot mean a
+/// program and what to do with it at once.
+fn find_together(typed: &str, acts: &[Act], processes: &[ProcessSnapshot]) -> Vec<Entry> {
+    let typed = typed.to_lowercase();
+    let typed = typed.split_whitespace().collect::<Vec<_>>().join(" ");
+    let names: Vec<Vec<String>> = acts.iter().map(Act::names).collect();
+    // Someone who is still typing the name of an action wants that action.
+    let services = ["start service", "stop service", "restart service"];
+    let mut whole = names.iter().flatten().map(String::as_str).chain(services);
+    if whole.any(|name| name.starts_with(&typed)) {
+        return Vec::new();
+    }
+    // The name of the program can be after the action or before it.
+    let rests: Vec<(&Act, String)> = acts
+        .iter()
+        .zip(&names)
+        .flat_map(|(act, names)| {
+            let typed = &typed;
+            names.iter().flat_map(move |name| {
+                let after = typed.strip_prefix(name.as_str());
+                let after = after.filter(|rest| rest.starts_with(' '));
+                let before = typed.strip_suffix(name.as_str());
+                let before = before.filter(|rest| rest.ends_with(' '));
+                let rests = after.into_iter().chain(before);
+                rests.map(move |rest| (act, rest.trim().to_string()))
+            })
+        })
+        .collect();
+    if rests.is_empty() {
+        return Vec::new();
+    }
+
+    let programs = programs(processes);
+    let mut found: Vec<(u8, String, Entry)> = Vec::new();
+    for act in acts {
+        let rests = || rests.iter().filter(|(of, _)| *of == act);
+        for process in processes {
+            let pid = process.key.pid.to_string();
+            if rests().any(|(_, rest)| *rest == pid) {
+                let targets = process_targets(&[process]);
+                let entry = act.entry(process, &targets, true);
+                found.extend(entry.map(|entry| (0, String::new(), entry)));
+            }
+        }
+        for data in &programs {
+            let process = &data.process;
+            let name = process.display_name();
+            let rank = rests()
+                .filter_map(|(_, rest)| match_rank(rest, &name, &process.name))
+                .min();
+            if let Some(rank) = rank {
+                let entry = act.entry(process, &data.targets, false);
+                found.extend(entry.map(|entry| (rank, name.to_lowercase(), entry)));
+            }
+        }
+    }
+    found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    found.into_iter().map(|(_, _, entry)| entry).collect()
+}
+
 /// The row after a key press, if the key moves through the list.
 fn next_row(row: usize, count: usize, key: &str, shift: bool) -> Option<usize> {
     let last = count.saturating_sub(1);
@@ -191,9 +338,19 @@ impl SpikeApp {
         let typed = center.typed.text().to_string();
         let mut entries = self.center_actions();
         entries.extend(self.center_processes());
+        // What fits as a whole comes first.
+        let together = find_together(&typed, &self.center_acts(), &self.processes);
         let (mut found, count) = find(entries, &typed);
+        let count = count + together.len();
+        found.extend(together);
+        found.truncate(MOST);
         for entry in &mut found {
-            if let Does::Process(key) = entry.does {
+            let key = match entry.does {
+                Does::Process(key) => Some(key),
+                Does::To(_, program) => Some(program.key),
+                _ => None,
+            };
+            if let Some(key) = key {
                 let process = self.processes.iter().find(|process| process.key == key);
                 let path = process.and_then(|process| process.executable_path.clone());
                 entry.icon = self.resolve_icon(path.as_deref());
@@ -308,17 +465,13 @@ impl SpikeApp {
             _ if !needs_process(action) => entry(action.label()),
             _ => {
                 let (process, targets, _) = self.shortcut_target()?;
-                if action == KeyAction::OpenLocation && process.executable_path.is_none() {
-                    return None;
-                }
-                let on = targets.iter().all(|target| target.efficiency_mode);
-                let entry = match action {
-                    KeyAction::Efficiency if on => entry("Turn off efficiency mode"),
-                    KeyAction::EndTask => entry(action.label()).also("kill close stop"),
-                    KeyAction::EndTree => entry(action.label()).also("kill close stop task"),
-                    _ => entry(action.label()),
+                let entry = entry(name_for(action, &process, &targets)?);
+                let also = match action {
+                    KeyAction::EndTask => "kill close stop",
+                    KeyAction::EndTree => "kill close stop task",
+                    _ => "",
                 };
-                entry.about(process.display_name())
+                entry.also(also).about(process.display_name())
             }
         })
     }
@@ -404,6 +557,33 @@ impl SpikeApp {
         }
     }
 
+    /// What can be done with a program whose name is typed too.
+    fn center_acts(&self) -> Vec<Act> {
+        let own =
+            self.own_commands.all().iter().filter(|command| {
+                command.approval == Approval::Approved && command.needs_process()
+            });
+        let own = own.map(|command| Act::Own {
+            id: command.id.clone(),
+            name: command.name.clone(),
+        });
+        let actions = KeyAction::ALL.into_iter().filter(|key| needs_process(*key));
+        actions.map(Act::Key).chain(own).collect()
+    }
+
+    /// The program as it is now. None if it has ended.
+    fn program_target(&self, program: Program) -> Option<ActionTarget> {
+        if program.alone {
+            let mut processes = self.processes.iter();
+            let process = processes.find(|process| process.key == program.key)?;
+            return Some(self.only_process(process.clone()));
+        }
+        let mut programs = programs(&self.processes).into_iter();
+        let data = programs.find(|data| data.process.key == program.key)?;
+        let tree = self.tree_targets_for(&data);
+        Some((data.process, data.targets, tree))
+    }
+
     /// Do what a row says.
     fn run_found(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
         let ModalState::Center(center) = &self.modal else {
@@ -445,6 +625,13 @@ impl SpikeApp {
             }
             Does::Layout(id) => self.switch_layout(&id, cx),
             Does::Setting(title) => self.show_setting(title, window, cx),
+            Does::To(act, program) => match (self.program_target(program), act) {
+                (None, _) => self.show_notice(false, gone, cx),
+                (Some(target), Act::Key(action)) => self.run_on(action, target, window, cx),
+                (Some((process, _, _)), Act::Own { id, .. }) => {
+                    self.run_own(&id, Some(target_of(&process)), window, cx);
+                }
+            },
             Does::Process(key) => {
                 if !self.processes.iter().any(|process| process.key == key) {
                     self.show_notice(false, gone, cx);
@@ -485,7 +672,7 @@ pub(crate) fn command_center(
     let empty = center.typed.text().is_empty();
     let selected = center.typed.is_selected();
     let text = if empty {
-        "|Type an action, a process or a setting".to_string()
+        "|Type an action or a program, or both, such as \"end steam\"".to_string()
     } else {
         center.typed.shown(true, (width / 9.0) as usize)
     };
@@ -715,6 +902,98 @@ mod tests {
         ];
         let (found, _) = find(entries, "end task");
         assert_eq!(found[0].kind, Kind::Action);
+    }
+
+    fn process(pid: u32, parent: u32, name: &str) -> ProcessSnapshot {
+        ProcessSnapshot {
+            name: name.to_string(),
+            description: None,
+            ..crate::process_table::tests::process(pid, parent)
+        }
+    }
+
+    /// "name about" of what is found for the End actions and one own command.
+    fn together(typed: &str) -> Vec<String> {
+        let acts = [
+            Act::Key(KeyAction::EndTask),
+            Act::Key(KeyAction::EndTree),
+            Act::Key(KeyAction::Efficiency),
+            Act::Own {
+                id: "scan".to_string(),
+                name: "Scan it".to_string(),
+            },
+        ];
+        let processes = [
+            process(10, 0, "steamwebhelper.exe"),
+            process(20, 0, "Steam"),
+            process(21, 20, "Steam"),
+            process(30, 0, "Task Host"),
+        ];
+        find_together(typed, &acts, &processes)
+            .iter()
+            .map(|entry| format!("{}: {}", entry.name, entry.about))
+            .collect()
+    }
+
+    #[test]
+    fn an_action_and_a_program_can_be_typed_together() {
+        let end = [
+            "End task: Steam · PID 20 · 2 processes",
+            "End task: steamwebhelper.exe · PID 10",
+        ];
+        for typed in [
+            "end steam",
+            "End Task steam",
+            "steam end",
+            "  kill   STEAM ",
+        ] {
+            assert_eq!(together(typed), end, "{typed}");
+        }
+        assert_eq!(
+            together("end process tree steamweb"),
+            ["End process tree: steamwebhelper.exe · PID 10"]
+        );
+        assert_eq!(together("scan it host"), ["Scan it: Task Host · PID 30"]);
+        assert!(together("end nothing").is_empty());
+        assert!(together("steam").is_empty());
+        // "end" is not a word of its own here.
+        assert!(together("endsteam").is_empty());
+    }
+
+    /// Someone who is still typing "end task" means the selected process, not
+    /// a program with "task" in its name.
+    #[test]
+    fn the_name_of_an_action_is_not_a_program() {
+        for typed in [
+            "end",
+            "end t",
+            "end task",
+            "end  task ",
+            "stop serv",
+            "stop service",
+        ] {
+            assert!(together(typed).is_empty(), "{typed}");
+        }
+        assert_eq!(together("end task ho"), ["End task: Task Host · PID 30"]);
+        assert_eq!(together("end host"), ["End task: Task Host · PID 30"]);
+    }
+
+    #[test]
+    fn a_pid_means_that_process_only() {
+        let found = |typed| {
+            let processes = [process(20, 0, "Steam"), process(21, 20, "Steam")];
+            let does = find_together(typed, &[Act::Key(KeyAction::EndTask)], &processes);
+            does.into_iter().map(|entry| entry.does).collect::<Vec<_>>()
+        };
+        let end = |pid, alone| {
+            let key = process(pid, 0, "").key;
+            Does::To(Act::Key(KeyAction::EndTask), Program { key, alone })
+        };
+        assert_eq!(found("end 21"), [end(21, true)]);
+        assert_eq!(found("end 20"), [end(20, true)]);
+        assert_eq!(found("end steam"), [end(20, false)]);
+        // Part of a PID could be any process.
+        assert!(found("end 2").is_empty());
     }
 
     #[test]

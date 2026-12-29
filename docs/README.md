@@ -107,11 +107,14 @@ Press <kbd>Ctrl</kbd>+<kbd>K</kbd> and type what you want. <kbd>↑</kbd> and <k
 |---|---|
 | A tab or a layout, such as `details` or `gaming` | Open it |
 | An action, such as `pause` or `group by` | Do it |
+| An action and a program, such as `end steam` | Do it with that program |
 | A program, or its PID | Select it in Processes, or in Details if Processes is hidden |
 | A setting, such as `theme` | Show it in Settings |
 | The name of [your own command](#your-own-commands) | Run it |
 
-- Actions for a process are for the selected one, and its name is beside them. To end a program, find it first, then press <kbd>Ctrl</kbd>+<kbd>K</kbd> again and type `end`.
+- With a program, you can use `end`, `kill`, `close` or `stop`, `end process tree`, `efficiency`, `open file location`, `copy details`, and your own commands that use a process. The program can also come first, as in `steam end`.
+- `end steam` ends everything that belongs to Steam's row in Processes. With a PID, as in `end 4120`, it ends only that process.
+- Without a program, these actions are for the selected process, and its name is beside them.
 - Nothing skips a question: **End task** asks here too, unless you turned that off in Settings.
 - Words can be in any order, so `tree end` finds **End process tree**.
 - Buttons you hid from a layout can still be used here.

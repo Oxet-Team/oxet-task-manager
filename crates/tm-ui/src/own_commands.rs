@@ -63,7 +63,7 @@ fn asks_first(command: &OwnCommand) -> bool {
     command.ask || command.admin
 }
 
-fn target_of(process: &ProcessSnapshot) -> CommandTarget {
+pub(crate) fn target_of(process: &ProcessSnapshot) -> CommandTarget {
     CommandTarget {
         process: ProcessTarget {
             key: process.key,
