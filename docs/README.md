@@ -206,6 +206,16 @@ A layout is a complete setup: tabs, columns, toolbars, menus and the Performance
 - **Reset layout** brings back how the layout was at first. **Restore built-in layouts** brings back ones you deleted.
 - Oxet only collects what the open layout shows, so a small layout is lighter.
 
+### Share a layout
+
+**Settings > Layouts > Share layouts** saves the current layout to a file with **Export…**. Send that file to someone, and they add it with **Import…**. Both are in the [Command center](#command-center) too: type `export` or `import`.
+
+- An imported layout is always a new one. It opens right away, replaces nothing, and **Undo** takes it out again.
+- **These files cannot run anything.** Your own commands are not in them, and Oxet leaves out any command that somebody else put in.
+- **They say nothing about your PC.** What you set for a single disk, network adapter or GPU is left out, because that would name its model. What you set for all of them, for the CPU and for RAM is in the file.
+- If a file has a mistake, Oxet says what is wrong and in which line, and adds nothing.
+- Colors and shortcuts belong to all layouts, so they are not in the file.
+
 ## Colors
 
 **Settings > Colors** changes Oxet's own colors: 16 of them, from the window and its texts to the graph of each device. Click one, then drag in the picker or type a code such as `#e05a2b`. All of Oxet shows it while you choose.
@@ -278,7 +288,7 @@ Each file in `layouts` is one layout, and a new file is a new layout. Use small 
 }
 ```
 
-To share a layout, send its file. The other person puts it in the same folder.
+To send a layout to someone, use [Export](#share-a-layout) instead of its file here, which can name the devices of your PC.
 
 | What happens | What Oxet does |
 |---|---|

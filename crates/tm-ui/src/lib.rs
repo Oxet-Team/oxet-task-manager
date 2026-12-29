@@ -27,6 +27,7 @@ mod search_box;
 mod services_page;
 mod settings_finder;
 mod settings_store;
+mod share;
 mod shared_file;
 mod shortcuts;
 mod skill;

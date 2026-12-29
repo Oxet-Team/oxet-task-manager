@@ -11,6 +11,7 @@ use crate::customize::customize_row;
 use crate::layout_store::SwitcherPosition;
 use crate::process_table::text_tooltip;
 use crate::scroll_bar::scroll_area;
+use crate::share::share_row;
 use crate::tab_bar::{BarShape, bar_item, side_buttons, style_buttons};
 use crate::theme::{MENU_LIT, ON_ACCENT, rgb};
 use crate::{
@@ -433,6 +434,7 @@ pub(crate) fn layouts_settings(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> Ve
                 cx.listener(|this, _, window, cx| this.start_customizing(window, cx)),
             ),
         ),
+        share_row(cx),
         settings_row(
             "Tabs position",
             "Which side of the window the tabs are on, in the current layout.",

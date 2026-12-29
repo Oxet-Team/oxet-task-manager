@@ -7,7 +7,7 @@ use std::fmt;
 use crate::devices::{DeviceRef, DeviceSetup, GraphSize, PerformanceSetup, Scope};
 use crate::parts::{
     Area, BuiltIn, CATALOG_REVISION, COMMAND_AREAS, DataNeeds, DeviceKind, Page, PartSpec, catalog,
-    own_parts, part,
+    own_command_id, own_parts, part,
 };
 use crate::section::GroupBy;
 
@@ -347,6 +347,44 @@ impl LayoutContent {
         }
     }
 
+    /// The same content for another PC: without own commands, and without
+    /// anything about single devices, whose names say what this PC has.
+    pub fn for_others(&self) -> ForOthers {
+        let mut content = self.clone();
+        let mut commands = false;
+        for (area, ids) in &mut content.lists {
+            ids.retain(|id| {
+                let command = own_command_id(id).is_some();
+                commands |= command;
+                // Unknown ones are of a newer version, which this is not.
+                !command && part(*area, id).is_some()
+            });
+        }
+        for (area, widths) in &mut content.widths {
+            widths.retain(|column, _| part(*area, column).is_some());
+        }
+        content.widths.retain(|_, widths| !widths.is_empty());
+        let devices = content.performance.forget_devices();
+        for setup in content.performance.own.values_mut() {
+            for (area, ids) in &mut setup.lists {
+                ids.retain(|id| part(*area, id).is_some());
+            }
+        }
+        ForOthers {
+            content: content.repaired(),
+            commands,
+            devices,
+        }
+    }
+
+    /// A layout from another PC can hide every device this one has.
+    pub fn with_a_device(mut self, present: &[DeviceRef]) -> Self {
+        if !present.is_empty() && self.performance.arrange(present).is_empty() {
+            self.performance.show_everything();
+        }
+        self
+    }
+
     /// The same content without anything that could not be displayed safely.
     pub fn repaired(mut self) -> Self {
         self.normalize();
@@ -406,6 +444,14 @@ impl LayoutContent {
             self.details_sort = sort;
         }
     }
+}
+
+/// What [`LayoutContent::for_others`] made, and what it had to leave out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForOthers {
+    pub content: LayoutContent,
+    pub commands: bool,
+    pub devices: bool,
 }
 
 /// Whether a column is enough to tell what a row is.
@@ -594,10 +640,7 @@ impl LayoutSet {
         let source = self.active();
         let content = source.content.clone();
         let (revision, seen) = (source.revision, source.seen);
-        let id = (1..)
-            .map(|number| format!("layout-{number}"))
-            .find(|id| self.id_is_free(id))
-            .expect("an unused number always exists");
+        let id = self.free_id(|_| false);
         let name = self.free_name(NEW_LAYOUT_NAME);
         self.layouts.push(Layout {
             id: id.clone(),
@@ -975,6 +1018,14 @@ impl LayoutSet {
             layout.content.repair_sort();
             layout.revision = revision;
         }
+    }
+
+    /// An ID for a new layout that is not `taken` either.
+    pub fn free_id(&self, taken: impl Fn(&str) -> bool) -> String {
+        (1..)
+            .map(|number| format!("layout-{number}"))
+            .find(|id| self.id_is_free(id) && !taken(id))
+            .expect("an unused number always exists")
     }
 
     fn id_is_free(&self, id: &str) -> bool {

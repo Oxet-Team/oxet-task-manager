@@ -45,6 +45,8 @@ enum Does {
     Group(GroupBy),
     Own(String),
     Layout(String),
+    ExportLayout,
+    ImportLayout,
     Setting(&'static str),
     Process(ProcessKey),
     /// Do something with a program that was typed beside it.
@@ -432,6 +434,7 @@ impl SpikeApp {
                 entries.push(Entry::new(Kind::Layout, &layout.name, does).also("layout switch"));
             }
         }
+        entries.extend(share_entries(&self.layouts.active().name));
         let elevated = self
             .snapshot
             .as_ref()
@@ -624,6 +627,8 @@ impl SpikeApp {
                 self.run_own(&id, target, window, cx);
             }
             Does::Layout(id) => self.switch_layout(&id, cx),
+            Does::ExportLayout => self.export_layout(cx),
+            Does::ImportLayout => self.import_layout(cx),
             Does::Setting(title) => self.show_setting(title, window, cx),
             Does::To(act, program) => match (self.program_target(program), act) {
                 (None, _) => self.show_notice(false, gone, cx),
@@ -643,6 +648,16 @@ impl SpikeApp {
             }
         }
     }
+}
+
+fn share_entries(open: &str) -> [Entry; 2] {
+    let entry = |name, does| Entry::new(Kind::Action, name, does);
+    [
+        entry("Export this layout", Does::ExportLayout)
+            .about(open)
+            .also("share save file send friend"),
+        entry("Import a layout", Does::ImportLayout).also("share add open file friend"),
+    ]
 }
 
 /// Whether an action is for the selected process.
@@ -994,6 +1009,14 @@ mod tests {
         assert_eq!(found("end steam"), [end(20, false)]);
         // Part of a PID could be any process.
         assert!(found("end 2").is_empty());
+    }
+
+    #[test]
+    fn layouts_can_be_shared_from_here() {
+        let entries = || share_entries("Gaming").to_vec();
+        assert_eq!(names(&find(entries(), "export").0), ["Export this layout"]);
+        assert_eq!(names(&find(entries(), "import").0), ["Import a layout"]);
+        assert_eq!(find(entries(), "share").1, 2);
     }
 
     #[test]

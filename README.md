@@ -58,6 +58,8 @@ Keep several setups and switch between them. Oxet starts with three, and you can
 
 A layout that shows less also collects less, so a small one is lighter on your PC.
 
+Made one you like? **Export** it, send the file to a friend, and they **Import** it. Such a file cannot run anything and says nothing about your PC. More in [Share a layout](docs/README.md#share-a-layout).
+
 ## Performance
 
 ![The Performance tab with a CPU graph, one small graph per core, and a list of the disks, network adapter and GPU](docs/images/performance.png)
@@ -78,7 +80,7 @@ Add a program once and use it on any process. This one scans the selected progra
 
 ## AI tools, if you want them
 
-Every layout is a small JSON file. Change it in a text editor, send it to a friend, or let an AI tool do it. The open Oxet shows the change at once.
+Every layout is a small JSON file. Change it in a text editor, or let an AI tool do it. The open Oxet shows the change at once.
 
 ![A file is changed outside Oxet: five columns are gone and the tabs are at the bottom. Undo brings everything back](docs/images/ai-tool.gif)
 

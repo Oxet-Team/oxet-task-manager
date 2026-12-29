@@ -13,7 +13,7 @@ use tm_core::{
 
 /// Larger files are not read. Oxet's own are far smaller.
 pub(crate) const MAX_FILE: u64 = 1024 * 1024;
-const WIDTHS: std::ops::RangeInclusive<f64> = 20.0..=4000.0;
+pub(crate) const WIDTHS: std::ops::RangeInclusive<f64> = 20.0..=4000.0;
 
 pub(crate) struct Field {
     name: &'static str,
