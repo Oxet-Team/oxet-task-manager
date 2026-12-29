@@ -14,6 +14,9 @@ use crate::search_box::SearchField;
 use crate::theme::rgb;
 use crate::{DIM, MUTED, SpikeApp, TEXT, View, flat_action_button, settings_row};
 
+/// Behind the shortcut under the mouse, and the one being changed.
+const ROW_LIT: u32 = 0x31363d;
+
 /// What Settings is waiting for while someone changes a shortcut.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum KeyEdit {
@@ -403,7 +406,9 @@ fn shortcut_row(
         Some(KeyEdit::Taken { keys, .. }) => Some(keys.clone()),
         _ => None,
     };
-    let row = div()
+    // The name and the keys are far apart: light the whole row up to connect them.
+    let mut row = div()
+        .id(("shortcut-row", index))
         .flex()
         .flex_row()
         .flex_shrink_0()
@@ -411,6 +416,8 @@ fn shortcut_row(
         .gap_2()
         .px_3()
         .py_1()
+        .rounded_md()
+        .hover(|s| s.bg(rgb(ROW_LIT)))
         .child(
             div()
                 .flex_1()
@@ -419,6 +426,9 @@ fn shortcut_row(
                 .child(action.label())
                 .children(message.map(|text| div().text_xs().text_color(rgb(MUTED)).child(text))),
         );
+    if edit.is_some() {
+        row = row.bg(rgb(ROW_LIT));
+    }
     if let Some(keys) = taken {
         return row
             .child(row_button(
@@ -528,6 +538,17 @@ mod tests {
         shortcuts.clear(KeyAction::Performance);
         set.hide(Area::Tabs, "services").unwrap();
         assert_eq!(hints(&shortcuts, &set), "Ctrl+1  Processes\nF3  Details");
+    }
+
+    #[test]
+    fn a_lit_row_can_be_read_in_both_themes() {
+        for light in [false, true] {
+            crate::theme::set_light_theme(light);
+            let brightness = |color: gpui::Rgba| (color.r + color.g + color.b) / 3.0;
+            let contrast = (brightness(rgb(TEXT)) - brightness(rgb(ROW_LIT))).abs();
+            crate::theme::set_light_theme(false);
+            assert!(contrast > 0.5, "light theme: {light}, contrast {contrast}");
+        }
     }
 
     #[test]
