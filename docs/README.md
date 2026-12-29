@@ -7,7 +7,7 @@
 | [Processes](#processes) | [Customize mode](#customize-mode) | [Settings and files](#settings-and-files) |
 | [Performance](#performance) | [Layouts](#layouts) | [What the numbers mean](#what-the-numbers-mean) |
 | [Details](#details) | [Your own commands](#your-own-commands) | [Install, update, remove](#install-update-remove) |
-| [Services](#services) | [Files and AI tools](#files-and-ai-tools) | [Known limits](#known-limits) |
+| [Services](#services) | [Colors](#colors), [Files and AI tools](#files-and-ai-tools) | [Known limits](#known-limits) |
 | [Command center](#command-center), [Keyboard shortcuts](#keyboard-shortcuts), [Scroll bars](#scroll-bars) | [Replace Windows Task Manager](#replace-windows-task-manager) | [For developers](#for-developers) |
 
 ## Processes
@@ -109,7 +109,7 @@ Press <kbd>Ctrl</kbd>+<kbd>K</kbd> and type what you want. <kbd>↑</kbd> and <k
 | An action, such as `pause` or `group by` | Do it |
 | An action and a program, such as `end steam` | Do it with that program |
 | A program, or its PID | Select it in Processes, or in Details if Processes is hidden |
-| A setting, such as `theme` | Show it in Settings |
+| A setting, such as `theme` or `colors` | Show it in Settings |
 | The name of [your own command](#your-own-commands) | Run it |
 
 - With a program, you can use `end`, `kill`, `close` or `stop`, `end process tree`, `efficiency`, `open file location`, `copy details`, and your own commands that use a process. The program can also come first, as in `steam end`.
@@ -206,6 +206,23 @@ A layout is a complete setup: tabs, columns, toolbars, menus and the Performance
 - **Reset layout** brings back how the layout was at first. **Restore built-in layouts** brings back ones you deleted.
 - Oxet only collects what the open layout shows, so a small layout is lighter.
 
+## Colors
+
+**Settings > Colors** changes Oxet's own colors: 16 of them, from the window and its texts to the graph of each device. Click one, then drag in the picker or type a code such as `#e05a2b`. All of Oxet shows it while you choose.
+
+| To | Do this |
+|---|---|
+| Keep the color | **Done**, <kbd>Enter</kbd>, or click somewhere else |
+| Go back to the one before | **Cancel** or <kbd>Esc</kbd> |
+| Bring back the usual color | **Reset** next to it |
+| Bring back every usual color of the theme | **Reset all** |
+
+- The dark and the light theme have their own colors. The list shows those of the theme you see.
+- **Other parts follow.** Tabs, tables, menus and lines follow the window, and buttons and high usage follow the accent, until you give them a color of their own. If you choose a bright window in the dark theme, the texts turn dark.
+- **Oxet warns you** when a text or graph gets hard to read, and still lets you use the color. The list of colors always keeps its usual ones, so you can find the way back.
+- Colors are for all layouts, and stay after a restart. They are also in `settings.json`, under `colors`.
+- The logo is not in the list. It follows the accent color of Windows.
+
 ## Your own commands
 
 <img src="images/own-command.png" width="620" alt="The New command dialog">
@@ -274,7 +291,7 @@ To share a layout, send its file. The other person puts it in the same folder.
 
 **Restore layouts** brings back how things were before a round of changes.
 
-`settings.json` has the theme, the open layout and your changed shortcuts: `{ "theme": "light", "open_layout": "gaming", "shortcuts": { "pause": "f5" } }`.
+`settings.json` has the theme, your colors, the open layout and your changed shortcuts: `{ "theme": "light", "colors": { "light": { "accent": "#c2410c" } }, "open_layout": "gaming", "shortcuts": { "pause": "f5" } }`.
 
 ### Commands from outside
 
@@ -325,7 +342,7 @@ Everything is in `%LOCALAPPDATA%\Oxet\Task Manager`:
 | File | What is in it |
 |---|---|
 | `layouts\` | One file for each layout |
-| `settings.json` | The theme, the open layout and your changed shortcuts |
+| `settings.json` | The theme, your colors, the open layout and your changed shortcuts |
 | `commands.json` | Your own commands |
 | `ui-state.json` | Everything else, such as the window position |
 | `before-change\` | The copy from before something was changed outside Oxet |

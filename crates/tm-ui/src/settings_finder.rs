@@ -12,9 +12,13 @@ pub(crate) const FOUND_BG: u32 = 0x31363d;
 
 /// Titles of sections and rows, in the order of the page, with other words to
 /// find them by.
-pub(crate) const SETTINGS: [(&str, &str); 24] = [
+pub(crate) const SETTINGS: [(&str, &str); 25] = [
     ("Theme", "appearance dark light system color mode"),
     ("Scroll bars", "appearance automatic wide hidden"),
+    (
+        "Colors",
+        "appearance accent background text graphs theme custom",
+    ),
     ("Layouts", "simple gaming full rename delete new"),
     ("Customize current layout", "hide move add columns"),
     ("Tabs position", "sidebar left right top bottom"),

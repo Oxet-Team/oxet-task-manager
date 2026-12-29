@@ -14,7 +14,7 @@ use tm_core::{
 
 use crate::customize::{Zone, customize_row, popup, popup_row};
 use crate::process_table::process_sort;
-use crate::theme::rgb;
+use crate::theme::{MENU_LIT, rgb};
 use crate::{
     DIM, FlatProcess, FlatRow, MUTED, RowKind, SELECTED_BG, SpikeApp, TABLE_BG, TEXT, View,
     process_targets,
@@ -627,7 +627,7 @@ pub(crate) fn group_menu(
             .child(by.label())
             .children((app.group_by() == by).then_some("✓"));
         if menu.row == Some(index) {
-            row = row.bg(rgb(0x3a3a3a));
+            row = row.bg(rgb(MENU_LIT));
         }
         content = content.child(row);
     }

@@ -14,7 +14,7 @@ use tm_core::{
 
 use crate::scroll_bar::scroll_area;
 use crate::text_field::{FieldKey, TextField};
-use crate::theme::rgb;
+use crate::theme::{ACCENT_LINE, ON_ACCENT, WARNING, rgb};
 use crate::{DIM, MUTED, ModalState, SpikeApp, TEXT};
 
 const EXTENSIONS: [&str; 4] = ["exe", "com", "bat", "cmd"];
@@ -515,7 +515,7 @@ fn dialog_button(
 ) -> AnyElement {
     let focused = draft.focus == focus;
     let (background, text) = match (accent, enabled) {
-        (true, true) => (0x2f6fb0, 0xffffff),
+        (true, true) => (0x2f6fb0, ON_ACCENT),
         (true, false) => (0x2c4f72, 0x8d9aa8),
         (false, _) => (0x303030, TEXT),
     };
@@ -529,7 +529,7 @@ fn dialog_button(
         .px_4()
         .rounded_md()
         .border_1()
-        .border_color(rgb(if focused { 0x4c9be8 } else { 0x3a3a3a }))
+        .border_color(rgb(if focused { ACCENT_LINE } else { 0x3a3a3a }))
         .bg(rgb(background))
         .text_color(rgb(text))
         .aria_label(label)
@@ -562,7 +562,7 @@ fn switch(
         .px_1()
         .rounded_sm()
         .border_1()
-        .border_color(rgb(if focused { 0x4c9be8 } else { 0x2b2b2b }))
+        .border_color(rgb(if focused { ACCENT_LINE } else { 0x2b2b2b }))
         .cursor_pointer()
         .aria_label(format!("{label}, {}", if on { "on" } else { "off" }))
         .on_mouse_down(
@@ -577,10 +577,10 @@ fn switch(
                 .size(px(16.0))
                 .rounded_sm()
                 .border_1()
-                .border_color(rgb(if on { 0x4c9be8 } else { 0x6a6a6a }))
+                .border_color(rgb(if on { ACCENT_LINE } else { 0x6a6a6a }))
                 .bg(rgb(if on { 0x2f6fb0 } else { 0x202020 }))
                 .text_xs()
-                .text_color(rgb(0xffffff))
+                .text_color(rgb(ON_ACCENT))
                 .child(if on { "✓" } else { "" }),
         )
         .child(label)
@@ -639,7 +639,7 @@ pub(crate) fn full_command(line: &str, folder: Option<&str>, lines: usize) -> gp
         .children(more.then(|| {
             div()
                 .text_xs()
-                .text_color(rgb(0xf0b24a))
+                .text_color(rgb(WARNING))
                 .child("This is longer than the box. Scroll to see all of it.")
         }))
 }

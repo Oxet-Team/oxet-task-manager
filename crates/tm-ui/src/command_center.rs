@@ -24,7 +24,7 @@ use crate::services_page::can_run;
 use crate::settings_finder::{RUN_AS_ADMIN, SETTINGS};
 use crate::tab_bar::tab_look;
 use crate::text_field::{FieldKey, TextField};
-use crate::theme::rgb;
+use crate::theme::{MENU_LIT, rgb};
 use crate::{DIM, ModalState, SpikeApp, TEXT, View, process_targets};
 
 /// More are not worth scrolling through: typing another letter is faster.
@@ -827,7 +827,7 @@ fn found_row(
             &app.part_scrolls.command_center,
         ))
     } else {
-        row.hover(|style| style.bg(rgb(0x3a3a3a)))
+        row.hover(|style| style.bg(rgb(MENU_LIT)))
     };
     row.child(
         div()

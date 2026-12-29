@@ -6,7 +6,7 @@ use gpui::{
 };
 use tm_core::{Area, LayoutContent, Page};
 
-use crate::theme::rgb;
+use crate::theme::{MENU_LIT, rgb};
 use crate::{DIM, MUTED, SpikeApp, TEXT};
 
 /// Which page a search belongs to.
@@ -181,7 +181,7 @@ pub(crate) fn search_box(
             .text_color(rgb(MUTED))
             .cursor_pointer()
             .aria_label("Clear search")
-            .hover(|s| s.bg(rgb(0x3a3a3a)).text_color(rgb(TEXT)))
+            .hover(|s| s.bg(rgb(MENU_LIT)).text_color(rgb(TEXT)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {

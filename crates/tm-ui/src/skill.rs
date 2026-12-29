@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use gpui::{AnyElement, Context, IntoElement, ParentElement, Styled, div};
 use serde_json::Value;
-use tm_core::{Area, GroupBy, KeyAction, catalog};
+use tm_core::{Area, ColorPart, GroupBy, KeyAction, catalog};
 
 use crate::format::{layout_shape, schema};
 use crate::layout_store::write_safely;
@@ -162,11 +162,12 @@ const DEVICES: &str = r#"{
     }
   }
 }"#;
-const SETTINGS: &str = r#"{
+const SETTINGS: &str = r##"{
   "theme": "light",
+  "colors": { "light": { "accent": "#c2410c", "window": "#faf6f0" } },
   "open_layout": "gaming-small",
   "shortcuts": { "pause": "f5", "end_task": "none" }
-}"#;
+}"##;
 const COMMAND: &str = r#"{
   "version": 1,
   "commands": [
@@ -190,11 +191,17 @@ fn shortcut_list() -> String {
         .join("\n")
 }
 
+fn color_list() -> String {
+    ColorPart::ALL
+        .map(|part| format!("- `{}`, {}: {}", part.id(), part.label(), part.about()))
+        .join("\n")
+}
+
 fn text() -> String {
     format!(
         r#"---
 name: oxet
-description: Customize Oxet Task Manager on this Windows PC by editing its JSON files. Use it when someone wants to change how Oxet looks, such as its layouts, tabs, columns, toolbars, menus, Performance page, theme or keyboard shortcuts, or wants a command of their own in its menus.
+description: Customize Oxet Task Manager on this Windows PC by editing its JSON files. Use it when someone wants to change how Oxet looks, such as its layouts, tabs, columns, toolbars, menus, Performance page, theme, colors or keyboard shortcuts, or wants a command of their own in its menus.
 ---
 
 {MARK}
@@ -210,7 +217,7 @@ All files are in this folder. Use the full path, in quotes when you use a shell:
 | File | What for |
 |---|---|
 | `layouts\<name>.json` | One layout each. A new file is a new layout. |
-| `settings.json` | Theme, open layout and keyboard shortcuts |
+| `settings.json` | Theme, colors, open layout and keyboard shortcuts |
 | `commands.json` | The person's own commands |
 | `last-change.json` | Written by Oxet: how your last change went |
 | `this-pc.json` | Written by Oxet: names for the disks, adapters and GPUs, such as `Disk 0` |
@@ -253,13 +260,21 @@ Performance, with devices named as in `this-pc.json`:
 
 Oxet always keeps one tab, one device, and a column that names each row.
 
-## Theme, open layout and shortcuts
+## Theme, colors, open layout and shortcuts
 
 `settings.json`. Leave out what should stay. The theme is `dark`, `light` or `system`:
 
 ```json
 {SETTINGS}
 ```
+
+`colors` changes single colors of the `dark` and the `light` theme, which are apart. Write them as `#rrggbb`; `default` brings the usual one back. The colors:
+
+{colors}
+
+- Change as few as you can. Start with `window` and `accent`: tabs, tables, menus, lines and buttons follow them, and texts turn dark on a bright window.
+- Texts need a contrast of 4.5 to what is behind them, and graphs 3. Oxet also takes colors that are hard to read, and then warns the person in **Settings > Colors**.
+- With the theme `system`, change both themes.
 
 `shortcuts` gives an action keys such as `ctrl+shift+p`, `alt+n`, `f5` or `delete`. `none` takes its shortcut away, and `default` brings the usual one back. The file only has the changed ones. The actions, with their usual keys:
 
@@ -292,6 +307,7 @@ Add an entry to `commands` in `commands.json`, without an `id`. Keep the other e
         toolbar = parts(Area::Toolbar),
         menu = parts(Area::Menu),
         shortcuts = shortcut_list(),
+        colors = color_list(),
         groups = GroupBy::ALL.map(|by| format!("`{}`", by.id())).join(", "),
     )
 }

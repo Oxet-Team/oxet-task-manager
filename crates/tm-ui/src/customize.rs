@@ -23,10 +23,10 @@ use crate::reveal::{RevealRequest, reveal_marker};
 use crate::scroll_bar::scroll_bars;
 use crate::search_box::SearchField;
 use crate::tab_bar::{BarShape, next_of};
-use crate::theme::rgb;
+use crate::theme::{ACCENT_LINE, MENU_LIT, ON_ACCENT, rgb};
 use crate::{DIM, MUTED, ModalState, SpikeApp, TEXT, View, accent_button, flat_action_button};
 
-const DROP_LINE: u32 = 0x4c9be8;
+const DROP_LINE: u32 = ACCENT_LINE;
 const PANEL_WIDTH: f32 = 240.0;
 /// Width of the + over a table header.
 const ADD_CHIP_ROOM: f32 = 40.0;
@@ -551,7 +551,7 @@ fn drag_chip(label: impl IntoElement) -> impl IntoElement {
         .py_1()
         .rounded_md()
         .bg(rgb(0x2f6fb0))
-        .text_color(rgb(0xffffff))
+        .text_color(rgb(ON_ACCENT))
         .text_sm()
         .child(label)
 }
@@ -1635,7 +1635,7 @@ pub(crate) fn add_chip(
         .border_1()
         .border_color(rgb(if focused { 0xdbeafe } else { 0x3f6f9f }))
         .bg(rgb(0x2f6fb0))
-        .text_color(rgb(0xffffff))
+        .text_color(rgb(ON_ACCENT))
         .cursor_pointer()
         .aria_label(label)
         .hover(|s| s.bg(rgb(0x3b82c4)))
@@ -1691,7 +1691,7 @@ pub(crate) fn customize_bar(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> Optio
             if edit.selected {
                 field
                     .bg(rgb(0x2f6fb0))
-                    .text_color(rgb(0xffffff))
+                    .text_color(rgb(ON_ACCENT))
                     .child(edit.text.clone())
             } else {
                 field.child(format!("{}|", edit.text))
@@ -1964,7 +1964,7 @@ pub(crate) fn popup_row(id: impl Into<gpui::ElementId>) -> gpui::Stateful<gpui::
         .h(px(30.0))
         .px_3()
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(0x3a3a3a)))
+        .hover(|s| s.bg(rgb(MENU_LIT)))
 }
 
 fn part_menu(
@@ -2158,23 +2158,24 @@ fn add_list(
             };
             let label = choice.label();
             let about = choice.about();
-            list = list.child(
-                popup_row(("add-row", row))
-                    .relative()
-                    .bg(rgb(background))
-                    .tooltip(text_tooltip(about))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| this.add(choice.clone(), index, cx)),
-                    )
-                    .child(div().min_w(px(0.0)).truncate().child(label))
-                    .children(new.then(|| div().text_xs().text_color(rgb(0x4c9be8)).child("New")))
-                    .children(
-                        state
-                            .filter(|_| highlighted == Some(row))
-                            .map(|state| reveal_marker(&state.reveal, &app.part_scrolls.add_panel)),
-                    ),
-            );
+            list =
+                list.child(
+                    popup_row(("add-row", row))
+                        .relative()
+                        .bg(rgb(background))
+                        .tooltip(text_tooltip(about))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| this.add(choice.clone(), index, cx)),
+                        )
+                        .child(div().min_w(px(0.0)).truncate().child(label))
+                        .children(
+                            new.then(|| div().text_xs().text_color(rgb(ACCENT_LINE)).child("New")),
+                        )
+                        .children(state.filter(|_| highlighted == Some(row)).map(|state| {
+                            reveal_marker(&state.reveal, &app.part_scrolls.add_panel)
+                        })),
+                );
             row += 1;
         }
     }

@@ -126,7 +126,7 @@ pub(crate) fn bar_item(
         .flex_shrink_0()
         .cursor_pointer()
         .aria_label(label.clone())
-        .bg(rgb(if active { 0x223247 } else { 0x171717 }))
+        .bg(rgb(if active { 0x223248 } else { 0x171717 }))
         .text_color(rgb(if active { 0xdbeafe } else { MUTED }))
         .hover(|s| s.bg(rgb(0x222222)));
     if shape.side.is_vertical() {

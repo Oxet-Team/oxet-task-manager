@@ -1,6 +1,7 @@
 //! GPUI presentation layer for Oxet Task Manager.
 
 mod app_logo;
+mod colors;
 mod command_center;
 mod command_dialog;
 mod command_store;
@@ -44,6 +45,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use app_logo::AppLogo;
+use colors::{ColorEdit, color_settings};
 use command_center::{CommandCenter, command_center};
 use command_dialog::{CommandDraft, command_dialog};
 use command_store::CommandStore;
@@ -93,14 +95,14 @@ use settings_store::{Chosen, SettingsStore};
 #[cfg(windows)]
 pub use shortcuts::create_desktop_shortcut;
 use tab_bar::{BarShape, bar_menu, render_tab_bar};
-use theme::{rgb, rgba, set_light_theme};
+use theme::{ACCENT_LINE, MENU_LIT, ON_ACCENT, rgb, rgba, set_colors, set_light_theme};
 use tm_core::{
-    ActionResult, AppCommand, Approval, Area, DataNeeds, DiskDeviceSnapshot, EndPrompt,
-    GpuDeviceSnapshot, GroupBy, KeyAction, Layout, LayoutSet, NetworkAccess, NetworkDeviceSnapshot,
-    Page, ProcessKey, ProcessSnapshot, ProcessTarget, SavedSort, ServiceAction, ServiceSnapshot,
-    Shortcuts, Side, Snapshot, SystemSnapshot, TabBar, TaskManagerIntegration, end_task_prompt,
-    format_bytes, format_disk_rate, format_gpu_percent, format_network_rate, format_percent,
-    format_percent_header, own_command_id, process_tree,
+    ActionResult, AppCommand, Approval, Area, ColorEntries, Colors, DataNeeds, DiskDeviceSnapshot,
+    EndPrompt, GpuDeviceSnapshot, GroupBy, KeyAction, Layout, LayoutSet, NetworkAccess,
+    NetworkDeviceSnapshot, Page, ProcessKey, ProcessSnapshot, ProcessTarget, SavedSort,
+    ServiceAction, ServiceSnapshot, Shortcuts, Side, Snapshot, SystemSnapshot, TabBar,
+    TaskManagerIntegration, end_task_prompt, format_bytes, format_disk_rate, format_gpu_percent,
+    format_network_rate, format_percent, format_percent_header, own_command_id, process_tree,
 };
 use toolbar::icons_only;
 
@@ -911,6 +913,9 @@ struct UiPrefs {
     /// which people share: a heading can be a publisher on this PC.
     #[serde(default)]
     closed_headings: BTreeMap<String, BTreeSet<String>>,
+    /// Chosen colors, also in `settings.json`.
+    #[serde(default)]
+    colors: ColorEntries,
     /// Changed keyboard shortcuts, also in `settings.json`.
     #[serde(default)]
     shortcuts: BTreeMap<String, String>,
@@ -978,6 +983,7 @@ impl Default for UiPrefs {
             layout_order: Vec::new(),
             switcher: default_switcher(),
             closed_headings: BTreeMap::new(),
+            colors: ColorEntries::new(),
             shortcuts: BTreeMap::new(),
         }
     }
@@ -1181,6 +1187,9 @@ struct SpikeApp {
     bounds_subscription: Option<Subscription>,
     appearance_subscription: Option<Subscription>,
     theme_mode: ThemeMode,
+    colors: Colors,
+    /// Set while someone chooses a color in Settings.
+    color_edit: Option<ColorEdit>,
     scroll_bars: ScrollBarMode,
     shortcuts: Shortcuts,
     /// Set while someone changes a shortcut in Settings.
@@ -1340,6 +1349,9 @@ impl SpikeApp {
         };
         let mut settings_store = SettingsStore::new(files.join("settings.json"));
         let settings = settings_store.load(kept_settings);
+        let colors = Colors::default()
+            .with(&preferences.colors)
+            .with(&settings.colors.unwrap_or_default());
         let shortcuts = Shortcuts::default()
             .with_usable(&preferences.shortcuts)
             .with_usable(&settings.shortcuts.unwrap_or_default());
@@ -1463,6 +1475,8 @@ impl SpikeApp {
             bounds_subscription: None,
             appearance_subscription: None,
             theme_mode,
+            colors,
+            color_edit: None,
             scroll_bars,
             shortcuts,
             key_edit: None,
@@ -1541,6 +1555,7 @@ impl SpikeApp {
         preferences.perf_resource = self.selected_resource.pref_value();
         preferences.theme = self.theme_mode.pref_value().to_string();
         preferences.scroll_bars = self.scroll_bars.pref_value().to_string();
+        preferences.colors = self.kept_colors().entries();
         preferences.shortcuts = self.shortcuts.entries();
         preferences.confirm_end_task = self.confirm_end_task;
         preferences.restore_last_page = self.restore_last_page;
@@ -1579,6 +1594,7 @@ impl SpikeApp {
             self.services_query_focused = false;
             self.hidden_query_focused = false;
             self.key_edit = None;
+            self.color_edit = None;
             self.persist_preferences(cx);
         }
         window.focus(&self.focus, cx);
@@ -1686,6 +1702,7 @@ impl SpikeApp {
     fn chosen(&self) -> Chosen {
         Chosen {
             theme: self.theme_mode,
+            colors: self.kept_colors(),
             shortcuts: self.shortcuts.clone(),
         }
     }
@@ -1840,6 +1857,8 @@ impl SpikeApp {
         self.scroll_bars = ScrollBarMode::default();
         self.shortcuts = Shortcuts::default();
         self.key_edit = None;
+        self.colors = Colors::default();
+        self.color_edit = None;
         self.confirm_end_task = true;
         self.restore_last_page = true;
         self.refresh_ms = 1000;
@@ -2366,6 +2385,10 @@ impl SpikeApp {
             self.handle_key_edit(event, cx);
             return;
         }
+        if self.color_edit.is_some() {
+            self.handle_color_key(event, cx);
+            return;
+        }
         if self.customizing() && self.switcher_menu.is_none() {
             self.handle_customize_key(event, cx);
             return;
@@ -2545,6 +2568,15 @@ impl Render for SpikeApp {
             ),
         };
         set_light_theme(light);
+        // Windows can change the theme while someone chooses a color.
+        if self
+            .color_edit
+            .as_ref()
+            .is_some_and(|edit| edit.is_light() != light)
+        {
+            self.finish_color(true, cx);
+        }
+        set_colors(self.colors.chosen(light));
         set_scroll_bar_mode(self.scroll_bars);
         self.update_logo(window, cx);
         let viewport = window.viewport_size();
@@ -3122,10 +3154,10 @@ impl Render for SpikeApp {
                                     .h(px(16.0))
                                     .rounded_sm()
                                     .border_1()
-                                    .border_color(rgb(if admin { 0x4c9be8 } else { 0x6a6a6a }))
+                                    .border_color(rgb(if admin { ACCENT_LINE } else { 0x6a6a6a }))
                                     .bg(rgb(if admin { 0x2f6fb0 } else { 0x202020 }))
                                     .text_xs()
-                                    .text_color(rgb(0xffffff))
+                                    .text_color(rgb(ON_ACCENT))
                                     .child(if admin { "✓" } else { "" }),
                             )
                             .child(
@@ -4093,6 +4125,7 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
                 if this.key_edit.take().is_some() || found {
                     cx.notify();
                 }
+                this.finish_color(true, cx);
             }),
         )
         .child(settings_section(
@@ -4110,6 +4143,7 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
                 ),
             ],
         ))
+        .child(settings_section("Colors", color_settings(app, cx)))
         .child(settings_section("Layouts", layouts))
         .child(settings_section(
             "Hidden parts",
@@ -4236,7 +4270,7 @@ fn menu_item(
         .w_full()
         .px_3()
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(0x3a3a3a)))
+        .hover(|s| s.bg(rgb(MENU_LIT)))
         .on_mouse_down(MouseButton::Left, handler)
         .child(label)
 }
@@ -4270,7 +4304,7 @@ fn menu_button(
         .border_color(rgb(0x3a3a3a))
         .bg(rgb(0x303030))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(0x3a3a3a)))
+        .hover(|s| s.bg(rgb(MENU_LIT)))
         .on_mouse_down(MouseButton::Left, handler)
         .child(label)
 }
@@ -4288,7 +4322,7 @@ fn accent_button(
         .h(px(30.0))
         .px_4()
         .bg(rgb(0x2f6fb0))
-        .text_color(rgb(0xffffff))
+        .text_color(rgb(ON_ACCENT))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(0x3b7dc0)))
         .on_mouse_down(MouseButton::Left, handler)

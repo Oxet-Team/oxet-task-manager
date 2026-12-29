@@ -1,11 +1,11 @@
-//! `settings.json`: the theme, the open layout and the changed shortcuts, for
-//! people and tools.
+//! `settings.json`: the theme, the open layout and the changed colors and
+//! shortcuts, for people and tools.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use tm_core::{LayoutSet, Shortcuts};
+use tm_core::{ColorEntries, Colors, LayoutSet, Shortcuts};
 
 use crate::ThemeMode;
 use crate::format::{Mistake, check, settings_shape, without_mark};
@@ -19,6 +19,9 @@ pub(crate) struct Settings {
     pub theme: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_layout: Option<String>,
+    /// By theme, then by part. Only the changed ones when Oxet writes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colors: Option<ColorEntries>,
     /// Keys by action. Only the changed ones when Oxet writes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shortcuts: Option<BTreeMap<String, String>>,
@@ -28,6 +31,7 @@ pub(crate) struct Settings {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Chosen {
     pub theme: ThemeMode,
+    pub colors: Colors,
     pub shortcuts: Shortcuts,
 }
 
@@ -72,6 +76,7 @@ impl SettingsStore {
             version: 1,
             theme: Some(chosen.theme.pref_value().to_string()),
             open_layout: Some(set.active().id.clone()),
+            colors: Some(chosen.colors.entries()).filter(|colors| !colors.is_empty()),
             shortcuts: chosen
                 .shortcuts
                 .any_changed()
@@ -137,6 +142,7 @@ fn read(text: &str, set: &LayoutSet, now: &Chosen) -> Result<Found, Mistake> {
             theme: settings
                 .theme
                 .map_or(now.theme, |theme| ThemeMode::from_pref(&theme)),
+            colors: now.colors.with(&settings.colors.unwrap_or_default()),
             shortcuts,
         },
         open_layout: settings.open_layout,
@@ -154,10 +160,12 @@ fn line_of(text: &str, action: &str) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::command_store::tests::Folder;
+    use tm_core::ColorPart;
 
     fn chosen(theme: ThemeMode) -> Chosen {
         Chosen {
             theme,
+            colors: Colors::default(),
             shortcuts: Shortcuts::default(),
         }
     }
@@ -206,6 +214,58 @@ mod tests {
                 "{\n \"shortcuts\": { \"serch\": \"f6\" } }",
                 2,
                 "Did you mean \"search\"?",
+            ),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let mistake = store.outside(&set, &now).unwrap().unwrap_err();
+            assert!(mistake.message.contains(reason), "{mistake}");
+            assert_eq!(mistake.line, Some(line), "{mistake}");
+        }
+    }
+
+    #[test]
+    fn colors_can_be_changed_from_outside() {
+        let folder = Folder::new("shared-colors");
+        let path = folder.0.join("settings.json");
+        let mut store = SettingsStore::new(path.clone());
+        store.file.shared = true;
+        let set = LayoutSet::built_ins();
+        let mut now = chosen(ThemeMode::Dark);
+        assert!(store.save(&now, &set).unwrap());
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("colors"));
+
+        std::fs::write(
+            &path,
+            r##"{ "colors": { "dark": { "accent": "#E05A2B", "cpu": "#fff" } } }"##,
+        )
+        .unwrap();
+        now = store.outside(&set, &now).unwrap().unwrap().chosen;
+        assert_eq!(now.colors.get(false, ColorPart::Accent), Some(0xe05a2b));
+        assert_eq!(now.colors.get(true, ColorPart::Accent), None);
+        assert!(store.save(&now, &set).unwrap());
+        let kept = SettingsStore::new(path.clone()).load(None);
+        assert_eq!(kept.colors, Some(now.colors.entries()));
+
+        std::fs::write(&path, r#"{ "colors": { "dark": { "cpu": "default" } } }"#).unwrap();
+        now = store.outside(&set, &now).unwrap().unwrap().chosen;
+        assert_eq!(now.colors.get(false, ColorPart::Accent), Some(0xe05a2b));
+        assert_eq!(now.colors.get(false, ColorPart::Cpu), None);
+
+        for (text, line, reason) in [
+            (
+                "{ \"colors\": { \"dark\": {\n \"accent\": \"red\" } } }",
+                2,
+                "such as \"#e05a2b\"",
+            ),
+            (
+                "{ \"colors\": { \"dark\": {\n\n \"acent\": \"#e05a2b\" } } }",
+                3,
+                "Did you mean \"accent\"?",
+            ),
+            (
+                "{ \"colors\": {\n \"accent\": \"#e05a2b\" } }",
+                2,
+                "no \"accent\"",
             ),
         ] {
             std::fs::write(&path, text).unwrap();

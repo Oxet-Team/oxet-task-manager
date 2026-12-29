@@ -172,6 +172,7 @@ impl OutsideChanges {
         let (before, after) = (&step.before, &step.after);
         let chosen = Chosen {
             theme: take_back(&now.theme, &before.theme, &after.theme)?,
+            colors: take_back(&now.colors, &before.colors, &after.colors)?,
             shortcuts: take_back(&now.shortcuts, &before.shortcuts, &after.shortcuts)?,
         };
         Some((step.layouts.take_back(layouts)?, chosen))
@@ -193,6 +194,7 @@ struct Report {
     deleted: Vec<String>,
     opened: Option<String>,
     theme: bool,
+    colors: bool,
     shortcuts: bool,
     /// ID and name of commands that wait for an OK, the newest first.
     waiting: Vec<(String, String)>,
@@ -215,6 +217,7 @@ impl Report {
     /// Whether the person sees something else now, which can be undone.
     fn changes(&self) -> bool {
         self.theme
+            || self.colors
             || self.shortcuts
             || self.opened.is_some()
             || !self.changed.is_empty()
@@ -245,6 +248,9 @@ impl Report {
         }
         if self.theme {
             said.push("The theme was changed outside Oxet.".to_string());
+        }
+        if self.colors {
+            said.push("Colors were changed outside Oxet.".to_string());
         }
         if self.shortcuts {
             said.push("Keyboard shortcuts were changed outside Oxet.".to_string());
@@ -354,6 +360,7 @@ fn look(
         Some(Err(mistake)) => report.mistakes.push(("settings.json".to_string(), mistake)),
         Some(Ok(found)) => {
             report.theme = found.chosen.theme != now.theme;
+            report.colors = found.chosen.colors != now.colors;
             report.shortcuts = found.chosen.shortcuts != now.shortcuts;
             seen.chosen = found.chosen;
             if let Some(open) = found.open_layout
@@ -502,6 +509,7 @@ impl SpikeApp {
                 .record(Step::new(before, (&seen.layouts, &seen.chosen)));
             self.layouts = seen.layouts;
             self.theme_mode = seen.chosen.theme;
+            self.colors = seen.chosen.colors;
             self.shortcuts = seen.chosen.shortcuts;
             self.after_layout_change();
         }
@@ -590,6 +598,7 @@ impl SpikeApp {
             || self.switcher_menu.is_some()
             || self.popup_open()
             || self.key_edit.is_some()
+            || self.color_edit.is_some()
             || self.resizing.is_some()
     }
 
@@ -604,6 +613,7 @@ impl SpikeApp {
             self.outside.steps.pop();
             self.layouts = layouts;
             self.theme_mode = chosen.theme;
+            self.colors = chosen.colors;
             self.shortcuts = chosen.shortcuts;
             self.after_layout_change();
             self.persist_preferences(cx);
@@ -879,7 +889,7 @@ mod tests {
     use super::*;
     use crate::ThemeMode;
     use crate::command_store::tests::Folder;
-    use tm_core::{Area, Shortcuts};
+    use tm_core::{Area, Colors, Shortcuts};
 
     struct Files {
         folder: Folder,
@@ -901,6 +911,7 @@ mod tests {
                 set: LayoutSet::built_ins(),
                 chosen: Chosen {
                     theme: ThemeMode::Dark,
+                    colors: Colors::default(),
                     shortcuts: Shortcuts::default(),
                 },
                 changes: OutsideChanges::new().0,
@@ -1002,6 +1013,22 @@ mod tests {
         files.look();
         files.chosen.shortcuts.clear(tm_core::KeyAction::Search);
         assert!(!files.undo(), "the person changed them since");
+    }
+
+    #[test]
+    fn colors_from_outside_can_be_undone() {
+        let mut files = Files::new("colors");
+        files.write(
+            "settings.json",
+            r##"{ "colors": { "light": { "accent": "#e05a2b" } } }"##,
+        );
+        let report = files.look();
+        assert_eq!(report.text(), "Colors were changed outside Oxet.");
+        assert!(report.changes());
+        assert!(files.chosen.colors.any_changed(true));
+        assert!(files.undo());
+        assert_eq!(files.chosen.colors, Colors::default());
+        assert!(files.look().is_empty());
     }
 
     #[test]
@@ -1140,6 +1167,7 @@ mod tests {
         let layouts = LayoutSet::built_ins();
         let chosen = Chosen {
             theme: ThemeMode::Dark,
+            colors: Colors::default(),
             shortcuts: Shortcuts::default(),
         };
         for _ in 0..MAX_STEPS * 2 {
