@@ -246,6 +246,24 @@ impl PerformanceSetup {
                 && (!device.extra || self.show_all_adapters))
     }
 
+    /// Forget everything about single devices that other PCs do not have.
+    /// Returns whether that was anything.
+    pub(crate) fn forget_devices(&mut self) -> bool {
+        let everywhere = |id: &str| ["cpu", "ram"].contains(&id);
+        let before = self.clone();
+        self.order.retain(|id| everywhere(id));
+        self.hidden.retain(|id| everywhere(id));
+        self.added.retain(|id| everywhere(id));
+        self.own.retain(|id, _| everywhere(id));
+        *self != before
+    }
+
+    /// Show every device there is.
+    pub(crate) fn show_everything(&mut self) {
+        self.hidden.clear();
+        self.hidden_kinds.clear();
+    }
+
     /// IDs of the shown devices, in order.
     pub fn arrange(&self, present: &[DeviceRef]) -> Vec<String> {
         self.full_order(present)

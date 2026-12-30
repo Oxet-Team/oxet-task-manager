@@ -423,7 +423,7 @@ fn color_row(
     .into_any_element()
 }
 
-fn swatch(color: u32, side: f32) -> AnyElement {
+pub(crate) fn swatch(color: u32, side: f32) -> AnyElement {
     div()
         .flex_shrink_0()
         .size(px(side))

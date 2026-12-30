@@ -464,6 +464,37 @@ impl Shortcuts {
         Ok(next)
     }
 
+    /// These shortcuts with some of another person. What they bring wins: an
+    /// action that had the same keys here has none afterwards.
+    pub fn taking(&self, entries: &BTreeMap<String, String>) -> Result<Self, ShortcutMistake> {
+        let mut next = self.clone();
+        let mistake = |id: &str, message| ShortcutMistake {
+            action: id.to_string(),
+            message,
+        };
+        let mut named: Vec<KeyAction> = Vec::new();
+        for (id, text) in entries {
+            let action = next
+                .read(id, text)
+                .map_err(|message| mistake(id, message))?;
+            let keys = next.keys(action);
+            let same = |other: &&KeyAction| other.meets(action) && next.keys(**other) == keys;
+            if let Some(keys) = &keys
+                && let Some(other) = named.iter().find(same)
+            {
+                let message = format!("\"{}\" uses {} too.", other.id(), keys.id());
+                return Err(mistake(id, message));
+            }
+            named.push(action);
+        }
+        for action in named {
+            if let Some(keys) = next.keys(action) {
+                next.give(action, keys);
+            }
+        }
+        Ok(next)
+    }
+
     /// Like [`Self::with`], but leaves out what cannot be used.
     pub fn with_usable(&self, entries: &BTreeMap<String, String>) -> Self {
         let mut next = self.clone();
@@ -487,6 +518,32 @@ mod tests {
 
     fn keys(text: &str) -> Keys {
         Keys::parse(text).unwrap_or_else(|| panic!("{text} can be read"))
+    }
+
+    #[test]
+    fn shortcuts_of_another_person_win_over_mine() {
+        let entry = |action: KeyAction, keys: &str| (action.id().to_string(), keys.to_string());
+        let (first, second) = (KeyAction::Processes, KeyAction::Performance);
+        let mut mine = Shortcuts::default();
+        mine.give(first, keys("ctrl+shift+y"));
+        // They only sent this one, and the keys are taken here.
+        let next = mine
+            .taking(&[entry(second, "ctrl+shift+y")].into())
+            .unwrap();
+        assert_eq!(next.keys(second), Some(keys("ctrl+shift+y")));
+        assert_eq!(next.keys(first), None);
+        // Two can trade places.
+        let traded = [
+            entry(first, &second.default().unwrap().id()),
+            entry(second, &first.default().unwrap().id()),
+        ];
+        let next = Shortcuts::default().taking(&traded.into()).unwrap();
+        assert_eq!(next.keys(first), second.default());
+        assert_eq!(next.keys(second), first.default());
+        // A file that contradicts itself is a mistake.
+        let both = [entry(first, "ctrl+shift+y"), entry(second, "ctrl+shift+y")];
+        assert!(mine.taking(&both.into()).is_err());
+        assert!(mine.taking(&[entry(first, "ctrl+banana")].into()).is_err());
     }
 
     fn entries(list: &[(&str, &str)]) -> BTreeMap<String, String> {

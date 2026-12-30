@@ -150,7 +150,7 @@ fn read(text: &str, set: &LayoutSet, now: &Chosen) -> Result<Found, Mistake> {
 }
 
 /// The line of a shortcut in the file.
-fn line_of(text: &str, action: &str) -> Option<usize> {
+pub(crate) fn line_of(text: &str, action: &str) -> Option<usize> {
     let start = text.find("\"shortcuts\"")?;
     let at = start + text[start..].find(&format!("\"{action}\""))?;
     Some(text[..at].matches('\n').count() + 1)

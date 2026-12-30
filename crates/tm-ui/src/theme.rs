@@ -405,6 +405,8 @@ mod tests {
             ("outside.rs", include_str!("outside.rs")),
             ("own_commands.rs", include_str!("own_commands.rs")),
             ("reveal.rs", include_str!("reveal.rs")),
+            ("setup_file.rs", include_str!("setup_file.rs")),
+            ("share.rs", include_str!("share.rs")),
             ("skill.rs", include_str!("skill.rs")),
             ("text_field.rs", include_str!("text_field.rs")),
             ("colors.rs", include_str!("colors.rs")),

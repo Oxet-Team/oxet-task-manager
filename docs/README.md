@@ -206,6 +206,27 @@ A layout is a complete setup: tabs, columns, toolbars, menus and the Performance
 - **Reset layout** brings back how the layout was at first. **Restore built-in layouts** brings back ones you deleted.
 - Oxet only collects what the open layout shows, so a small layout is lighter.
 
+### Export and import
+
+**Settings > Layouts > Export and import** saves what you like to a file, for a friend or for your other PC. Both buttons are in the [Command center](#command-center) too: type `export` or `import`.
+
+**Export…** and **Import…** show the same list, and you tick what you want. The one who gets the file chooses again, so nobody has to take everything.
+
+| You can tick | Good to know |
+|---|---|
+| Each layout | An imported one is always new and replaces nothing. If it is the only one, it opens. |
+| Each color of the dark and the light theme | Only colors you changed are in the list. |
+| Each keyboard shortcut | Only ones you changed. If another action has the same keys, it loses them, and the list says so first. |
+| Each of your commands | On the other PC, it waits for an OK and cannot run before. The path of its program can contain your Windows user name. |
+| Theme, scroll bars, switcher position, refresh interval, confirmation, last page | The list shows what you have now next to what the file brings. |
+
+- An export starts with only the open layout ticked. An import starts with everything ticked that this PC can use.
+- **Undo** takes back the whole import. Later, use **Undo last import** in the same place in Settings, until you change one of those things yourself or close Oxet.
+- **What you set for a single disk, network adapter or GPU stays out** unless you tick it, because that names the hardware of your PC.
+- If a file has a mistake, Oxet says what is wrong and in which line, and changes nothing.
+- Network use per app, running as administrator, replacing Windows Task Manager and loading changes from outside are never in a file. Everyone turns those on themselves.
+- On the keyboard: arrows to move, <kbd>Space</kbd> to tick, <kbd>←</kbd> and <kbd>→</kbd> to close and open a section, <kbd>Ctrl</kbd>+<kbd>A</kbd> for everything, <kbd>Enter</kbd> to go on.
+
 ## Colors
 
 **Settings > Colors** changes Oxet's own colors: 16 of them, from the window and its texts to the graph of each device. Click one, then drag in the picker or type a code such as `#e05a2b`. All of Oxet shows it while you choose.
@@ -278,7 +299,7 @@ Each file in `layouts` is one layout, and a new file is a new layout. Use small 
 }
 ```
 
-To share a layout, send its file. The other person puts it in the same folder.
+To send a layout to someone, use [Export](#export-and-import) instead of its file here, which can name the devices of your PC.
 
 | What happens | What Oxet does |
 |---|---|

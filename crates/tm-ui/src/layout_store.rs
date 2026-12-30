@@ -15,11 +15,11 @@ use tm_core::{
     TabBar, TabStyle, catalog, device_aliases, part,
 };
 
-use crate::format::{MAX_FILE, Mistake, check, layout_shape, merge, without_mark};
+use crate::format::{MAX_FILE, Mistake, WIDTHS, check, layout_shape, merge, without_mark};
 
 const FILE_VERSION: u32 = 1;
 const MAX_NAME_CHARS: usize = 30;
-const MAX_LAYOUTS: usize = 50;
+pub(crate) const MAX_LAYOUTS: usize = 50;
 /// Files that are looked at. Oxet's own layouts are always among them.
 const MAX_FILES: usize = 200;
 
@@ -198,16 +198,18 @@ struct PerformanceFile {
 
 impl PerformanceFile {
     /// Turn names such as "Disk 0" into the IDs Oxet uses. IDs of devices
-    /// this PC does not have right now are fine too.
-    fn name_devices(&mut self, present: &[DeviceRef]) -> Result<(), Mistake> {
+    /// this PC does not have right now are fine too. In a file from someone
+    /// else, names of devices it does not have are left out.
+    fn name_devices(&mut self, present: &[DeviceRef], sent: bool) -> Result<(), Mistake> {
         let devices = device_aliases(present);
-        let id_of = |name: String| -> Result<String, Mistake> {
+        let id_of = |name: String| -> Result<Option<String>, Mistake> {
             let named = devices
                 .iter()
                 .find(|(alias, _)| alias.eq_ignore_ascii_case(name.trim()));
             match named {
-                Some((_, device)) => Ok(device.id.clone()),
-                None if DeviceKind::of_device(&name).is_some() => Ok(name),
+                Some((_, device)) => Ok(Some(device.id.clone())),
+                None if DeviceKind::of_device(&name).is_some() => Ok(Some(name)),
+                None if sent => Ok(None),
                 None => {
                     let known: Vec<&str> =
                         devices.iter().map(|(alias, _)| alias.as_str()).collect();
@@ -220,14 +222,17 @@ impl PerformanceFile {
             }
         };
         let ids = |names: &mut dyn Iterator<Item = String>| -> Result<Vec<String>, Mistake> {
-            names.map(&id_of).collect()
+            names.filter_map(|name| id_of(name).transpose()).collect()
         };
         self.order = ids(&mut std::mem::take(&mut self.order).into_iter())?;
         self.hidden = BTreeSet::from_iter(ids(&mut std::mem::take(&mut self.hidden).into_iter())?);
         self.added = BTreeSet::from_iter(ids(&mut std::mem::take(&mut self.added).into_iter())?);
         self.own = std::mem::take(&mut self.own)
             .into_iter()
-            .map(|(name, setup)| Ok((id_of(name)?, setup)))
+            .filter_map(|(name, setup)| {
+                let id = id_of(name).transpose()?;
+                Some(id.map(|id| (id, setup)))
+            })
             .collect::<Result<_, Mistake>>()?;
         Ok(())
     }
@@ -716,6 +721,32 @@ impl LayoutStore {
         found
     }
 
+    /// Add a layout from someone else as a new one, and return its ID. Nothing
+    /// is saved yet.
+    pub(crate) fn add_shared(
+        &self,
+        shared: SharedLayout,
+        set: &mut LayoutSet,
+        present: &[DeviceRef],
+    ) -> Result<String, Mistake> {
+        if set.layouts().len() >= MAX_LAYOUTS {
+            return Err(too_many_layouts());
+        }
+        let content = shared.content.repaired().with_a_device(present);
+        let id = set.free_id(|id| self.path(id).exists());
+        set.restore(Layout {
+            id: id.clone(),
+            name: unused_name(&shared.name, set),
+            built_in: None,
+            edited: false,
+            revision: CATALOG_REVISION,
+            seen: CATALOG_REVISION,
+            content: content.clone(),
+            original: Some(content),
+        });
+        Ok(id)
+    }
+
     pub(crate) fn has_waiting(&self) -> bool {
         self.waiting
     }
@@ -843,9 +874,115 @@ fn unknown_parts(layout: &Layout) -> BTreeSet<String> {
         .collect()
 }
 
+/// A layout in a file for someone else, or in one from them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SharedLayout {
+    pub name: String,
+    pub content: LayoutContent,
+}
+
+impl SharedLayout {
+    /// From a file that was checked. `name` is for a layout without one.
+    pub(crate) fn read(
+        value: &serde_json::Value,
+        name: &str,
+        present: &[DeviceRef],
+    ) -> Result<Self, Mistake> {
+        let name = match value.get("name").and_then(|name| name.as_str()) {
+            Some(name) => usable_name(name)?,
+            None => name_from(name),
+        };
+        let base = LayoutContent::built_in(BuiltIn::Full);
+        let content = match value.get("content") {
+            Some(content) => read_content(content, &base, present, true)?,
+            None => base,
+        };
+        if let Some(error) = content.problem(&[]) {
+            return Err(Mistake::new(format!("{name}: {error}")));
+        }
+        Ok(Self { name, content })
+    }
+
+    pub(crate) fn value(&self) -> serde_json::Result<serde_json::Value> {
+        let mut content = self.content.clone();
+        for widths in content.widths.values_mut() {
+            widths.retain(|_, width| WIDTHS.contains(&f64::from(*width)));
+        }
+        let name: String = tm_core::one_line(&self.name)
+            .trim()
+            .chars()
+            .take(MAX_NAME_CHARS)
+            .collect();
+        Ok(serde_json::json!({
+            "name": name,
+            "content": serde_json::to_value(ContentFile::from(&content))?,
+        }))
+    }
+}
+
+pub(crate) fn too_many_layouts() -> Mistake {
+    Mistake::new(format!("There are already {MAX_LAYOUTS} layouts."))
+}
+
+/// A name someone else chose, if it can be used.
+fn usable_name(name: &str) -> Result<String, Mistake> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(Mistake::new(LayoutError::EmptyName.to_string()));
+    }
+    if name.chars().count() > MAX_NAME_CHARS {
+        return Err(Mistake::new(LayoutError::NameTooLong.to_string()));
+    }
+    if name != tm_core::one_line(name) {
+        return Err(Mistake::new(
+            "Use a name on one line, without hidden characters.",
+        ));
+    }
+    Ok(name.to_string())
+}
+
+/// The name, or one like it if another layout has it.
+pub(crate) fn unused_name(name: &str, set: &LayoutSet) -> String {
+    let same = |layout: &Layout| layout.name.to_lowercase() == name.to_lowercase();
+    if !set.layouts().iter().any(same) {
+        return name.to_string();
+    }
+    let base: String = name.chars().take(MAX_NAME_CHARS - 4).collect();
+    set.free_name(base.trim_end())
+}
+
+/// What a file says a layout shows, on top of `base`. `sent` is for a file
+/// from another PC, which can name devices this one does not have.
+fn read_content(
+    content: &serde_json::Value,
+    base: &LayoutContent,
+    present: &[DeviceRef],
+    sent: bool,
+) -> Result<LayoutContent, Mistake> {
+    let unreadable = |error: serde_json::Error| Mistake::new(error.to_string());
+    let now = serde_json::to_value(ContentFile::from(base)).map_err(unreadable)?;
+    let crate::format::Shape::Object(fields) = layout_shape() else {
+        unreachable!("a layout is an object")
+    };
+    let content = merge(
+        now,
+        content.clone(),
+        crate::format::shape_of(&fields, "content"),
+    );
+    let mut file: ContentFile = serde_json::from_value(content).map_err(unreadable)?;
+    if let Some(page) = file
+        .pages
+        .as_mut()
+        .and_then(|pages| pages.performance.as_mut())
+    {
+        page.name_devices(present, sent)?;
+    }
+    Ok(file.into_content(&SharedSettings::default()))
+}
+
 /// A name for a file without one: `my-layout` becomes "My layout".
 fn name_from(stem: &str) -> String {
-    let words = stem.replace('-', " ").trim().to_string();
+    let words = tm_core::one_line(stem).replace('-', " ").trim().to_string();
     let mut letters = words.chars();
     let name: String = match letters.next() {
         Some(first) => first.to_uppercase().chain(letters).collect(),
@@ -876,11 +1013,7 @@ fn from_outside(
 
     let base = match current {
         Some(layout) => layout.clone(),
-        None if set.layouts().len() >= MAX_LAYOUTS => {
-            return Err(Mistake::new(format!(
-                "There are already {MAX_LAYOUTS} layouts."
-            )));
-        }
+        None if set.layouts().len() >= MAX_LAYOUTS => return Err(too_many_layouts()),
         None => Layout {
             id: stem.to_string(),
             name: set.free_name(&name_from(stem)),
@@ -894,52 +1027,20 @@ fn from_outside(
     };
     let mut layout = base.clone();
     if let Some(name) = named {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(refused(LayoutError::EmptyName));
-        }
-        if name.chars().count() > MAX_NAME_CHARS {
-            return Err(refused(LayoutError::NameTooLong));
-        }
-        if name != tm_core::one_line(name) {
-            return Err(Mistake::new(
-                "Use a name on one line, without hidden characters.",
-            ));
-        }
+        let name = usable_name(name)?;
         let taken = set
             .layouts()
             .iter()
             .any(|other| other.id != layout.id && other.name.to_lowercase() == name.to_lowercase());
         layout.name = match (taken, current) {
-            (false, _) => name.to_string(),
+            (false, _) => name,
             // A copy often still has the name of its original.
-            (true, None) => {
-                let base: String = name.chars().take(MAX_NAME_CHARS - 4).collect();
-                set.free_name(base.trim_end())
-            }
+            (true, None) => unused_name(&name, set),
             (true, Some(_)) => return Err(refused(LayoutError::NameTaken)),
         };
     }
     if let Some(content) = value.get("content") {
-        let unreadable = |error: serde_json::Error| Mistake::new(error.to_string());
-        let now = serde_json::to_value(ContentFile::from(&base.content)).map_err(unreadable)?;
-        let crate::format::Shape::Object(fields) = &shape else {
-            unreachable!("a layout is an object")
-        };
-        let content = merge(
-            now,
-            content.clone(),
-            crate::format::shape_of(fields, "content"),
-        );
-        let mut file: ContentFile = serde_json::from_value(content).map_err(unreadable)?;
-        if let Some(page) = file
-            .pages
-            .as_mut()
-            .and_then(|pages| pages.performance.as_mut())
-        {
-            page.name_devices(present)?;
-        }
-        let content = file.into_content(&SharedSettings::default());
+        let content = read_content(content, &base.content, present, false)?;
         if let Some(error) = content.problem(present) {
             return Err(refused(error));
         }
@@ -1681,6 +1782,9 @@ mod tests {
             DeviceKind::Disk,
             GraphSize::Small,
         );
+        for (id, kind) in [("cpu", DeviceKind::Cpu), ("ram", DeviceKind::Ram)] {
+            set.set_graph_size(&Scope::Device(id.to_string()), kind, GraphSize::Small);
+        }
         set.hide_kind(DeviceKind::Gpu, &[]).unwrap();
         store.save(&set, true).unwrap();
         for id in ids(&set) {
@@ -1688,6 +1792,20 @@ mod tests {
             let checked = check(&text, &layout_shape(), &BTreeSet::new());
             assert!(checked.is_ok(), "{id}: {checked:?}");
         }
+    }
+
+    #[test]
+    fn lists_that_0_3_7_wrote_by_mistake_are_fine() {
+        let (dir, mut store, set) = shared();
+        dir.write(
+            "full.json",
+            r#"{ "content": { "pages": { "performance": { "own": { "cpu": {
+                "parts": { "cpu_graphs": [], "cpu_sections": ["numbers"] } } } } } } }"#,
+        );
+        let found = store.outside(&set, &[]);
+        assert!(found.mistakes.is_empty(), "{:?}", found.mistakes);
+        let lists = &found.layouts[0].content.performance.own["cpu"].lists;
+        assert_eq!(lists.len(), 1);
     }
 
     #[test]

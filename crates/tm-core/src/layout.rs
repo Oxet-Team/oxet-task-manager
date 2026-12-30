@@ -1,13 +1,13 @@
 //! Named layouts: which parts are shown, in which order, and the rules for
 //! editing them.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 
 use crate::devices::{DeviceRef, DeviceSetup, GraphSize, PerformanceSetup, Scope};
 use crate::parts::{
     Area, BuiltIn, CATALOG_REVISION, COMMAND_AREAS, DataNeeds, DeviceKind, Page, PartSpec, catalog,
-    own_parts, part,
+    own_command_id, own_part_id, own_parts, part,
 };
 use crate::section::GroupBy;
 
@@ -235,6 +235,8 @@ impl LayoutContent {
             lists: kind
                 .areas()
                 .into_iter()
+                // The CPU and RAM have no small graphs.
+                .filter(|area| Area::ALL.contains(area))
                 .map(|area| (area, self.parts(area).to_vec()))
                 .collect(),
             graph_size: self.graph_size(kind, &Scope::Shared),
@@ -343,6 +345,56 @@ impl LayoutContent {
         } else {
             None
         }
+    }
+
+    /// IDs of the own commands it has a place for.
+    pub fn commands(&self) -> BTreeSet<&str> {
+        let parts = self.lists.values().flatten();
+        parts.filter_map(|id| own_command_id(id)).collect()
+    }
+
+    /// Whether it says something about single devices, whose names say what
+    /// a PC has.
+    pub fn names_devices(&self) -> bool {
+        self.performance.clone().forget_devices()
+    }
+
+    /// The same content for another PC, or from one. `command` gives the ID
+    /// an own command has there, or `None` to leave it out. Without
+    /// `devices`, nothing about single devices is left.
+    pub fn for_others(&self, devices: bool, command: impl Fn(&str) -> Option<String>) -> Self {
+        let mut content = self.clone();
+        for (area, ids) in &mut content.lists {
+            *ids = std::mem::take(ids)
+                .into_iter()
+                .filter_map(|id| match own_command_id(&id) {
+                    Some(id) => command(id).map(|id| own_part_id(&id)),
+                    // Unknown ones are of a newer version, which this is not.
+                    None => part(*area, &id).is_some().then_some(id),
+                })
+                .collect();
+        }
+        for (area, widths) in &mut content.widths {
+            widths.retain(|column, _| part(*area, column).is_some());
+        }
+        content.widths.retain(|_, widths| !widths.is_empty());
+        if !devices {
+            content.performance.forget_devices();
+        }
+        for setup in content.performance.own.values_mut() {
+            for (area, ids) in &mut setup.lists {
+                ids.retain(|id| part(*area, id).is_some());
+            }
+        }
+        content.repaired()
+    }
+
+    /// A layout from another PC can hide every device this one has.
+    pub fn with_a_device(mut self, present: &[DeviceRef]) -> Self {
+        if !present.is_empty() && self.performance.arrange(present).is_empty() {
+            self.performance.show_everything();
+        }
+        self
     }
 
     /// The same content without anything that could not be displayed safely.
@@ -592,10 +644,7 @@ impl LayoutSet {
         let source = self.active();
         let content = source.content.clone();
         let (revision, seen) = (source.revision, source.seen);
-        let id = (1..)
-            .map(|number| format!("layout-{number}"))
-            .find(|id| self.id_is_free(id))
-            .expect("an unused number always exists");
+        let id = self.free_id(|_| false);
         let name = self.free_name(NEW_LAYOUT_NAME);
         self.layouts.push(Layout {
             id: id.clone(),
@@ -973,6 +1022,14 @@ impl LayoutSet {
             layout.content.repair_sort();
             layout.revision = revision;
         }
+    }
+
+    /// An ID for a new layout that is not `taken` either.
+    pub fn free_id(&self, taken: impl Fn(&str) -> bool) -> String {
+        (1..)
+            .map(|number| format!("layout-{number}"))
+            .find(|id| self.id_is_free(id) && !taken(id))
+            .expect("an unused number always exists")
     }
 
     fn id_is_free(&self, id: &str) -> bool {

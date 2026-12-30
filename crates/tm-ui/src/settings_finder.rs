@@ -12,7 +12,7 @@ pub(crate) const FOUND_BG: u32 = 0x31363d;
 
 /// Titles of sections and rows, in the order of the page, with other words to
 /// find them by.
-pub(crate) const SETTINGS: [(&str, &str); 25] = [
+pub(crate) const SETTINGS: [(&str, &str); 26] = [
     ("Theme", "appearance dark light system color mode"),
     ("Scroll bars", "appearance automatic wide hidden"),
     (
@@ -21,6 +21,10 @@ pub(crate) const SETTINGS: [(&str, &str); 25] = [
     ),
     ("Layouts", "simple gaming full rename delete new"),
     ("Customize current layout", "hide move add columns"),
+    (
+        "Export and import",
+        "share save file send friend backup json layouts colors shortcuts",
+    ),
     ("Tabs position", "sidebar left right top bottom"),
     ("Tab style", "icons text"),
     ("Switcher position", "layout switcher"),
@@ -97,6 +101,7 @@ mod tests {
             include_str!("layout_switcher.rs"),
             include_str!("network_switch.rs"),
             include_str!("outside.rs"),
+            include_str!("share.rs"),
             include_str!("skill.rs"),
         ];
         let on_page: Vec<String> = sources

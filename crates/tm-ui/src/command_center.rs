@@ -45,6 +45,8 @@ enum Does {
     Group(GroupBy),
     Own(String),
     Layout(String),
+    Export,
+    Import,
     Setting(&'static str),
     Process(ProcessKey),
     /// Do something with a program that was typed beside it.
@@ -432,6 +434,7 @@ impl SpikeApp {
                 entries.push(Entry::new(Kind::Layout, &layout.name, does).also("layout switch"));
             }
         }
+        entries.extend(share_entries());
         let elevated = self
             .snapshot
             .as_ref()
@@ -624,6 +627,8 @@ impl SpikeApp {
                 self.run_own(&id, target, window, cx);
             }
             Does::Layout(id) => self.switch_layout(&id, cx),
+            Does::Export => self.export_setup(cx),
+            Does::Import => self.import_setup(cx),
             Does::Setting(title) => self.show_setting(title, window, cx),
             Does::To(act, program) => match (self.program_target(program), act) {
                 (None, _) => self.show_notice(false, gone, cx),
@@ -643,6 +648,18 @@ impl SpikeApp {
             }
         }
     }
+}
+
+fn share_entries() -> [Entry; 2] {
+    let entry = |name, does| Entry::new(Kind::Action, name, does);
+    [
+        entry("Export", Does::Export)
+            .about("Save layouts, colors and more to a file")
+            .also("share send friend shortcuts commands settings backup"),
+        entry("Import", Does::Import)
+            .about("Take layouts, colors and more from a file")
+            .also("share add open friend shortcuts commands settings"),
+    ]
 }
 
 /// Whether an action is for the selected process.
@@ -994,6 +1011,14 @@ mod tests {
         assert_eq!(found("end steam"), [end(20, false)]);
         // Part of a PID could be any process.
         assert!(found("end 2").is_empty());
+    }
+
+    #[test]
+    fn export_and_import_are_here_too() {
+        let entries = || share_entries().to_vec();
+        assert_eq!(names(&find(entries(), "export").0), ["Export"]);
+        assert_eq!(names(&find(entries(), "import").0), ["Import"]);
+        assert_eq!(find(entries(), "share").1, 2);
     }
 
     #[test]

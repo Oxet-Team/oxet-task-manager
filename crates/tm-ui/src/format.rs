@@ -11,9 +11,11 @@ use tm_core::{
     TabStyle, catalog, color_entry, one_line, own_command_id, part,
 };
 
+use crate::setup_file::Setting;
+
 /// Larger files are not read. Oxet's own are far smaller.
 pub(crate) const MAX_FILE: u64 = 1024 * 1024;
-const WIDTHS: std::ops::RangeInclusive<f64> = 20.0..=4000.0;
+pub(crate) const WIDTHS: std::ops::RangeInclusive<f64> = 20.0..=4000.0;
 
 pub(crate) struct Field {
     name: &'static str,
@@ -135,6 +137,8 @@ pub(crate) fn layout_shape() -> Shape {
                     .into_iter()
                     .filter(|area| area.device_kind().is_some())
                     .map(parts)
+                    // Oxet 0.3.7 and older wrote these by mistake.
+                    .chain(["cpu_graphs", "ram_graphs"].map(|key| field(key, "Not used", Ignored)))
                     .collect(),
             ),
         ),
@@ -273,10 +277,9 @@ fn colors() -> Shape {
     )
 }
 
-/// `settings.json`.
-pub(crate) fn settings_shape() -> Shape {
-    Shape::Object(vec![
-        field("version", "Always 1", Shape::Version),
+/// Fields that `settings.json` and shared files both have.
+fn look_and_keys() -> [Field; 3] {
+    [
         field(
             "theme",
             "Colors. \"system\" follows Windows.",
@@ -291,11 +294,6 @@ pub(crate) fn settings_shape() -> Shape {
             ]),
         ),
         field(
-            "open_layout",
-            "ID of the open layout: its file name without .json",
-            Shape::Text,
-        ),
-        field(
             "shortcuts",
             "Keys by action, such as \"ctrl+shift+p\", \"f5\" or \"delete\". \"none\" is no shortcut, \"default\" the usual one. What is left out stays as it is.",
             Shape::Map(
@@ -303,7 +301,52 @@ pub(crate) fn settings_shape() -> Shape {
                 Box::new(Shape::Text),
             ),
         ),
-    ])
+    ]
+}
+
+/// `settings.json`.
+pub(crate) fn settings_shape() -> Shape {
+    let mut fields = vec![
+        field("version", "Always 1", Shape::Version),
+        field(
+            "open_layout",
+            "ID of the open layout: its file name without .json",
+            Shape::Text,
+        ),
+    ];
+    fields.extend(look_and_keys());
+    Shape::Object(fields)
+}
+
+/// A file that was exported. `settings.json` and `commands.json` have this
+/// shape too.
+pub(crate) fn setup_shape() -> Shape {
+    let Shape::Object(mut fields) = commands_shape() else {
+        unreachable!("it is an object")
+    };
+    fields.extend(look_and_keys());
+    let settings = Setting::ALL
+        .into_iter()
+        .filter(|setting| *setting != Setting::Theme)
+        .map(|setting| {
+            let choice = Shape::Choice(setting.values().to_vec());
+            field(setting.id(), setting.title(), choice)
+        });
+    fields.extend([
+        field("$schema", "This description, for text editors", Shape::Text),
+        field("open_layout", "Not used", Shape::Ignored),
+        field(
+            "layouts",
+            "Layouts, like files in the layouts folder",
+            Shape::List(Box::new(layout_shape())),
+        ),
+        field(
+            "settings",
+            "Other settings",
+            Shape::Object(settings.collect()),
+        ),
+    ]);
+    Shape::Object(fields)
 }
 
 /// `commands.json`.
