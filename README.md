@@ -58,7 +58,7 @@ Keep several setups and switch between them. Oxet starts with three, and you can
 
 A layout that shows less also collects less, so a small one is lighter on your PC.
 
-Made one you like? **Export** it, send the file to a friend, and they **Import** it. Such a file cannot run anything and says nothing about your PC. More in [Share a layout](docs/README.md#share-a-layout).
+Made one you like? **Export** it, send the file to a friend, and they **Import** it. Colors, shortcuts, commands and settings can go along: you tick what goes into the file, and they tick what they want from it. More in [Export and import](docs/README.md#export-and-import).
 
 ## Performance
 

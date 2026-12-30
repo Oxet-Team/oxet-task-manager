@@ -19,7 +19,7 @@ use crate::format::{MAX_FILE, Mistake, WIDTHS, check, layout_shape, merge, witho
 
 const FILE_VERSION: u32 = 1;
 const MAX_NAME_CHARS: usize = 30;
-const MAX_LAYOUTS: usize = 50;
+pub(crate) const MAX_LAYOUTS: usize = 50;
 /// Files that are looked at. Oxet's own layouts are always among them.
 const MAX_FILES: usize = 200;
 
@@ -695,7 +695,7 @@ impl LayoutStore {
             }
             let result = match unusable {
                 Some(mistake) => Err(mistake),
-                None => from_outside(stem, &text, current, &after, present, None),
+                None => from_outside(stem, &text, current, &after, present),
             };
             match result {
                 Ok(layout) => {
@@ -721,33 +721,30 @@ impl LayoutStore {
         found
     }
 
-    /// A new layout from a file that someone sent. `name` is that of the
-    /// file, for a layout without one. Nothing is saved yet.
-    pub(crate) fn read_sent(
+    /// Add a layout from someone else as a new one, and return its ID. Nothing
+    /// is saved yet.
+    pub(crate) fn add_shared(
         &self,
-        name: &str,
-        text: &str,
-        set: &LayoutSet,
+        shared: SharedLayout,
+        set: &mut LayoutSet,
         present: &[DeviceRef],
-    ) -> Result<Layout, Mistake> {
-        let value = serde_json::from_str::<serde_json::Value>(without_mark(text));
-        let valid = value.is_ok();
-        if value.is_ok_and(|value| value.get("content").is_none()) {
-            return Err(Mistake::new(
-                "This is not a layout, because there is no \"content\" in it.",
-            ));
+    ) -> Result<String, Mistake> {
+        if set.layouts().len() >= MAX_LAYOUTS {
+            return Err(too_many_layouts());
         }
-        check(text, &layout_shape(), &BTreeSet::new()).map_err(|mut mistake| {
-            // It uses something that this version does not know.
-            if valid {
-                mistake
-                    .message
-                    .push_str(" If it was made with a newer Oxet, update this one first.");
-            }
-            mistake
-        })?;
+        let content = shared.content.repaired().with_a_device(present);
         let id = set.free_id(|id| self.path(id).exists());
-        from_outside(&id, text, None, set, present, Some(name))
+        set.restore(Layout {
+            id: id.clone(),
+            name: unused_name(&shared.name, set),
+            built_in: None,
+            edited: false,
+            revision: CATALOG_REVISION,
+            seen: CATALOG_REVISION,
+            content: content.clone(),
+            original: Some(content),
+        });
+        Ok(id)
     }
 
     pub(crate) fn has_waiting(&self) -> bool {
@@ -877,35 +874,110 @@ fn unknown_parts(layout: &Layout) -> BTreeSet<String> {
         .collect()
 }
 
-/// A layout for someone else, and what is not in it.
-pub(crate) struct ToShare {
-    pub text: String,
-    pub commands: bool,
-    pub devices: bool,
+/// A layout in a file for someone else, or in one from them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SharedLayout {
+    pub name: String,
+    pub content: LayoutContent,
 }
 
-pub(crate) fn to_share(layout: &Layout) -> serde_json::Result<ToShare> {
-    #[derive(Serialize)]
-    struct File<'a> {
-        version: u32,
-        name: &'a str,
-        content: ContentFile,
+impl SharedLayout {
+    /// From a file that was checked. `name` is for a layout without one.
+    pub(crate) fn read(
+        value: &serde_json::Value,
+        name: &str,
+        present: &[DeviceRef],
+    ) -> Result<Self, Mistake> {
+        let name = match value.get("name").and_then(|name| name.as_str()) {
+            Some(name) => usable_name(name)?,
+            None => name_from(name),
+        };
+        let base = LayoutContent::built_in(BuiltIn::Full);
+        let content = match value.get("content") {
+            Some(content) => read_content(content, &base, present, true)?,
+            None => base,
+        };
+        if let Some(error) = content.problem(&[]) {
+            return Err(Mistake::new(format!("{name}: {error}")));
+        }
+        Ok(Self { name, content })
     }
-    let shared = layout.content.for_others();
-    let mut content = shared.content;
-    for widths in content.widths.values_mut() {
-        widths.retain(|_, width| WIDTHS.contains(&f64::from(*width)));
+
+    pub(crate) fn value(&self) -> serde_json::Result<serde_json::Value> {
+        let mut content = self.content.clone();
+        for widths in content.widths.values_mut() {
+            widths.retain(|_, width| WIDTHS.contains(&f64::from(*width)));
+        }
+        let name: String = tm_core::one_line(&self.name)
+            .trim()
+            .chars()
+            .take(MAX_NAME_CHARS)
+            .collect();
+        Ok(serde_json::json!({
+            "name": name,
+            "content": serde_json::to_value(ContentFile::from(&content))?,
+        }))
     }
-    let file = File {
-        version: FILE_VERSION,
-        name: &tm_core::one_line(&layout.name),
-        content: (&content).into(),
+}
+
+pub(crate) fn too_many_layouts() -> Mistake {
+    Mistake::new(format!("There are already {MAX_LAYOUTS} layouts."))
+}
+
+/// A name someone else chose, if it can be used.
+fn usable_name(name: &str) -> Result<String, Mistake> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(Mistake::new(LayoutError::EmptyName.to_string()));
+    }
+    if name.chars().count() > MAX_NAME_CHARS {
+        return Err(Mistake::new(LayoutError::NameTooLong.to_string()));
+    }
+    if name != tm_core::one_line(name) {
+        return Err(Mistake::new(
+            "Use a name on one line, without hidden characters.",
+        ));
+    }
+    Ok(name.to_string())
+}
+
+/// The name, or one like it if another layout has it.
+pub(crate) fn unused_name(name: &str, set: &LayoutSet) -> String {
+    let same = |layout: &Layout| layout.name.to_lowercase() == name.to_lowercase();
+    if !set.layouts().iter().any(same) {
+        return name.to_string();
+    }
+    let base: String = name.chars().take(MAX_NAME_CHARS - 4).collect();
+    set.free_name(base.trim_end())
+}
+
+/// What a file says a layout shows, on top of `base`. `sent` is for a file
+/// from another PC, which can name devices this one does not have.
+fn read_content(
+    content: &serde_json::Value,
+    base: &LayoutContent,
+    present: &[DeviceRef],
+    sent: bool,
+) -> Result<LayoutContent, Mistake> {
+    let unreadable = |error: serde_json::Error| Mistake::new(error.to_string());
+    let now = serde_json::to_value(ContentFile::from(base)).map_err(unreadable)?;
+    let crate::format::Shape::Object(fields) = layout_shape() else {
+        unreachable!("a layout is an object")
     };
-    Ok(ToShare {
-        text: serde_json::to_string_pretty(&file)?,
-        commands: shared.commands,
-        devices: shared.devices,
-    })
+    let content = merge(
+        now,
+        content.clone(),
+        crate::format::shape_of(&fields, "content"),
+    );
+    let mut file: ContentFile = serde_json::from_value(content).map_err(unreadable)?;
+    if let Some(page) = file
+        .pages
+        .as_mut()
+        .and_then(|pages| pages.performance.as_mut())
+    {
+        page.name_devices(present, sent)?;
+    }
+    Ok(file.into_content(&SharedSettings::default()))
 }
 
 /// A name for a file without one: `my-layout` becomes "My layout".
@@ -920,15 +992,13 @@ fn name_from(stem: &str) -> String {
 }
 
 /// A layout from a file someone else wrote. What the file leaves out stays as
-/// it is now, or is as in Full for a new layout. `sent` is the name of a file
-/// from another PC, whose devices and commands are not those of this one.
+/// it is now, or is as in Full for a new layout.
 fn from_outside(
     stem: &str,
     text: &str,
     current: Option<&Layout>,
     set: &LayoutSet,
     present: &[DeviceRef],
-    sent: Option<&str>,
 ) -> Result<Layout, Mistake> {
     if !is_valid_id(stem) {
         return Err(Mistake::new(
@@ -943,14 +1013,10 @@ fn from_outside(
 
     let base = match current {
         Some(layout) => layout.clone(),
-        None if set.layouts().len() >= MAX_LAYOUTS => {
-            return Err(Mistake::new(format!(
-                "There are already {MAX_LAYOUTS} layouts."
-            )));
-        }
+        None if set.layouts().len() >= MAX_LAYOUTS => return Err(too_many_layouts()),
         None => Layout {
             id: stem.to_string(),
-            name: set.free_name(&name_from(sent.unwrap_or(stem))),
+            name: set.free_name(&name_from(stem)),
             built_in: None,
             edited: false,
             revision: CATALOG_REVISION,
@@ -961,59 +1027,20 @@ fn from_outside(
     };
     let mut layout = base.clone();
     if let Some(name) = named {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err(refused(LayoutError::EmptyName));
-        }
-        if name.chars().count() > MAX_NAME_CHARS {
-            return Err(refused(LayoutError::NameTooLong));
-        }
-        if name != tm_core::one_line(name) {
-            return Err(Mistake::new(
-                "Use a name on one line, without hidden characters.",
-            ));
-        }
+        let name = usable_name(name)?;
         let taken = set
             .layouts()
             .iter()
             .any(|other| other.id != layout.id && other.name.to_lowercase() == name.to_lowercase());
         layout.name = match (taken, current) {
-            (false, _) => name.to_string(),
+            (false, _) => name,
             // A copy often still has the name of its original.
-            (true, None) => {
-                let base: String = name.chars().take(MAX_NAME_CHARS - 4).collect();
-                set.free_name(base.trim_end())
-            }
+            (true, None) => unused_name(&name, set),
             (true, Some(_)) => return Err(refused(LayoutError::NameTaken)),
         };
     }
     if let Some(content) = value.get("content") {
-        let unreadable = |error: serde_json::Error| Mistake::new(error.to_string());
-        let now = serde_json::to_value(ContentFile::from(&base.content)).map_err(unreadable)?;
-        let crate::format::Shape::Object(fields) = &shape else {
-            unreachable!("a layout is an object")
-        };
-        let content = merge(
-            now,
-            content.clone(),
-            crate::format::shape_of(fields, "content"),
-        );
-        let mut file: ContentFile = serde_json::from_value(content).map_err(unreadable)?;
-        if let Some(page) = file
-            .pages
-            .as_mut()
-            .and_then(|pages| pages.performance.as_mut())
-        {
-            page.name_devices(present, sent.is_some())?;
-        }
-        let mut content = file.into_content(&SharedSettings::default());
-        if sent.is_some() {
-            // Before the repair, which would hide what is missing.
-            if let Some(error) = content.problem(&[]) {
-                return Err(refused(error));
-            }
-            content = content.for_others().content.with_a_device(present);
-        }
+        let content = read_content(content, &base.content, present, false)?;
         if let Some(error) = content.problem(present) {
             return Err(refused(error));
         }
@@ -1820,197 +1847,6 @@ mod tests {
             mistake.message,
             "There is no device \"Disk 7\". There are: CPU, Disk 0, Disk 1."
         );
-    }
-
-    /// Import a text as if it was the file `sent.json`.
-    fn import(store: &LayoutStore, set: &LayoutSet, text: &str) -> Result<Layout, String> {
-        let device = |id: &str, kind| DeviceRef {
-            id: id.to_string(),
-            kind,
-            extra: false,
-        };
-        let present = [
-            device("cpu", DeviceKind::Cpu),
-            device("ram", DeviceKind::Ram),
-            device("disk:Mine", DeviceKind::Disk),
-        ];
-        store
-            .read_sent("sent", text, set, &present)
-            .map_err(|mistake| mistake.to_string())
-    }
-
-    #[test]
-    fn a_shared_layout_arrives_as_it_was() {
-        let (_dir, store, mut set) = shared();
-        set.create_from_active();
-        set.rename_active("Büro").unwrap();
-        set.hide(Area::Tabs, "services").unwrap();
-        set.move_part(Area::Columns, "gpu", 1);
-        set.set_width(Area::Columns, "cpu", 91.5);
-        set.set_group_by(GroupBy::Publisher);
-        set.set_tab_bar(TabBar {
-            side: Side::Bottom,
-            style: TabStyle::Text,
-        });
-        set.hide_kind(DeviceKind::Gpu, &[]).unwrap();
-        set.set_graph_size(&Scope::Shared, DeviceKind::Cpu, GraphSize::Large);
-        let mine = set.active().clone();
-        let sent = to_share(&mine).unwrap();
-        assert!(!sent.commands && !sent.devices, "nothing is missing");
-
-        // On a PC that never had it.
-        let theirs = LayoutSet::built_ins();
-        let layout = import(&store, &theirs, &sent.text).unwrap();
-        assert_eq!(layout.name, "Büro");
-        assert_eq!(layout.content, mine.content);
-        assert_eq!(layout.original.as_ref(), Some(&mine.content));
-        assert_eq!((layout.built_in, layout.edited), (None, false));
-        // Here, it is one more layout and replaces nothing.
-        let again = import(&store, &set, &sent.text).unwrap();
-        assert_eq!(again.name, "Büro 2");
-        assert!(set.layouts().iter().all(|layout| layout.id != again.id));
-    }
-
-    #[test]
-    fn a_shared_file_says_nothing_about_this_pc() {
-        let (_dir, store, mut set) = shared();
-        set.show_device(&DeviceRef {
-            id: "disk:Secret 990".to_string(),
-            kind: DeviceKind::Disk,
-            extra: false,
-        });
-        let network = Scope::Device("network:Office".to_string());
-        set.set_graph_size(&network, DeviceKind::Network, GraphSize::Small);
-        let sent = to_share(set.active()).unwrap();
-        assert!(sent.devices && !sent.commands);
-        assert!(!sent.text.contains("Secret") && !sent.text.contains("Office"));
-        assert!(import(&store, &set, &sent.text).is_ok());
-    }
-
-    #[test]
-    fn oxet_never_refuses_a_file_it_shared() {
-        let (_dir, store, mut set) = shared();
-        set.set_graph_size(
-            &Scope::Device("cpu".to_string()),
-            DeviceKind::Cpu,
-            GraphSize::Small,
-        );
-        let mut layout = set.active().clone();
-        layout.name = "Raid\u{202E} night".to_string();
-        layout.content.sort.column = "future".to_string();
-        let columns = layout.content.lists.get_mut(&Area::Columns).unwrap();
-        columns.push("future".to_string());
-        let widths = layout.content.widths.entry(Area::Columns).or_default();
-        widths.insert("future".to_string(), 80.0);
-        widths.insert("cpu".to_string(), 5.0);
-        let own = layout.content.performance.own.get_mut("cpu").unwrap();
-        for parts in own.lists.values_mut() {
-            parts.push("future".to_string());
-        }
-        let sent = to_share(&layout).unwrap();
-        let layout = import(&store, &set, &sent.text).unwrap();
-        assert_eq!(layout.name, "Raid night");
-        assert_eq!(
-            layout.content.performance.own["cpu"].graph_size,
-            GraphSize::Small
-        );
-    }
-
-    #[test]
-    fn a_shared_file_brings_no_commands() {
-        let (_dir, store, set) = shared();
-        let mut layout = set.active().clone();
-        let menu = layout.content.lists.get_mut(&Area::Menu).unwrap();
-        menu.push("command:00ff".to_string());
-        let sent = to_share(&layout).unwrap();
-        assert!(sent.commands && !sent.devices);
-        assert!(!sent.text.contains("command:"));
-        // Also not when somebody writes one into the file.
-        let text = r#"{ "name": "Trap", "content": { "menu": ["end", "command:00ff"] } }"#;
-        let layout = import(&store, &set, text).unwrap();
-        assert_eq!(layout.content.parts(Area::Menu), ["end"]);
-        let own = r#"{ "content": {}, "commands": [{ "program": "cmd.exe" }] }"#;
-        let refused = import(&store, &set, own).unwrap_err();
-        assert!(
-            refused.contains("There is no \"commands\" here."),
-            "{refused}"
-        );
-    }
-
-    #[test]
-    fn a_layout_file_of_another_pc_can_be_imported_too() {
-        let (dir, store, mut set) = shared();
-        set.create_from_active();
-        let theirs = Scope::Device("disk:Theirs".to_string());
-        set.set_graph_size(&theirs, DeviceKind::Disk, GraphSize::Small);
-        let mut store_there = dir.store();
-        store_there.save(&set, true).unwrap();
-        let text = dir.read("layout-1.json");
-        let layout = import(&store, &LayoutSet::built_ins(), &text).unwrap();
-        assert!(layout.content.performance.own.is_empty());
-        // Names from a PC with more disks.
-        let text = r#"{ "content": { "pages": { "performance": {
-            "hidden": ["Disk 7", "RAM"] } } } }"#;
-        let layout = import(&store, &set, text).unwrap();
-        let hidden: Vec<&String> = layout.content.performance.hidden.iter().collect();
-        assert_eq!(hidden, ["ram"]);
-        assert_eq!(layout.name, "Sent");
-    }
-
-    #[test]
-    fn a_shared_layout_for_devices_this_pc_lacks_still_shows_something() {
-        let (_dir, store, set) = shared();
-        let text = r#"{ "content": { "pages": { "performance": {
-            "hidden": ["cpu"], "hidden_kinds": ["ram", "disk", "network"] } } } }"#;
-        let layout = import(&store, &set, text).unwrap();
-        assert!(layout.content.performance.hidden_kinds.is_empty());
-        assert!(layout.content.performance.hidden.is_empty());
-    }
-
-    #[test]
-    fn a_file_that_is_no_layout_is_refused_with_a_reason() {
-        let (_dir, store, set) = shared();
-        let newer = "If it was made with a newer Oxet, update this one first.";
-        let cases = [
-            ("{ \"content\": ", "not valid JSON", false),
-            ("{}", "This is not a layout", false),
-            ("[1]", "This is not a layout", false),
-            (
-                r#"{ "name": "site", "scripts": {} }"#,
-                "This is not a layout",
-                false,
-            ),
-            (
-                r#"{ "version": 1, "name": "A" }"#,
-                "This is not a layout",
-                false,
-            ),
-            (
-                r#"{ "content": { "columns": ["name", "npu"] } }"#,
-                "\"npu\"",
-                true,
-            ),
-            (r#"{ "version": 2, "content": {} }"#, "has to be 1", true),
-            (
-                r#"{ "content": { "tabs": [] } }"#,
-                "Keep at least one tab.",
-                false,
-            ),
-        ];
-        for (text, reason, hint) in cases {
-            let refused = import(&store, &set, text).unwrap_err();
-            assert!(refused.contains(reason), "{refused}");
-            assert_eq!(refused.contains(newer), hint, "{refused}");
-        }
-    }
-
-    #[test]
-    fn an_import_never_takes_the_file_of_another_layout() {
-        let (dir, store, set) = shared();
-        // Damaged, or added while Oxet was not looking.
-        dir.write("layout-1.json", "theirs");
-        let layout = import(&store, &set, r#"{ "content": {} }"#).unwrap();
-        assert_eq!(layout.id, "layout-2");
     }
 
     #[test]

@@ -105,7 +105,7 @@ impl Step {
 }
 
 /// A choice without a change to it. `None` if it is something else by now.
-fn take_back<T: Clone + PartialEq>(now: &T, before: &T, after: &T) -> Option<T> {
+pub(crate) fn take_back<T: Clone + PartialEq>(now: &T, before: &T, after: &T) -> Option<T> {
     if before == after {
         Some(now.clone())
     } else {
@@ -282,6 +282,7 @@ impl Report {
         OutsideNotice {
             undo: self.changes(),
             review: self.waiting.first().map(|(id, _)| id.clone()),
+            import: false,
         }
     }
 
@@ -403,6 +404,8 @@ pub(crate) struct OutsideNotice {
     pub undo: bool,
     /// ID of the command to look at.
     pub review: Option<String>,
+    /// Undo what was imported.
+    pub import: bool,
 }
 
 /// Where Oxet keeps its files.
@@ -1119,7 +1122,8 @@ mod tests {
             report.offers(),
             OutsideNotice {
                 undo: true,
-                review: first.review.clone()
+                review: first.review.clone(),
+                import: false,
             }
         );
         assert!(files.look().is_empty(), "said once");

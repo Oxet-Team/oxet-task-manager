@@ -543,6 +543,24 @@ fn dialog_button(
     button.into_any_element()
 }
 
+/// The box alone. It is off without a mark.
+pub(crate) fn check_box(mark: &'static str) -> gpui::Div {
+    let on = !mark.is_empty();
+    div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .size(px(16.0))
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(if on { ACCENT_LINE } else { 0x6a6a6a }))
+        .bg(rgb(if on { 0x2f6fb0 } else { 0x202020 }))
+        .text_xs()
+        .text_color(rgb(ON_ACCENT))
+        .child(mark)
+}
+
 /// Checkbox with its label.
 fn switch(
     draft: &CommandDraft,
@@ -569,20 +587,7 @@ fn switch(
             MouseButton::Left,
             cx.listener(move |this, _, _, cx| this.press_draft(focus, cx)),
         )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(16.0))
-                .rounded_sm()
-                .border_1()
-                .border_color(rgb(if on { ACCENT_LINE } else { 0x6a6a6a }))
-                .bg(rgb(if on { 0x2f6fb0 } else { 0x202020 }))
-                .text_xs()
-                .text_color(rgb(ON_ACCENT))
-                .child(if on { "✓" } else { "" }),
-        )
+        .child(check_box(if on { "✓" } else { "" }))
         .child(label)
         .into_any_element()
 }

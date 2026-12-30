@@ -1,17 +1,17 @@
 //! The person's own commands, in one file for the whole app. A layout only
-//! says where a command is shown, so sharing a layout never shares a command.
+//! says where a command is shown.
 //!
 //! Others may add and change commands in the file. Each approved command is
 //! saved with a fingerprint of what the person agreed to. Without the right
 //! one it waits, and cannot be used until they have looked at it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use tm_core::{Approval, OwnCommand, forget_own_part, set_own_part};
+use tm_core::{Approval, CommandError, OwnCommand, forget_own_part, set_own_part};
 
 use crate::command_dialog::{find_program, is_on_network};
 use crate::format::{Mistake, check, commands_shape, without_mark};
@@ -19,6 +19,8 @@ use crate::shared_file::{Look, SharedFile};
 
 const FILE_VERSION: u32 = 1;
 const MAX_WAITING: usize = 20;
+/// Each one is looked up on the disk.
+const MAX_SHARED: usize = 100;
 
 #[derive(Serialize, Deserialize)]
 struct CommandsFile {
@@ -98,6 +100,36 @@ impl From<CommandFile> for OwnCommand {
             command.approval = Approval::Approved;
         }
         command
+    }
+}
+
+/// Whether a command from someone else can be used here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Fit {
+    Good,
+    /// ID of the same command, which is here already.
+    Known(String),
+    /// Its program or folder is not on this PC. It can still be chosen.
+    Missing,
+    /// Why it cannot be used at all.
+    Refused(String),
+}
+
+/// A command in a file for someone else, or in one from them. Its ID only
+/// counts in that file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SharedCommand {
+    pub command: OwnCommand,
+    pub fit: Fit,
+}
+
+impl SharedCommand {
+    /// Without the approval, which is only for this PC.
+    pub(crate) fn value(&self) -> serde_json::Result<serde_json::Value> {
+        serde_json::to_value(CommandFile {
+            approved: None,
+            ..CommandFile::from(&self.command)
+        })
     }
 }
 
@@ -325,6 +357,94 @@ impl CommandStore {
         Ok(changed)
     }
 
+    /// Commands in a file from someone else, which was checked. None of them
+    /// is approved, whatever the file says.
+    pub(crate) fn read_shared(
+        &self,
+        commands: &serde_json::Value,
+    ) -> Result<Vec<SharedCommand>, Mistake> {
+        let files: Vec<CommandFile> = serde_json::from_value(commands.clone())
+            .map_err(|error| Mistake::new(error.to_string()))?;
+        if files.len() > MAX_SHARED {
+            return Err(Mistake::new(format!(
+                "A file can have at most {MAX_SHARED} commands."
+            )));
+        }
+        let mut ids = BTreeSet::new();
+        let mut found = Vec::new();
+        for file in files {
+            let mut command = OwnCommand {
+                approval: Approval::Waiting,
+                ..OwnCommand::from(file)
+            };
+            if !is_command_id(&command.id) {
+                return Err(Mistake::new(
+                    "The \"id\" of a command can only have small letters a to z, numbers and -.",
+                ));
+            }
+            if !command.id.is_empty() && !ids.insert(command.id.clone()) {
+                return Err(Mistake::new("Two commands have the same \"id\"."));
+            }
+            let fit = self.fit(&mut command);
+            found.push(SharedCommand { command, fit });
+        }
+        Ok(found)
+    }
+
+    fn fit(&self, command: &mut OwnCommand) -> Fit {
+        let complete = complete(command);
+        let same = |known: &&OwnCommand| fingerprint(known) == fingerprint(command);
+        if let Some(known) = self.commands.iter().find(same) {
+            return Fit::Known(known.id.clone());
+        }
+        let Err(reason) = complete else {
+            return Fit::Good;
+        };
+        if is_elsewhere(command) {
+            return Fit::Refused(reason);
+        }
+        match command.check() {
+            Ok(()) | Err(CommandError::ProgramPath) => Fit::Missing,
+            Err(error) => Fit::Refused(error.to_string()),
+        }
+    }
+
+    /// Add commands from someone else. They wait for the person. Returns the
+    /// ID that each has here, by its ID in the file, and the new ones.
+    pub(crate) fn add_shared(
+        &mut self,
+        shared: &[SharedCommand],
+    ) -> Result<(BTreeMap<String, String>, Vec<String>), Mistake> {
+        let usable = |shared: &&SharedCommand| matches!(shared.fit, Fit::Good | Fit::Missing);
+        let new = shared.iter().filter(usable).count();
+        let waits = |command: &&OwnCommand| command.approval == Approval::Waiting;
+        if new > 0 && self.commands.iter().filter(waits).count() + new > MAX_WAITING {
+            return Err(Mistake::new(format!(
+                "At most {MAX_WAITING} commands can wait for your OK."
+            )));
+        }
+        let mut ids = BTreeMap::new();
+        let mut added = Vec::new();
+        for SharedCommand { command, fit } in shared {
+            let id = match fit {
+                Fit::Refused(_) => continue,
+                Fit::Known(id) => id.clone(),
+                Fit::Good | Fit::Missing => {
+                    let id = self.new_id();
+                    self.put(OwnCommand {
+                        id: id.clone(),
+                        approval: Approval::Waiting,
+                        ..command.clone()
+                    });
+                    added.push(id.clone());
+                    id
+                }
+            };
+            ids.insert(command.id.clone(), id);
+        }
+        Ok((ids, added))
+    }
+
     /// Whether a command without an ID is here already.
     fn is_known(&self, command: &OwnCommand) -> bool {
         command.id.is_empty()
@@ -342,6 +462,12 @@ fn is_command_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
+/// Whether its program or folder is on another computer.
+fn is_elsewhere(command: &OwnCommand) -> bool {
+    let on_network = |path: &str| is_on_network(path.trim().trim_start_matches('"'));
+    on_network(&command.program) || on_network(&command.folder)
+}
+
 /// Check a command as its dialog does, and write out the path of its program.
 /// Paths on other computers are not touched, because looking there tells that
 /// computer who is asking.
@@ -349,8 +475,7 @@ fn complete(command: &mut OwnCommand) -> Result<(), String> {
     for text in [&mut command.name, &mut command.options, &mut command.folder] {
         *text = text.trim().to_string();
     }
-    let on_network = |path: &str| is_on_network(path.trim().trim_start_matches('"'));
-    if on_network(&command.program) || on_network(&command.folder) {
+    if is_elsewhere(command) {
         return Err("Use a program and folder on this PC.".to_string());
     }
     let program = find_program(&command.program)

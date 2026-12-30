@@ -13,7 +13,6 @@ use gpui::{
 };
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Duration;
 use tm_core::{
     AppCommand, Area, COMMAND_AREAS, DeviceKind, DeviceRef, EditHistory, GraphSize, KeyAction,
     LayoutContent, LayoutError, LayoutSet, ListSide, Page, PartSpec, PerformanceSetup, Scope, Side,
@@ -25,10 +24,7 @@ use crate::scroll_bar::scroll_bars;
 use crate::search_box::SearchField;
 use crate::tab_bar::{BarShape, next_of};
 use crate::theme::{ACCENT_LINE, MENU_LIT, ON_ACCENT, rgb};
-use crate::{
-    DIM, MUTED, ModalState, NOTICE_DURATION, SpikeApp, TEXT, View, accent_button,
-    flat_action_button,
-};
+use crate::{DIM, MUTED, ModalState, SpikeApp, TEXT, View, accent_button, flat_action_button};
 
 const DROP_LINE: u32 = ACCENT_LINE;
 const PANEL_WIDTH: f32 = 240.0;
@@ -908,23 +904,12 @@ impl SpikeApp {
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut LayoutSet) -> Result<(), LayoutError>,
     ) {
-        self.quick_edit_for(NOTICE_DURATION, notice, cx, change);
-    }
-
-    /// Like [`Self::quick_edit`], with Undo there for as long as `time`.
-    pub(crate) fn quick_edit_for(
-        &mut self,
-        time: Duration,
-        notice: &str,
-        cx: &mut Context<Self>,
-        change: impl FnOnce(&mut LayoutSet) -> Result<(), LayoutError>,
-    ) {
         let before = self.layouts.clone();
         match change(&mut self.layouts) {
             Ok(()) => {
                 self.after_layout_change();
                 self.persist_preferences(cx);
-                self.show_notice_for(time, true, notice, cx);
+                self.show_notice(true, notice, cx);
                 self.notice_undo = Some(QuickUndo::new(before, &self.layouts));
             }
             Err(error) => self.show_notice(false, &error.to_string(), cx),

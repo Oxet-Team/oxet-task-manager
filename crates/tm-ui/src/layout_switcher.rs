@@ -434,7 +434,7 @@ pub(crate) fn layouts_settings(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> Ve
                 cx.listener(|this, _, window, cx| this.start_customizing(window, cx)),
             ),
         ),
-        share_row(cx),
+        share_row(app, cx),
         settings_row(
             "Tabs position",
             "Which side of the window the tabs are on, in the current layout.",

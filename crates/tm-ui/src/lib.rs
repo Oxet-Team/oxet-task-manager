@@ -27,6 +27,7 @@ mod search_box;
 mod services_page;
 mod settings_finder;
 mod settings_store;
+mod setup_file;
 mod share;
 mod shared_file;
 mod shortcuts;
@@ -93,6 +94,8 @@ use serde::{Deserialize, Serialize};
 use services_page::services_view;
 use settings_finder::{FOUND_BG, FoundSetting, found_marker, set_found_setting};
 use settings_store::{Chosen, SettingsStore};
+use setup_file::ImportUndo;
+use share::{ShareDialog, share_view};
 #[cfg(windows)]
 pub use shortcuts::create_desktop_shortcut;
 use tab_bar::{BarShape, bar_menu, render_tab_bar};
@@ -1122,6 +1125,8 @@ enum ModalState {
     ConfirmReset {
         all: bool,
     },
+    /// Picking what to export or import.
+    Share(Box<ShareDialog>),
     /// Adding or changing one of the person's own commands.
     Command(Box<CommandDraft>),
     /// One of them is about to run.
@@ -1221,6 +1226,8 @@ struct SpikeApp {
     backup: Option<Backup>,
     /// What the notice about an AI tool offers.
     outside_notice: OutsideNotice,
+    /// The last import, until Oxet closes.
+    import_undo: Option<ImportUndo>,
     switcher: SwitcherPosition,
     /// The last save failed and the user has been told.
     save_failed: bool,
@@ -1502,6 +1509,7 @@ impl SpikeApp {
             load_outside,
             backup,
             outside_notice: OutsideNotice::default(),
+            import_undo: None,
             switcher,
             save_failed: false,
             switcher_menu: None,
@@ -2339,6 +2347,10 @@ impl SpikeApp {
                 cx.notify();
                 return;
             }
+            ModalState::Share(_) => {
+                self.handle_share_key(event, cx);
+                return;
+            }
             ModalState::Command(_) => {
                 self.handle_draft_key(event, cx);
                 return;
@@ -2834,6 +2846,7 @@ impl Render for SpikeApp {
                 .is_some_and(|undo| undo.applies_to(&self.layouts));
             let undo_outside =
                 self.outside_notice.undo && self.outside.can_undo(&self.layouts, &self.chosen());
+            let undo_import = self.outside_notice.import && self.can_undo_import();
             // It may have been approved or deleted in the meantime.
             let review = self.outside_notice.review.clone().filter(|id| {
                 let command = self.own_commands.get(id);
@@ -2889,6 +2902,17 @@ impl Render for SpikeApp {
                             }),
                         ))
                     }))
+                    .children(undo_import.then(|| {
+                        div().flex_shrink_0().child(flat_action_button(
+                            "notice-undo-import",
+                            "Undo",
+                            true,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.undo_import(cx);
+                            }),
+                        ))
+                    }))
                     .children(undo_outside.then(|| {
                         div().flex_shrink_0().child(flat_action_button(
                             "notice-undo-outside",
@@ -2932,6 +2956,11 @@ impl Render for SpikeApp {
         match modal_state {
             ModalState::Center(center) => {
                 root = root.children(command_center(self, &center, viewport, cx));
+            }
+            ModalState::Share(dialog) => {
+                let card = share_view(&dialog, viewport.height.as_f32() - 24.0, cx);
+                // A stray click must not throw away what was picked.
+                root = root.children(modal_layer(card, false, cx));
             }
             ModalState::Command(draft) => {
                 let room = viewport.height.as_f32() - 24.0;

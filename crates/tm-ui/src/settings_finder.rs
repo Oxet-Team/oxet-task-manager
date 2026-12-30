@@ -21,7 +21,10 @@ pub(crate) const SETTINGS: [(&str, &str); 26] = [
     ),
     ("Layouts", "simple gaming full rename delete new"),
     ("Customize current layout", "hide move add columns"),
-    ("Share layouts", "export import save file send friend json"),
+    (
+        "Export and import",
+        "share save file send friend backup json layouts colors shortcuts",
+    ),
     ("Tabs position", "sidebar left right top bottom"),
     ("Tab style", "icons text"),
     ("Switcher position", "layout switcher"),

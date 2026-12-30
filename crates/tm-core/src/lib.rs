@@ -36,8 +36,8 @@ pub use format::{
 pub use group::{ProcessCategory, ProcessGroup, build_process_groups};
 pub use keys::{KeyAction, Keys, ShortcutMistake, Shortcuts};
 pub use layout::{
-    EditHistory, ForOthers, HiddenPart, Layout, LayoutContent, LayoutError, LayoutSet, SavedSort,
-    Side, TabBar, TabStyle,
+    EditHistory, HiddenPart, Layout, LayoutContent, LayoutError, LayoutSet, SavedSort, Side,
+    TabBar, TabStyle,
 };
 pub use model::{
     CpuDeviceSnapshot, CpuTimes, DevicesSnapshot, DiskDeviceSnapshot, GpuDeviceSnapshot,
