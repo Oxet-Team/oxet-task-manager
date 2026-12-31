@@ -5,16 +5,18 @@ use std::mem::size_of;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 
-use tm_core::{ActionResult, AppCommand, ProcessTarget, ServiceAction};
+use tm_core::{ActionResult, AppCommand, Priority, ProcessTarget, ServiceAction};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, GetProcessTimes, IsProcessCritical, OpenProcess,
+    GetCurrentProcessId, GetProcessTimes, IsProcessCritical, OpenProcess, PROCESS_CREATION_FLAGS,
     PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
     PROCESS_POWER_THROTTLING_STATE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
-    PROCESS_TERMINATE, ProcessPowerThrottling, SetProcessInformation, TerminateProcess,
+    PROCESS_TERMINATE, ProcessPowerThrottling, SetPriorityClass, SetProcessInformation,
+    TerminateProcess,
 };
 use windows::core::BOOL;
 
+use crate::collector::query_priority;
 use crate::integration::process_is_elevated;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -27,6 +29,7 @@ pub fn execute(command: AppCommand) -> ActionResult {
         AppCommand::SetEfficiencyMode { targets, enabled } => {
             set_efficiency_mode(&targets, enabled)
         }
+        AppCommand::SetPriority { targets, priority } => set_priority(&targets, priority),
         AppCommand::OpenFileLocation { display_name, path } => {
             open_file_location(&display_name, &path)
         }
@@ -579,6 +582,64 @@ fn set_target_efficiency(target: &ProcessTarget, enabled: bool) -> Result<(), St
     })
 }
 
+fn set_priority(targets: &[ProcessTarget], priority: Priority) -> ActionResult {
+    let Some(first) = targets.first() else {
+        return ActionResult::error("No process is selected.");
+    };
+    let failed: Vec<String> = targets
+        .iter()
+        .filter_map(|target| set_target_priority(target, priority).err())
+        .collect();
+    let (total, label) = (targets.len(), priority.label());
+    let changed = total - failed.len();
+    match failed.into_iter().next() {
+        Some(error) if changed == 0 => ActionResult::error(error),
+        Some(error) => ActionResult::error(format!(
+            "Priority set to {label} for {changed} of {total} processes. {error}"
+        )),
+        None if total == 1 => ActionResult::success(format!(
+            "Priority of {} set to {label}.",
+            tm_core::one_line(&first.name)
+        )),
+        None => ActionResult::success(format!("Priority set to {label} for {total} processes.")),
+    }
+}
+
+fn set_target_priority(target: &ProcessTarget, priority: Priority) -> Result<(), String> {
+    let name = tm_core::one_line(&target.name);
+    if target.key.pid <= 4 {
+        return Err(format!("The priority of {name} cannot be changed."));
+    }
+    let handle = open_for_action(
+        target,
+        PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+        "change the priority of",
+    )?;
+    validate_identity(handle.0, target)?;
+
+    let before = query_priority(handle.0);
+    let set = |priority: Priority| {
+        // SAFETY: The handle is open and has PROCESS_SET_INFORMATION access.
+        unsafe { SetPriorityClass(handle.0, PROCESS_CREATION_FLAGS(priority.class())) }
+    };
+    set(priority).map_err(|error| {
+        format!(
+            "Could not change the priority of {name}: {}",
+            action_error(&error)
+        )
+    })?;
+    // Without the right for Realtime, Windows sets High and reports success.
+    if priority == Priority::Realtime && query_priority(handle.0) != Some(priority) {
+        if let Some(before) = before {
+            let _ = set(before);
+        }
+        return Err(format!(
+            "Windows allows Realtime only for administrators, so {name} keeps its priority."
+        ));
+    }
+    Ok(())
+}
+
 fn open_file_location(display_name: &str, path: &str) -> ActionResult {
     if path.trim().is_empty() {
         return ActionResult::error(format!("No file location is available for {display_name}."));
@@ -821,10 +882,10 @@ mod tests {
         assert!(still_running);
     }
 
-    #[test]
-    fn a_reused_pid_is_not_ended() {
+    /// A process that waits until it is ended, and when it started.
+    fn waiting_process() -> (std::process::Child, OwnedHandle, u64) {
         // `pause` waits for input that never arrives on the open pipe.
-        let mut child = Command::new("cmd.exe")
+        let child = Command::new("cmd.exe")
             .args(["/c", "pause"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -841,6 +902,53 @@ mod tests {
             .unwrap();
         let started =
             (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+        (child, handle, started)
+    }
+
+    #[test]
+    fn the_priority_of_the_right_process_changes() {
+        let (mut child, handle, started) = waiting_process();
+        let set = |started, priority| {
+            let result = execute(AppCommand::SetPriority {
+                targets: vec![target(child.id(), started, "cmd.exe")],
+                priority,
+            });
+            (result, query_priority(handle.0))
+        };
+        let below = set(started, Priority::BelowNormal);
+        // A process that had this ID before is not this one.
+        let reused = set(started - 1, Priority::High);
+        let realtime = set(started, Priority::Realtime);
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        assert!(below.0.ok, "{}", below.0.message);
+        assert_eq!(below.0.message, "Priority of cmd.exe set to Below normal.");
+        assert_eq!(below.1, Some(Priority::BelowNormal));
+        assert!(!reused.0.ok);
+        assert_eq!(reused.1, Some(Priority::BelowNormal));
+        // Only administrators may use Realtime. Nobody gets High instead.
+        let kept = if realtime.0.ok {
+            Priority::Realtime
+        } else {
+            Priority::BelowNormal
+        };
+        assert_eq!(realtime.1, Some(kept), "{}", realtime.0.message);
+    }
+
+    #[test]
+    fn the_kernel_keeps_its_priority() {
+        let result = execute(AppCommand::SetPriority {
+            targets: vec![target(4, 1, "System")],
+            priority: Priority::Low,
+        });
+        assert!(!result.ok);
+        assert_eq!(result.message, "The priority of System cannot be changed.");
+    }
+
+    #[test]
+    fn a_reused_pid_is_not_ended() {
+        let (mut child, _handle, started) = waiting_process();
 
         let result = execute(AppCommand::EndTask {
             targets: vec![target(child.id(), started - 1, "cmd.exe")],

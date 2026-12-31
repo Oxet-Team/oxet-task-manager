@@ -18,6 +18,7 @@ pub enum ProcessSortColumn {
     Pid,
     CommandLine,
     RamFull,
+    RamBoth,
 }
 
 impl ProcessSortColumn {
@@ -33,13 +34,14 @@ impl ProcessSortColumn {
             Self::CpuPercent
             | Self::Ram
             | Self::RamFull
+            | Self::RamBoth
             | Self::Disk
             | Self::Network
             | Self::Gpu => SortDirection::Descending,
         }
     }
 
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Name,
         Self::Status,
         Self::Publisher,
@@ -52,6 +54,7 @@ impl ProcessSortColumn {
         Self::Pid,
         Self::CommandLine,
         Self::RamFull,
+        Self::RamBoth,
     ];
 
     /// Column part ID used in layouts.
@@ -69,6 +72,7 @@ impl ProcessSortColumn {
             Self::Pid => "pid",
             Self::CommandLine => "command_line",
             Self::RamFull => "ram_full",
+            Self::RamBoth => "ram_both",
         }
     }
 
@@ -143,7 +147,7 @@ pub fn sort_processes(processes: &mut [ProcessSnapshot], sort: ProcessSort) {
                 b.publisher.as_deref().unwrap_or(""),
             ),
             ProcessSortColumn::CpuPercent => a.cpu_percent.total_cmp(&b.cpu_percent),
-            ProcessSortColumn::Ram => a
+            ProcessSortColumn::Ram | ProcessSortColumn::RamBoth => a
                 .private_working_set_bytes
                 .cmp(&b.private_working_set_bytes),
             ProcessSortColumn::RamFull => a.working_set_bytes.cmp(&b.working_set_bytes),

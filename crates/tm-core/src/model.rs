@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 
 use crate::parts::DataNeeds;
+use crate::priority::Priority;
 
 /// Stable identity for a process across samples.
 ///
@@ -98,7 +99,7 @@ pub struct ProcessDetails {
     pub user_name: Option<String>,
     pub architecture: Option<String>,
     pub platform: Option<String>,
-    pub priority: Option<String>,
+    pub priority: Option<Priority>,
     pub cpu_time_100ns: u64,
     pub commit_bytes: u64,
     pub paged_pool_bytes: u64,

@@ -18,7 +18,9 @@ mod network_switch;
 mod outside;
 mod own_commands;
 mod performance_page;
+mod priority;
 mod process_groups;
+mod process_menu;
 mod process_parts;
 mod process_table;
 mod reveal;
@@ -62,7 +64,7 @@ use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext, Axis, Bounds, ClipboardItem, Context,
     FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, ParentElement, PathBuilder, Pixels, QuitMode, Render, RenderImage,
-    ScrollHandle, ScrollStrategy, StatefulInteractiveElement, Styled, Subscription, TaskExt,
+    ScrollHandle, ScrollStrategy, StatefulInteractiveElement, Styled, Subscription, Task, TaskExt,
     TitlebarOptions, UniformList, UniformListScrollHandle, Window, WindowAppearance, WindowBounds,
     WindowOptions, canvas, div, point, px, size, uniform_list,
 };
@@ -82,8 +84,10 @@ use own_commands::{
     ReadyCommand, command_labels_width, commands_settings, delete_dialog, run_dialog,
 };
 use performance_page::{DeviceMenu, device_menu, performance_view};
+use priority::{PriorityMenu, priority_menu, realtime_dialog};
 use process_groups::{GroupMenu, group_menu, render_heading};
-use process_parts::{render_menu, render_toolbar, view_after_layout_change};
+use process_menu::{Submenu, process_menu};
+use process_parts::{render_toolbar, shown_tab, view_after_layout_change};
 use process_table::{
     CellContext, ResizeDrag, column_widths, lead_column, render_cell, render_header,
 };
@@ -106,7 +110,8 @@ use tm_core::{
     NetworkDeviceSnapshot, Page, ProcessKey, ProcessSnapshot, ProcessTarget, SavedSort,
     ServiceAction, ServiceSnapshot, Shortcuts, Side, Snapshot, SystemSnapshot, TabBar,
     TaskManagerIntegration, end_task_prompt, format_bytes, format_disk_rate, format_gpu_percent,
-    format_network_rate, format_percent, format_percent_header, own_command_id, process_tree,
+    format_network_rate, format_percent, format_percent_header, own_command_id, parent_of,
+    process_tree,
 };
 use toolbar::icons_only;
 
@@ -1092,10 +1097,12 @@ struct MenuState {
     targets: Vec<ProcessTarget>,
     tree_targets: Vec<ProcessTarget>,
     process: ProcessSnapshot,
-    display_name: String,
-    path: Option<String>,
+    /// What started it is still running.
+    has_parent: bool,
     efficiency_enabled: bool,
-    details: String,
+    /// The item the arrow keys are on.
+    row: Option<&'static str>,
+    submenu: Option<Submenu>,
 }
 
 #[derive(Clone)]
@@ -1137,6 +1144,8 @@ enum ModalState {
     },
     /// Layouts from before an AI tool changed them.
     RestoreLayouts(Vec<Layout>),
+    /// The warning before these get the highest priority.
+    Realtime(Vec<ProcessTarget>),
 }
 
 struct SpikeApp {
@@ -1151,8 +1160,12 @@ struct SpikeApp {
     /// A heading instead of a process.
     selected_heading: Option<String>,
     group_menu: Option<GroupMenu>,
+    priority_menu: Option<PriorityMenu>,
     commands: CommandGate,
     menu: Option<MenuState>,
+    /// The item of the menu that the pointer rests on, until that opens or
+    /// closes choices beside it.
+    menu_wait: Option<(&'static str, Task<()>)>,
     modal: ModalState,
     view: View,
     selected_resource: ResourceKey,
@@ -1173,6 +1186,9 @@ struct SpikeApp {
     paused: bool,
     focus: FocusHandle,
     list_scroll: UniformListScrollHandle,
+    /// The process someone just went to. The lists sort themselves again with
+    /// every update, so it stays in sight until the person does something.
+    followed: Option<ProcessKey>,
     details_scroll: UniformListScrollHandle,
     services_scroll: UniformListScrollHandle,
     process_h_scroll: ScrollHandle,
@@ -1445,8 +1461,10 @@ impl SpikeApp {
             selected: None,
             selected_heading: None,
             group_menu: None,
+            priority_menu: None,
             commands: CommandGate::new(commands),
             menu: None,
+            menu_wait: None,
             modal: ModalState::None,
             view,
             selected_resource,
@@ -1465,6 +1483,7 @@ impl SpikeApp {
             paused: false,
             focus: cx.focus_handle(),
             list_scroll: UniformListScrollHandle::new(),
+            followed: None,
             details_scroll: UniformListScrollHandle::new(),
             services_scroll: UniformListScrollHandle::new(),
             process_h_scroll: ScrollHandle::new(),
@@ -1594,6 +1613,7 @@ impl SpikeApp {
         if self.view != view {
             self.view = view;
             self.menu = None;
+            self.followed = None;
             self.modal = ModalState::None;
             self.query_focused = false;
             self.found_setting = None;
@@ -1622,11 +1642,42 @@ impl SpikeApp {
         });
     }
 
+    /// Go to the process that started this one, on the same page if possible.
+    fn select_parent(
+        &mut self,
+        process: &ProcessSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = None;
+        match parent_of(&self.processes, process).map(|parent| parent.key) {
+            None => {
+                let text = format!(
+                    "The process that started {} is not running anymore.",
+                    process.display_name()
+                );
+                self.show_notice(false, &text, cx);
+            }
+            Some(parent) if self.view == View::Details => self.show_in_details(parent, window, cx),
+            Some(parent) => self.show_process(parent, window, cx),
+        }
+    }
+
+    /// Go to a process in Processes, or in Details if that is hidden.
+    fn show_process(&mut self, key: ProcessKey, window: &mut Window, cx: &mut Context<Self>) {
+        if shown_tab(Page::Processes, &self.layouts.active().content).is_some() {
+            self.show_in_processes(key, window, cx);
+        } else {
+            self.show_in_details(key, window, cx);
+        }
+    }
+
     /// Open Details with a process selected.
     fn show_in_details(&mut self, key: ProcessKey, window: &mut Window, cx: &mut Context<Self>) {
         self.details_query.clear();
         self.set_view(View::Details, window, cx);
         self.details_selected = Some(key);
+        self.followed = Some(key);
         let rows = self.filtered_details();
         if let Some(index) = rows.iter().position(|process| process.key == key) {
             self.details_scroll
@@ -1780,6 +1831,38 @@ impl SpikeApp {
         self.snapshot = Some(snapshot);
         self.rebuild_rows();
         self.describe_devices();
+        self.keep_in_sight();
+    }
+
+    /// Scroll to the process someone just went to if it moved away.
+    fn keep_in_sight(&mut self) {
+        let Some(key) = self.followed else {
+            return;
+        };
+        let (selected, index, scroll) = match self.view {
+            View::Processes => (
+                self.selected,
+                self.rows
+                    .iter()
+                    .position(|row| row.process_key() == Some(key)),
+                &self.list_scroll,
+            ),
+            View::Details => (
+                self.details_selected,
+                self.filtered_details()
+                    .iter()
+                    .position(|process| process.key == key),
+                &self.details_scroll,
+            ),
+            _ => return,
+        };
+        match index {
+            // Nothing moves as long as the row can be seen.
+            Some(index) if selected == Some(key) => {
+                scroll.scroll_to_item(index, ScrollStrategy::Center);
+            }
+            _ => self.followed = None,
+        }
     }
 
     fn tree_targets_for(&self, data: &FlatProcess) -> Vec<ProcessTarget> {
@@ -1911,8 +1994,8 @@ impl SpikeApp {
         let Some(data) = row.process() else { return };
         self.select_process(key);
         self.modal = ModalState::None;
-        let details = process_details(&data.process, self.collected());
         let tree_targets = self.tree_targets_for(data);
+        self.menu_wait = None;
         self.menu = Some(MenuState {
             source: MenuSource::Processes,
             x,
@@ -1923,10 +2006,10 @@ impl SpikeApp {
             targets: data.targets.clone(),
             tree_targets,
             process: data.process.clone(),
-            display_name: data.process.display_name().to_string(),
-            path: data.process.executable_path.clone(),
+            has_parent: parent_of(&self.processes, &data.process).is_some(),
             efficiency_enabled: !data.targets.iter().all(|t| t.efficiency_mode),
-            details,
+            row: None,
+            submenu: None,
         });
         cx.notify();
     }
@@ -2045,9 +2128,7 @@ impl SpikeApp {
                     .details
                     .nonpaged_pool_bytes
                     .cmp(&b.details.nonpaged_pool_bytes),
-                DetailsColumn::Priority => {
-                    compare_option_text(&a.details.priority, &b.details.priority)
-                }
+                DetailsColumn::Priority => a.details.priority.cmp(&b.details.priority),
                 DetailsColumn::CpuTime => a.details.cpu_time_100ns.cmp(&b.details.cpu_time_100ns),
                 DetailsColumn::Threads => a.details.thread_count.cmp(&b.details.thread_count),
                 DetailsColumn::Handles => a.details.handle_count.cmp(&b.details.handle_count),
@@ -2198,6 +2279,7 @@ impl SpikeApp {
             efficiency_mode: process.efficiency_mode,
         }];
         let tree_targets = self.tree_targets_for_process(&process);
+        self.menu_wait = None;
         self.menu = Some(MenuState {
             source: MenuSource::Details,
             x,
@@ -2207,11 +2289,11 @@ impl SpikeApp {
             expanded: false,
             targets,
             tree_targets,
-            details: process_details(&process, self.collected()),
-            display_name: process.display_name().to_string(),
-            path: process.executable_path.clone(),
+            has_parent: parent_of(&self.processes, &process).is_some(),
             efficiency_enabled: !process.efficiency_mode,
             process,
+            row: None,
+            submenu: None,
         });
         cx.notify();
     }
@@ -2373,6 +2455,15 @@ impl SpikeApp {
                 cx.notify();
                 return;
             }
+            ModalState::Realtime(targets) => {
+                if key == "escape" {
+                    self.modal = ModalState::None;
+                } else if key == "enter" {
+                    self.confirm_realtime(targets, cx);
+                }
+                cx.notify();
+                return;
+            }
             ModalState::DeleteCommand { id, name } => {
                 if key == "escape" {
                     self.modal = ModalState::None;
@@ -2410,6 +2501,10 @@ impl SpikeApp {
             self.handle_group_menu_key(key, cx);
             return;
         }
+        if self.priority_menu.is_some() {
+            self.handle_priority_menu_key(key, cx);
+            return;
+        }
         if self.part_menu.is_some() || self.bar_menu.is_some() || self.device_menu.is_some() {
             if key == "escape" {
                 self.part_menu = None;
@@ -2427,10 +2522,7 @@ impl SpikeApp {
             return;
         }
         if self.menu.is_some() {
-            if key == "escape" {
-                self.menu = None;
-                cx.notify();
-            }
+            self.handle_menu_key(key, window, cx);
             return;
         }
 
@@ -2632,6 +2724,7 @@ impl Render for SpikeApp {
         let modal_state = self.modal.clone();
         let query_empty = self.query.is_empty();
         let list_scroll = self.list_scroll.clone();
+        let menu_open = self.menu.is_some() || self.popup_open();
 
         let toolbar = render_toolbar(self, cx);
 
@@ -2730,6 +2823,7 @@ impl Render for SpikeApp {
                                             total_ram: total_memory,
                                             lead,
                                             selected,
+                                            menu_open,
                                             tree: tree.then(|| entity.clone()),
                                         };
                                         for &(id, width) in &widths {
@@ -2812,7 +2906,9 @@ impl Render for SpikeApp {
             }))
             .capture_any_mouse_up(cx.listener(|this, _, _, cx| {
                 this.finish_resize(cx);
-            }));
+            }))
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.followed = None))
+            .on_scroll(cx.listener(|this, _, _, _| this.followed = None));
         let page = div()
             .flex()
             .flex_col()
@@ -2927,30 +3023,13 @@ impl Render for SpikeApp {
             );
         }
 
-        if let Some(menu) = self.menu.clone() {
-            let backdrop = div()
-                .id("spike-menu-backdrop")
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.menu = None;
-                        cx.notify();
-                    }),
-                );
-            let menu_el = render_menu(self, &menu, viewport, cx);
-            root = root.child(backdrop).child(menu_el);
-        }
-
         root = root
+            .children(process_menu(self, viewport, cx))
             .children(render_switcher_menu(self, viewport, cx))
             .children(bar_menu(self, viewport, cx))
             .children(device_menu(self, viewport, cx))
             .children(group_menu(self, viewport, cx))
+            .children(priority_menu(self, viewport, cx))
             .children(customize_popups(self, viewport, cx));
 
         match modal_state {
@@ -2974,6 +3053,10 @@ impl Render for SpikeApp {
             }
             ModalState::RestoreLayouts(layouts) => {
                 let card = restore_dialog(&layouts, cx);
+                root = root.children(modal_layer(card, true, cx));
+            }
+            ModalState::Realtime(targets) => {
+                let card = realtime_dialog(self, &targets, cx);
                 root = root.children(modal_layer(card, true, cx));
             }
             ModalState::DeleteCommand { id, name } => {
@@ -4287,36 +4370,6 @@ fn toolbar_button(
     el
 }
 
-fn menu_item(
-    id: &'static str,
-    label: &'static str,
-    handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .h(px(30.0))
-        .w_full()
-        .px_3()
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(MENU_LIT)))
-        .on_mouse_down(MouseButton::Left, handler)
-        .child(label)
-}
-
-fn menu_item_disabled(id: &'static str, label: &'static str) -> impl IntoElement {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .h(px(30.0))
-        .w_full()
-        .px_3()
-        .text_color(rgb(DIM))
-        .child(label)
-}
-
 fn menu_button(
     id: &'static str,
     label: &'static str,
@@ -4480,7 +4533,14 @@ fn process_details(process: &ProcessSnapshot, collected: DataNeeds) -> String {
         ("Status", status.to_string()),
         ("User", detail(or_dash(&details.user_name))),
         ("Architecture", detail(or_dash(&details.architecture))),
-        ("Priority", detail(or_dash(&details.priority))),
+        (
+            "Priority",
+            detail(or_dash(
+                &details
+                    .priority
+                    .map(|priority| priority.label().to_string()),
+            )),
+        ),
         ("CPU", format!("{}%", format_percent(process.cpu_percent))),
         ("CPU time", format_cpu_time(details.cpu_time_100ns)),
         (

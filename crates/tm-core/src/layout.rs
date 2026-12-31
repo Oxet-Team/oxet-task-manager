@@ -16,7 +16,9 @@ const IDENTITY_COLUMNS: [&str; 3] = ["name", "process_name", "pid"];
 /// The same for Details, whose Name column is the process name.
 const DETAILS_IDENTITY_COLUMNS: [&str; 2] = ["name", "pid"];
 /// Columns that start with the highest value first.
-const DESCENDING_COLUMNS: [&str; 6] = ["cpu", "ram", "ram_full", "disk", "network", "gpu"];
+const DESCENDING_COLUMNS: [&str; 7] = [
+    "cpu", "ram", "ram_full", "ram_both", "disk", "network", "gpu",
+];
 const MAX_NAME_CHARS: usize = 30;
 const NEW_LAYOUT_NAME: &str = "My layout";
 
@@ -1145,7 +1147,7 @@ mod tests {
             ids(BuiltIn::Simple, Area::Tabs),
             ["processes", "performance"]
         );
-        assert_eq!(ids(BuiltIn::Simple, Area::Menu).len(), 9);
+        assert_eq!(ids(BuiltIn::Simple, Area::Menu).len(), 11);
     }
 
     #[test]
@@ -1452,7 +1454,10 @@ mod tests {
         layout.edited = true;
         let mut set = LayoutSet::from_parts(vec![layout], "full", Vec::new()).unwrap();
         let new: Vec<&str> = set.new_parts().iter().map(|part| part.id).collect();
-        assert_eq!(new, ["process_name", "command_line", "ram_full"]);
+        assert_eq!(
+            new,
+            ["process_name", "command_line", "ram_full", "ram_both"]
+        );
         set.mark_parts_seen();
         assert!(set.new_parts().is_empty());
     }

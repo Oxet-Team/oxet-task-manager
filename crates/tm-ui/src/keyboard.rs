@@ -9,6 +9,7 @@ use tm_core::{
 };
 
 use crate::own_commands::row_button;
+use crate::priority::middle_of;
 use crate::process_parts::shown_tab;
 use crate::search_box::SearchField;
 use crate::theme::rgb;
@@ -149,6 +150,9 @@ impl SpikeApp {
             KeyAction::EndTask
             | KeyAction::EndTree
             | KeyAction::Efficiency
+            | KeyAction::Priority
+            | KeyAction::OpenInDetails
+            | KeyAction::SelectParent
             | KeyAction::OpenLocation
             | KeyAction::CopyDetails => {
                 if let Some(target) = self.shortcut_target() {
@@ -177,6 +181,15 @@ impl SpikeApp {
                 let enabled = !targets.iter().all(|target| target.efficiency_mode);
                 self.send_command(AppCommand::SetEfficiencyMode { targets, enabled }, cx);
             }
+            KeyAction::Priority => {
+                self.open_priority_menu(&process, targets, middle_of(window), cx);
+            }
+            KeyAction::OpenInDetails => {
+                if shown_tab(Page::Details, &self.layouts.active().content).is_some() {
+                    self.show_in_details(process.key, window, cx);
+                }
+            }
+            KeyAction::SelectParent => self.select_parent(&process, window, cx),
             KeyAction::OpenLocation => {
                 if let Some(path) = process.executable_path.clone() {
                     let display_name = process.display_name().to_string();
