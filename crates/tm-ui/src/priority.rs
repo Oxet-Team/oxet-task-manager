@@ -377,7 +377,13 @@ fn question(change: &PriorityChange, setup: bool) -> (&'static str, String, &'st
         };
     }
     if setup {
-        text += " Windows only lets administrators do this, so Oxet sets up a small helper. You approve it once. You can remove it in Settings.";
+        text += " Windows only lets administrators do this, so Oxet sets up a small helper. You approve it once.";
+        text += if realtime && change.permanent {
+            " It stays running for this and uses about 2 MB of RAM."
+        } else {
+            " It closes again after a few seconds."
+        };
+        text += " You can remove it in Settings.";
     }
     let title = match (realtime, change.permanent) {
         (true, true) => "Realtime at every start can freeze your PC",
@@ -428,7 +434,7 @@ pub(crate) fn priority_settings(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> V
         )
     } else {
         (
-            "Keeps the priority of a program for every start, and allows Realtime without running Oxet as administrator. Windows asks for an administrator once.",
+            "Keeps the priority of a program for every start, and allows Realtime without running Oxet as administrator. Windows asks for an administrator once. Uses about 2 MB of RAM, and only stays running for a permanent Realtime.",
             "Set up",
             AppCommand::SetUpPriorityHelper { then: None },
         )
@@ -543,9 +549,13 @@ mod tests {
         assert!(text(&one, false, true).contains("administrator"));
         assert!(!text(&one, false, true).contains("every time"));
         assert!(text(&one, true, false).contains("every time"));
-        let high = question(&change(one, Priority::High, true), true).1;
+        let high = question(&change(one.clone(), Priority::High, true), true).1;
         assert!(high.contains("High") && !high.contains("Realtime"));
         assert!(high.contains("file name"));
+        // Only a permanent Realtime keeps the helper running.
+        assert!(high.contains("closes again") && !high.contains("RAM"));
+        assert!(text(&one, true, true).contains("MB of RAM"));
+        assert!(!text(&one, false, true).contains("MB of RAM"));
     }
 
     #[test]

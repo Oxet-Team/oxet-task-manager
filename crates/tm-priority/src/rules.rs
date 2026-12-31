@@ -65,7 +65,7 @@ pub fn checked_name(name: &str) -> Result<String, Refused> {
 }
 
 /// The number Windows uses in `CpuPriorityClass`. None for Realtime, which it
-/// is reported to ignore there, so the service sets that itself.
+/// ignores there, so the service sets that itself.
 pub const fn saved_class(priority: Priority) -> Option<u32> {
     match priority {
         Priority::Low => Some(1),

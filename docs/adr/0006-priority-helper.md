@@ -1,6 +1,6 @@
 # ADR 0006: A small service for permanent priorities and Realtime
 
-**Status:** Proposed
+**Status:** Accepted
 
 ## Problem
 
@@ -11,7 +11,7 @@ A priority set in Oxet lasts until the program closes. Keeping it for the next s
 A separate program, `oxet-priority-helper.exe`, runs as a Windows service named `OxetPriorityHelper`. It is off until someone turns it on, and Windows asks for an administrator only then. Without it, priorities work as before.
 
 - **Low to High, permanent:** the helper writes `CpuPriorityClass` under `Image File Execution Options\<name>\PerfOptions`. Windows applies it at each start, so the helper does not have to run.
-- **Realtime, permanent:** Windows is reported to ignore Realtime in that setting. The helper starts with Windows and sets Realtime itself when the program starts. It only does this while there is such a choice.
+- **Realtime, permanent:** Windows ignores Realtime in that setting. The helper starts with Windows and sets Realtime itself when the program starts. It only does this while there is such a choice.
 - **Realtime until the program closes:** Oxet asks the helper, and stays a normal app.
 - **Otherwise it is not running.** It starts on demand and stops 10 seconds after the last connection closes.
 - **Its own list.** The helper remembers which choices Oxet made. Settings shows them, each with a way to remove it. Removing the helper removes these choices and nothing else.
@@ -47,7 +47,22 @@ Other programs on the PC can try to talk to the helper, so it treats every reque
 - **A scheduled task that runs Oxet as administrator:** see ADR 0004.
 - **Keeping the helper running for all choices:** uses memory for something Windows does by itself.
 
-## Still to check on a real PC
+- **Listing all programs with their names each second:** 1.1% of one core. Asking for the process IDs and looking up only new names costs 0.2%.
 
-- That Windows ignores Realtime in its own setting.
-- How much memory the helper uses while it waits for a Realtime program.
+## Checked on a real PC
+
+Windows 11 24H2, 275 processes, release build, with `ping.exe`:
+
+| What | Result |
+| --- | --- |
+| High, Low and Below normal at the next start | Set by Windows, helper not running |
+| Permanent Realtime at the next start | Set within a second |
+| `CpuPriorityClass` 4 (Realtime) without the helper | Ignored: the program starts as Normal |
+| Memory while it waits | 1.5 MB private working set, 2.0 MB private bytes |
+| CPU while it waits | 0.16% of one core |
+| Helper ended by force during Realtime | Paused at the next start, and on again from Settings |
+| A priority something else set | Left alone, and Oxet says so |
+| Helper replaced with `--after-update` | Choices kept |
+| Helper removed | Service, folder, choices and registry keys gone |
+
+Not tried: restarting the PC, a real power cut, and a second account.

@@ -7,13 +7,11 @@ use tm_core::Priority;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD, FILETIME, HANDLE,
 };
-use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-};
+use windows::Win32::System::ProcessStatus::K32EnumProcesses;
 use windows::Win32::System::Threading::{
-    GetPriorityClass, GetProcessTimes, IsProcessCritical, OpenProcess, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, QueryFullProcessImageNameW,
-    REALTIME_PRIORITY_CLASS, SetPriorityClass,
+    GetPriorityClass, GetProcessTimes, IsProcessCritical, OpenProcess, PROCESS_ACCESS_RIGHTS,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION,
+    QueryFullProcessImageNameW, REALTIME_PRIORITY_CLASS, SetPriorityClass,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -21,6 +19,10 @@ use tm_service::{account, code};
 
 use crate::rules::{Refused, checked_name};
 use crate::store::Choices;
+
+/// What changing a process needs.
+const CHANGE: PROCESS_ACCESS_RIGHTS =
+    PROCESS_ACCESS_RIGHTS(PROCESS_SET_INFORMATION.0 | PROCESS_QUERY_LIMITED_INFORMATION.0);
 
 struct Process(HANDLE);
 
@@ -32,8 +34,7 @@ impl Drop for Process {
 }
 
 impl Process {
-    fn open(pid: u32) -> Result<Self, u32> {
-        let access = PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION;
+    fn open(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> Result<Self, u32> {
         // SAFETY: No pointers are passed.
         unsafe { OpenProcess(access, false, pid) }
             .map(Self)
@@ -93,7 +94,7 @@ impl Process {
 
 /// Realtime for one process of `account`, until it closes.
 pub fn set_realtime_once(pid: u32, start_time_100ns: u64, account: &str) -> Result<(), u32> {
-    let process = Process::open(pid)?;
+    let process = Process::open(pid, CHANGE)?;
     // Windows uses process IDs again.
     if process.start_time()? != start_time_100ns {
         return Err(ERROR_NOT_FOUND.0);
@@ -101,31 +102,59 @@ pub fn set_realtime_once(pid: u32, start_time_100ns: u64, account: &str) -> Resu
     process.set_realtime(&[account.to_string()])
 }
 
-/// The ID and file name of everything that runs.
-fn running() -> Vec<(u32, String)> {
-    let mut all = Vec::new();
-    // SAFETY: The snapshot is closed once, and the entry has its size set.
-    unsafe {
-        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return all;
-        };
-        let snapshot = Process(snapshot);
-        let mut entry = PROCESSENTRY32W {
-            dwSize: size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut more = Process32FirstW(snapshot.0, &mut entry).is_ok();
-        while more {
-            let name = &entry.szExeFile;
-            let end = name.iter().position(|c| *c == 0).unwrap_or(name.len());
-            all.push((
-                entry.th32ProcessID,
-                String::from_utf16_lossy(&name[..end]).to_lowercase(),
-            ));
-            more = Process32NextW(snapshot.0, &mut entry).is_ok();
+/// The IDs of everything that runs.
+fn running() -> Vec<u32> {
+    let mut ids = vec![0u32; 1024];
+    loop {
+        let size = (ids.len() * size_of::<u32>()) as u32;
+        let mut used = 0u32;
+        // SAFETY: The buffer has the size given and `used` is writable.
+        if !unsafe { K32EnumProcesses(ids.as_mut_ptr(), size, &mut used) }.as_bool() {
+            return Vec::new();
+        }
+        // A full buffer may have left some out.
+        if used < size {
+            ids.truncate(used as usize / size_of::<u32>());
+            return ids;
+        }
+        ids.resize(ids.len() * 2, 0);
+    }
+}
+
+/// File names by process ID, in lower case. Asking Windows for all names each
+/// second costs far more than asking for the IDs, so each is asked for once.
+#[derive(Default)]
+struct Names {
+    known: HashMap<u32, Option<String>>,
+    looks: u32,
+}
+
+impl Names {
+    /// Windows can use an ID again between two looks, so all names are asked
+    /// for again after this many.
+    const LOOKS: u32 = 30;
+
+    fn look(&mut self, ids: &[u32]) {
+        if self.looks == 0 {
+            self.known.clear();
+            self.looks = Self::LOOKS;
+        }
+        self.looks -= 1;
+        let mut before = std::mem::take(&mut self.known);
+        for id in ids {
+            let name = before.remove(id).unwrap_or_else(|| {
+                let process = Process::open(*id, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+                Some(process.file_name().ok()?.to_lowercase())
+            });
+            self.known.insert(*id, name);
         }
     }
-    all
+
+    fn all(&self) -> impl Iterator<Item = (u32, &str)> {
+        self.known
+            .iter()
+            .filter_map(|(id, name)| Some((*id, name.as_deref()?)))
+    }
 }
 
 /// Sets programs with a permanent Realtime to it, once each time they start.
@@ -134,6 +163,7 @@ fn running() -> Vec<(u32, String)> {
 pub struct Watch {
     /// Start time by process ID, and whether it is Realtime because of us.
     seen: HashMap<u32, (u64, bool)>,
+    names: Names,
 }
 
 impl Watch {
@@ -146,15 +176,16 @@ impl Watch {
     ) {
         let wanted = |name: &str| choices.get(name) == Some(&Priority::Realtime);
         let mut seen = HashMap::new();
-        for (pid, name) in running() {
-            if !wanted(&name) {
+        self.names.look(&running());
+        for (pid, name) in self.names.all() {
+            if !wanted(name) {
                 // Not wanted anymore, but maybe still running as Realtime.
                 if let Some(known) = self.seen.get(&pid).filter(|known| known.1) {
                     seen.insert(pid, *known);
                 }
                 continue;
             }
-            let Ok(process) = Process::open(pid) else {
+            let Ok(process) = Process::open(pid, CHANGE) else {
                 continue;
             };
             let Ok(start) = process.start_time() else {
@@ -182,15 +213,35 @@ mod tests {
 
     #[test]
     fn this_process_is_among_the_running_ones() {
-        let own = Process::open(std::process::id()).unwrap();
+        let own = Process::open(std::process::id(), CHANGE).unwrap();
         let name = own.file_name().unwrap().to_lowercase();
-        assert!(running().contains(&(std::process::id(), name)));
+        let mut names = Names::default();
+        names.look(&running());
+        let found = names.all().find(|(id, _)| *id == std::process::id());
+        assert_eq!(found, Some((std::process::id(), name.as_str())));
+    }
+
+    #[test]
+    fn a_name_is_asked_for_once_and_again_after_a_while() {
+        let id = std::process::id();
+        let mut names = Names::default();
+        names.look(&[id]);
+        names.known.insert(id, Some("old.exe".into()));
+        for _ in 1..Names::LOOKS {
+            names.look(&[id]);
+            assert_eq!(names.all().next(), Some((id, "old.exe")));
+        }
+        names.look(&[id]);
+        assert_ne!(names.all().next(), Some((id, "old.exe")));
+        // What closed is forgotten at once.
+        names.look(&[]);
+        assert_eq!(names.all().count(), 0);
     }
 
     #[test]
     fn realtime_is_refused_for_others_and_for_a_process_id_used_again() {
         let pid = std::process::id();
-        let start = Process::open(pid).unwrap().start_time().unwrap();
+        let start = Process::open(pid, CHANGE).unwrap().start_time().unwrap();
         let own = account::own().unwrap();
         let other = "S-1-5-21-1-2-3-1001";
         assert_eq!(
@@ -209,7 +260,7 @@ mod tests {
 
     #[test]
     fn a_program_is_tried_once_each_time_it_starts() {
-        let own = Process::open(std::process::id()).unwrap();
+        let own = Process::open(std::process::id(), CHANGE).unwrap();
         let name = own.file_name().unwrap().to_lowercase();
         let choices = Choices::from([(name, Priority::Realtime)]);
         let mut watch = Watch::default();

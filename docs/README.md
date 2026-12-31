@@ -519,6 +519,6 @@ flowchart LR
 | [0003: GPUI](adr/0003-gpui-ui.md) | [Customize mode](measurements/customize-mode.md) |
 | [0004: Network helper](adr/0004-network-helper.md) | [Network helper](measurements/network-helper.md) |
 | [0005: Files and AI tools](adr/0005-files-and-ai-tools.md) | [Customize everything](measurements/customize-everything.md) |
-| [0006: Priority helper](adr/0006-priority-helper.md) | Not measured yet |
+| [0006: Priority helper](adr/0006-priority-helper.md) | About 2 MB of RAM and 0.2% of one core, only while a program has a permanent Realtime |
 
 Please read [CONTRIBUTING](../CONTRIBUTING.md) before you open a pull request.
