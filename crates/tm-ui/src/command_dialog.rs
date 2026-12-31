@@ -13,14 +13,12 @@ use tm_core::{
 };
 
 use crate::scroll_bar::scroll_area;
-use crate::text_field::{FieldKey, TextField};
+use crate::text_field::{FieldKey, TextField, field_view};
 use crate::theme::{ACCENT_LINE, ON_ACCENT, WARNING, rgb};
-use crate::{DIM, MUTED, ModalState, SpikeApp, TEXT};
+use crate::{MUTED, ModalState, SpikeApp, TEXT};
 
 const EXTENSIONS: [&str; 4] = ["exe", "com", "bat", "cmd"];
 const CARD_WIDTH: f32 = 600.0;
-/// Characters that fit in a field, a little less than the widest ones need.
-const FIELD_ROOM: usize = 52;
 
 /// What the keyboard is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -470,13 +468,6 @@ fn text_input(
     cx: &mut Context<SpikeApp>,
 ) -> AnyElement {
     let focused = draft.focus == focus;
-    let empty = field.text().is_empty() && !focused;
-    let text = if empty {
-        hint.to_string()
-    } else {
-        field.shown(focused, FIELD_ROOM)
-    };
-    let selected = focused && field.is_selected();
     div()
         .id(id)
         .flex()
@@ -489,18 +480,12 @@ fn text_input(
         .border_1()
         .border_color(rgb(if focused { 0x4c7fb8 } else { 0x383838 }))
         .bg(rgb(0x202020))
-        .text_color(rgb(if empty { DIM } else { TEXT }))
         .aria_label(hint)
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, _, cx| this.press_draft(focus, cx)),
         )
-        .child(
-            div()
-                .truncate()
-                .bg(rgb(if selected { 0x2c4f72 } else { 0x202020 }))
-                .child(text),
-        )
+        .child(field_view(field, focused, hint))
         .into_any_element()
 }
 

@@ -10,7 +10,7 @@ use tm_core::{ColorPart, Colors, Hsv, color_text, parse_color};
 
 use crate::own_commands::row_button;
 use crate::search_box::SearchField;
-use crate::text_field::{FieldKey, TextField};
+use crate::text_field::{FieldKey, TextField, field_view};
 use crate::theme::{self, WARNING, exact, in_usual_colors, rgb};
 use crate::{DIM, MUTED, SpikeApp, TEXT, flat_action_button};
 
@@ -444,7 +444,6 @@ fn picker_view(picker: &Picker, cx: &mut Context<SpikeApp>) -> AnyElement {
         .child(slider(picker, Slider::Square, cx))
         .child(slider(picker, Slider::Strip, cx));
     let wrong = parse_color(picker.typed.text()).is_none();
-    let selected = picker.typed.is_selected();
     let field = div()
         .id("color-code")
         .flex()
@@ -456,13 +455,8 @@ fn picker_view(picker: &Picker, cx: &mut Context<SpikeApp>) -> AnyElement {
         .border_color(rgb(0x4c7fb8))
         .bg(rgb(0x1c1c1c))
         .text_sm()
-        .text_color(rgb(TEXT))
         .aria_label("Color code")
-        .child(
-            div()
-                .bg(rgb(if selected { 0x2c4f72 } else { 0x1c1c1c }))
-                .child(picker.typed.shown(true, 12)),
-        );
+        .child(field_view(&picker.typed, true, ""));
     let hint = if wrong {
         div()
             .text_color(rgb(WARNING))

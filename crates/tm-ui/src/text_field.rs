@@ -1,5 +1,13 @@
 //! One line of text that can be typed into, moved around in and pasted into.
 
+use gpui::{
+    AnyElement, Bounds, ContentMask, Hsla, IntoElement, SharedString, Styled, TextAlign, TextRun,
+    canvas, fill, point, px, size,
+};
+
+use crate::theme::rgb;
+use crate::{DIM, TEXT};
+
 /// The caret is a byte position between two characters.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TextField {
@@ -126,18 +134,100 @@ impl TextField {
         }
     }
 
-    /// The part around the caret that fits, with the caret drawn in it.
-    pub(crate) fn shown(&self, focused: bool, room: usize) -> String {
-        let mut chars: Vec<char> = self.text.chars().collect();
-        let mut caret = 0;
-        if focused && !self.is_selected() {
-            caret = self.text[..self.caret].chars().count();
-            chars.insert(caret, '|');
+    /// Horizontal scroll offset in pixels so the caret stays inside `width`.
+    fn scroll_offset(caret_x: f32, width: f32, caret_w: f32) -> f32 {
+        let max_x = (width - caret_w - 1.0).max(0.0);
+        if caret_x > max_x {
+            caret_x - max_x
+        } else {
+            0.0
         }
-        // Keep the caret away from the right edge.
-        let start = (caret + 1).saturating_sub(room);
-        chars.into_iter().skip(start).take(room.max(1)).collect()
     }
+}
+
+/// Draws one line of text with a painted caret bar so moving the cursor never
+/// shifts surrounding characters.
+pub(crate) fn field_view(field: &TextField, focused: bool, hint: &str) -> AnyElement {
+    let empty = field.is_empty();
+    let selected = focused && field.is_selected();
+    let caret = field.caret;
+    let shown: SharedString = if empty {
+        hint.to_string().into()
+    } else {
+        field.text.clone().into()
+    };
+    let text_color: Hsla = rgb(if empty { DIM } else { TEXT }).into();
+    let caret_color: Hsla = rgb(TEXT).into();
+    let sel_color: Hsla = rgb(0x2c4f72).into();
+    canvas(
+        move |_, _, _| {},
+        move |bounds, _, window, cx| {
+            let style = window.text_style();
+            let font_size = style.font_size.to_pixels(window.rem_size());
+            let line_height = window.line_height();
+            let line = if shown.is_empty() {
+                None
+            } else {
+                let run = TextRun {
+                    len: shown.len(),
+                    font: style.font(),
+                    color: text_color,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                Some(
+                    window
+                        .text_system()
+                        .shape_line(shown.clone(), font_size, &[run], None),
+                )
+            };
+            let caret_w = 1.5_f32;
+            let caret_offset = match (&line, empty) {
+                (Some(line), false) => line.x_for_index(caret),
+                _ => px(0.0),
+            };
+            let scroll = if focused && !selected && !empty {
+                px(TextField::scroll_offset(
+                    caret_offset.as_f32(),
+                    bounds.size.width.as_f32(),
+                    caret_w,
+                ))
+            } else {
+                px(0.0)
+            };
+            let text_y = bounds.origin.y + ((bounds.size.height - line_height) * 0.5).max(px(0.0));
+            let text_origin = point(bounds.origin.x + px(1.0) - scroll, text_y);
+
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                if let Some(line) = &line {
+                    if selected {
+                        let sel_bounds = Bounds::new(
+                            point(text_origin.x, text_y),
+                            size(line.width, line_height),
+                        );
+                        window.paint_quad(fill(sel_bounds, sel_color).corner_radii(px(2.0)));
+                    }
+                    let _ = line.paint(text_origin, line_height, TextAlign::Left, None, window, cx);
+                }
+                if focused && !selected {
+                    let caret_h = (font_size * 1.25).min(bounds.size.height);
+                    let caret_y =
+                        bounds.origin.y + ((bounds.size.height - caret_h) * 0.5).max(px(0.0));
+                    let max_right = (bounds.right() - px(caret_w)).max(bounds.origin.x);
+                    let caret_x =
+                        (text_origin.x + caret_offset - px(0.5)).clamp(bounds.origin.x, max_right);
+                    let caret_bounds =
+                        Bounds::new(point(caret_x, caret_y), size(px(caret_w), caret_h));
+                    window.paint_quad(fill(caret_bounds, caret_color));
+                }
+            });
+        },
+    )
+    .flex_1()
+    .min_w(px(0.0))
+    .h_full()
+    .into_any_element()
 }
 
 #[cfg(test)]
@@ -185,13 +275,9 @@ mod tests {
 
     #[test]
     fn the_caret_stays_in_view() {
-        let mut field = TextField::new("0123456789");
-        assert_eq!(field.shown(true, 20), "0123456789|");
-        assert_eq!(field.shown(false, 20), "0123456789");
-        assert_eq!(field.shown(true, 5), "6789|");
-        field.key("home", false);
-        assert_eq!(field.shown(true, 5), "|0123");
-        assert_eq!(field.shown(false, 5), "01234");
+        assert_eq!(TextField::scroll_offset(40.0, 200.0, 1.5), 0.0);
+        assert_eq!(TextField::scroll_offset(250.0, 200.0, 1.5), 52.5);
+        assert_eq!(TextField::scroll_offset(0.0, 200.0, 1.5), 0.0);
     }
 
     #[test]
@@ -203,7 +289,7 @@ mod tests {
         field.clear();
         assert!(field.is_empty());
         assert!(!field.is_selected());
-        assert_eq!(field.shown(true, 10), "|");
+        assert_eq!(field.caret, 0);
         field.insert("a");
         assert_eq!(field.text(), "a");
     }

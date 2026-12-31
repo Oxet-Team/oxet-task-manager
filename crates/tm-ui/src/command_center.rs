@@ -23,7 +23,7 @@ use crate::search_box::SearchField;
 use crate::services_page::can_run;
 use crate::settings_finder::{RUN_AS_ADMIN, SETTINGS};
 use crate::tab_bar::tab_look;
-use crate::text_field::{FieldKey, TextField};
+use crate::text_field::{FieldKey, TextField, field_view};
 use crate::theme::{MENU_LIT, rgb};
 use crate::{DIM, ModalState, SpikeApp, TEXT, View, process_targets};
 
@@ -709,13 +709,6 @@ pub(crate) fn command_center(
     let top = (room_y * 0.12).min(96.0);
     let list_height = (room_y - top - 110.0).clamp(ROW_HEIGHT, ROW_HEIGHT * 11.0);
 
-    let empty = center.typed.text().is_empty();
-    let selected = center.typed.is_selected();
-    let text = if empty {
-        "|Type an action or a program, or both, such as \"end steam\"".to_string()
-    } else {
-        center.typed.shown(true, (width / 9.0) as usize)
-    };
     let field = div()
         .id("command-center-field")
         .flex()
@@ -726,14 +719,11 @@ pub(crate) fn command_center(
         .border_b_1()
         .border_color(rgb(0x3a3a3a))
         .aria_label("Command center")
-        .text_color(rgb(if empty { DIM } else { TEXT }))
-        .child(
-            div()
-                .truncate()
-                .rounded_sm()
-                .bg(rgb(if selected { 0x2c4f72 } else { 0x2b2b2b }))
-                .child(text),
-        );
+        .child(field_view(
+            &center.typed,
+            true,
+            "Type an action or a program, or both, such as \"end steam\"",
+        ));
 
     let mut list = div()
         .id("command-center-list")

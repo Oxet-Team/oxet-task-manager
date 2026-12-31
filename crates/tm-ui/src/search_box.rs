@@ -6,11 +6,9 @@ use gpui::{
 };
 use tm_core::{Area, LayoutContent, Page};
 
-use crate::text_field::{FieldKey, TextField};
+use crate::text_field::{FieldKey, TextField, field_view};
 use crate::theme::{MENU_LIT, rgb};
-use crate::{DIM, MUTED, SpikeApp, TEXT, View};
-
-const SEARCH_ROOM: usize = 52;
+use crate::{MUTED, SpikeApp, TEXT, View};
 
 /// Which page a search belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -303,12 +301,6 @@ pub(crate) fn search_box(
 ) -> gpui::Stateful<gpui::Div> {
     let (query, focused) = app.search_state(field);
     let empty = query.is_empty();
-    let selected = focused && query.is_selected();
-    let text = if empty {
-        field.hint().to_string()
-    } else {
-        query.shown(focused, SEARCH_ROOM)
-    };
     let (id, clear_id) = field.ids();
     let search = div()
         .id(id)
@@ -322,22 +314,12 @@ pub(crate) fn search_box(
         .border_1()
         .border_color(rgb(if focused { 0x4c7fb8 } else { 0x383838 }))
         .bg(rgb(0x282828))
-        .text_color(rgb(if empty { DIM } else { TEXT }))
         .aria_label("Search")
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, _, window, cx| this.focus_search(field, false, window, cx)),
         )
-        .child(
-            div().flex_1().min_w(px(0.0)).flex().items_center().child(
-                div()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .rounded_sm()
-                    .bg(rgb(if selected { 0x2c4f72 } else { 0x282828 }))
-                    .child(text),
-            ),
-        );
+        .child(field_view(query, focused, field.hint()));
     if empty {
         return search;
     }
