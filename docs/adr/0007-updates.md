@@ -11,6 +11,7 @@ Oxet could not say that a newer version exists. People had to look on GitHub and
 Oxet asks GitHub once a day while it is open, and downloads and checks a new version by itself. It installs only when someone presses **Update**.
 
 - **Automatic** is the default. **Tell me** downloads nothing until someone says so. With **Off**, Oxet makes no requests by itself.
+- **Stable and Beta channels.** **Stable** accepts only finished releases (`X.Y.Z` without the GitHub pre-release flag). **Beta** also accepts `-beta.N` pre-releases and moves onto `X.Y.Z` when the finished version ships. Both use the same installer, settings folder and signing key.
 - **No background service.** Windows asks for an administrator at each update, because Oxet is in Program Files. That question only comes right after a click.
 - **The installer does the work.** It starts as a normal program and asks for the administrator itself, so Oxet is still open and unchanged if someone says no. After a yes it closes Oxet, replaces it, and opens it again as the same user.
 - **An update changes no choices.** The installer keeps the network helper as it is and adds no desktop icon.

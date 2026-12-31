@@ -430,6 +430,7 @@ Choose in **Settings > Updates**:
 | **Tell me** | Only tells you. It downloads when you press **Update**. |
 | **Off** | Never contacts GitHub by itself. **Check now** still works. |
 
+- **Update channel:** choose **Stable** (only finished releases) or **Beta** (also offers test versions such as `0.3.11-beta.1` before they reach Stable, and moves onto Stable when the finished release comes out). Switching back to **Stable** while on a beta waits for the next finished release.
 - After you press **Update**, Windows asks for an administrator. Oxet then closes, and opens again as the new version. If you say no, nothing changes.
 - **Later** hides the message until you open Oxet again. **Skip this version** hides it until there is a newer one.
 - The portable version shows the message with a link and downloads nothing.
@@ -493,7 +494,7 @@ To build the installer and the portable zip into `dist/`, with Inno Setup 6 inst
 pwsh ./scripts/package.ps1
 ```
 
-Pushing a `v*` tag that matches the version in `Cargo.toml` publishes a release. It is signed for updates with the secret `OXET_UPDATE_KEY`, which `scripts/new-update-key.ps1` makes once. Running the Release workflow by hand from a branch builds the same files without publishing them.
+Pushing a `v*` tag that matches the version in `Cargo.toml` publishes a release (`v0.3.11` as Stable, `v0.3.11-beta.1` as a Beta pre-release). It is signed for updates with the secret `OXET_UPDATE_KEY`, which `scripts/new-update-key.ps1` makes once. Running the Release workflow by hand from a branch builds artifacts without publishing, or can sign and publish a version directly when **publish** is ticked.
 
 ### How it is built up
 

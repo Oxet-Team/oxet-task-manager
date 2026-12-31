@@ -16,9 +16,10 @@ try {
         }
         $Version = $match.Matches[0].Groups[1].Value
     }
-    if ($Version -notmatch '^\d+(\.\d+){2,3}$') {
-        throw "Installer version must contain 3 or 4 numeric components, got '$Version'."
+    if ($Version -notmatch '^\d+(\.\d+){2,3}(-beta\.[1-9]\d*)?$') {
+        throw "Installer version must look like '0.3.11' or '0.3.11-beta.1', got '$Version'."
     }
+    $numericVersion = ($Version -split '-', 2)[0]
 
     $distDir = Join-Path $repoRoot 'dist'
     New-Item -ItemType Directory -Force -Path $distDir | Out-Null
@@ -64,7 +65,7 @@ try {
 
     $sourceDir = (Resolve-Path (Join-Path $repoRoot 'target\release')).Path
     $issPath = (Resolve-Path (Join-Path $repoRoot 'installer\oxet-task-manager.iss')).Path
-    & $iscc "/DAppVersion=$Version" "/DAppSourceDir=$sourceDir" $issPath
+    & $iscc "/DAppVersion=$Version" "/DAppNumericVersion=$numericVersion" "/DAppSourceDir=$sourceDir" $issPath
     if ($LASTEXITCODE -ne 0) {
         throw "Inno Setup compiler failed with exit code $LASTEXITCODE."
     }

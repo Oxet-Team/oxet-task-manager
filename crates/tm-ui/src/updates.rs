@@ -4,7 +4,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Styled, div, px};
-use tm_update::{Problem, Update, Updates, Version, is_installed, page};
+use tm_update::{Channel, Problem, Update, Updates, Version, is_installed, page};
 
 use crate::theme::rgb;
 use crate::{
@@ -54,6 +54,35 @@ impl UpdateMode {
     }
 }
 
+const CHANNELS: [Channel; 2] = [Channel::Stable, Channel::Beta];
+
+pub(crate) fn channel_from_pref(value: &str) -> Channel {
+    channel_for(value, Version::current())
+}
+
+fn channel_for(value: &str, current: Version) -> Channel {
+    match value {
+        "stable" => Channel::Stable,
+        "beta" => Channel::Beta,
+        _ if current.is_beta() => Channel::Beta,
+        _ => Channel::Stable,
+    }
+}
+
+fn channel_pref_value(channel: Channel) -> &'static str {
+    match channel {
+        Channel::Stable => "stable",
+        Channel::Beta => "beta",
+    }
+}
+
+fn channel_label(channel: Channel) -> &'static str {
+    match channel {
+        Channel::Stable => "Stable",
+        Channel::Beta => "Beta",
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Busy {
     Looking,
@@ -76,9 +105,9 @@ pub(crate) struct UpdateState {
 }
 
 impl UpdateState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(channel: Channel) -> Self {
         Self {
-            updates: Updates::new(outside::folder().join("updates")),
+            updates: Updates::new(outside::folder().join("updates"), channel),
             installed: is_installed(),
             found: None,
             busy: None,
@@ -174,6 +203,10 @@ impl SpikeApp {
         UpdateMode::from_pref(&self.preferences.updates)
     }
 
+    pub(crate) fn update_channel(&self) -> Channel {
+        channel_from_pref(&self.preferences.update_channel)
+    }
+
     /// Look for updates as long as Oxet is open.
     pub(crate) fn watch_updates(cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
@@ -252,8 +285,12 @@ impl SpikeApp {
             self.updates.later = false;
             self.preferences.update_skipped = None;
         }
+        let channel = self.update_channel();
         let look = |updates: &Updates| updates.check();
         self.update_job(Busy::Looking, look, cx, move |this, result, cx| {
+            if this.update_channel() != channel {
+                return;
+            }
             match result {
                 Ok(found) => {
                     this.updates.outcome = Some(Ok(()));
@@ -355,6 +392,29 @@ impl SpikeApp {
         self.updates.later = false;
         self.persist_preferences(cx);
         self.update_tick(cx);
+        cx.notify();
+    }
+
+    fn set_update_channel(&mut self, channel: Channel, cx: &mut Context<Self>) {
+        if self.update_channel() == channel {
+            return;
+        }
+        self.preferences.update_channel = channel_pref_value(channel).to_string();
+        self.updates.updates.set_channel(channel);
+        self.updates.later = false;
+        self.updates.outcome = None;
+        if self
+            .updates
+            .found
+            .as_ref()
+            .is_some_and(|update| !channel.accepts(update.statement.version))
+        {
+            self.updates.found = None;
+        }
+        self.persist_preferences(cx);
+        if self.update_mode() != UpdateMode::Off && self.updates.busy.is_none() {
+            self.look_for_update(false, cx);
+        }
         cx.notify();
     }
 
@@ -484,9 +544,28 @@ pub(crate) fn update_settings(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> Vec
         free,
         cx.listener(|this, _, _, cx| this.look_for_update(true, cx)),
     ));
+    let mut channels = div().flex().flex_row().gap_1();
+    let current_channel = app.update_channel();
+    for channel in CHANNELS {
+        channels = channels.child(flat_button(
+            match channel {
+                Channel::Stable => "settings-updates-channel-stable",
+                Channel::Beta => "settings-updates-channel-beta",
+            },
+            channel_label(channel),
+            current_channel == channel,
+            cx.listener(move |this, _, _, cx| this.set_update_channel(channel, cx)),
+        ));
+    }
+    let channel_text = if current_channel == Channel::Stable && Version::current().is_beta() {
+        "You are on a beta version. Oxet will move back to Stable with the next finished release."
+    } else {
+        "Stable only installs finished releases. Beta also offers test versions early, and moves onto Stable when the finished version comes out."
+    };
     let status = state.status(app.preferences.update_skipped.as_deref());
     vec![
         settings_row("New versions", text, modes.into_any_element()),
+        settings_row("Update channel", channel_text, channels.into_any_element()),
         settings_row("Check for updates", &status, buttons.into_any_element()),
     ]
 }
@@ -496,7 +575,7 @@ mod tests {
     use super::*;
 
     fn state(installed: bool, downloaded: Option<bool>) -> UpdateState {
-        let mut state = UpdateState::new();
+        let mut state = UpdateState::new(Channel::Stable);
         state.installed = installed;
         state.found = downloaded.map(update);
         state
@@ -515,6 +594,20 @@ mod tests {
             assert_eq!(UpdateMode::from_pref(mode.pref_value()), mode);
         }
         assert_eq!(UpdateMode::from_pref("?"), UpdateMode::Automatic);
+    }
+
+    #[test]
+    fn channel_follows_saved_choice_or_running_version() {
+        let stable = Version::parse("0.3.11").unwrap();
+        let beta = Version::parse("0.3.11-beta.1").unwrap();
+        assert_eq!(channel_for("", stable), Channel::Stable);
+        assert_eq!(channel_for("", beta), Channel::Beta);
+        assert_eq!(channel_for("beta", stable), Channel::Beta);
+        assert_eq!(channel_for("stable", beta), Channel::Stable);
+        for channel in CHANNELS {
+            assert_eq!(channel_for(channel_pref_value(channel), stable), channel);
+            assert_eq!(channel_for(channel_pref_value(channel), beta), channel);
+        }
     }
 
     #[test]
