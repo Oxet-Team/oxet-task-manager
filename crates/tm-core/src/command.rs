@@ -34,6 +34,23 @@ pub enum AppCommand {
         targets: Vec<ProcessTarget>,
         priority: Priority,
     },
+    /// Set a priority now and at every start. Needs the priority helper.
+    KeepPriority {
+        targets: Vec<ProcessTarget>,
+        priority: Priority,
+    },
+    /// Stop keeping the priority of these program files.
+    ForgetPriorities {
+        names: Vec<String>,
+    },
+    /// Go on with permanent Realtime after the PC was cut off.
+    ResumeRealtime,
+    /// Set up the helper that keeps priorities, then do what it is needed for.
+    /// Windows asks for an administrator once.
+    SetUpPriorityHelper {
+        then: Option<Box<AppCommand>>,
+    },
+    RemovePriorityHelper,
     OpenFileLocation {
         display_name: String,
         path: String,

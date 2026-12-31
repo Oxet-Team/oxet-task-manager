@@ -3,6 +3,8 @@ resolver = "3"
 members = [
     "crates/tm-core",
     "crates/tm-net",
+    "crates/tm-priority",
+    "crates/tm-service",
     "crates/tm-win",
     "crates/tm-ui",
     "crates/tm-app",
@@ -19,6 +21,8 @@ authors = ["Oxet Team"]
 [workspace.dependencies]
 tm-core = { path = "crates/tm-core" }
 tm-net = { path = "crates/tm-net" }
+tm-priority = { path = "crates/tm-priority" }
+tm-service = { path = "crates/tm-service" }
 tm-win = { path = "crates/tm-win" }
 tm-ui = { path = "crates/tm-ui" }
 

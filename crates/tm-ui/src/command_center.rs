@@ -634,7 +634,7 @@ impl SpikeApp {
                 None => self.show_notice(false, gone, cx),
             },
             Does::Priority(priority) => match self.shortcut_target() {
-                Some((_, targets, _)) => self.set_priority(targets, priority, cx),
+                Some((_, targets, _)) => self.set_priority_once(targets, priority, cx),
                 None => self.show_notice(false, gone, cx),
             },
             Does::Service(action) => {

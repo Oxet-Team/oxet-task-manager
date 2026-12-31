@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 
 use crate::parts::DataNeeds;
-use crate::priority::Priority;
+use crate::priority::{PermanentPriorities, Priority};
 
 /// Stable identity for a process across samples.
 ///
@@ -217,6 +217,7 @@ pub struct IntegrationStatus {
     /// rights to start a command with.
     pub everything_elevated: bool,
     pub task_manager: TaskManagerIntegration,
+    pub priorities: PermanentPriorities,
 }
 
 /// Device-level details for the Performance page.

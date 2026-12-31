@@ -52,8 +52,23 @@ Oxet checks that it is still the same process before it ends one, and it refuses
 Right-click a process in Processes or Details and point at **Priority**: Realtime, High, Above normal, Normal, Below normal or Low. The check mark shows what it has now.
 
 - On a row that stands for several processes, it changes all of them. The menu says how many.
-- **Realtime** can freeze your PC, so Oxet warns you first. Windows only allows it when Oxet runs as administrator. Without that, the process keeps the priority it had.
-- The change lasts until the process ends.
+- **Realtime** can freeze your PC, so Oxet warns you first. Windows only allows it for administrators: set up the priority helper below, or run Oxet as administrator.
+- The change lasts until the process ends, unless you turn on **Permanent**.
+
+**Permanent** keeps a priority for every start of a program:
+
+1. Point at **Priority** and click **Permanent**.
+2. Pick a priority. The first time, Windows asks for an administrator once, to set up the **priority helper**.
+
+- It counts for every program with that file name, for everyone on the PC.
+- **Settings > Permanent priorities** lists them, each with **Remove**. You can also click **Permanent** again.
+- **Remove helper** there, or uninstalling Oxet, removes the helper and all of them.
+- Low to High are kept by Windows itself, so nothing has to run. The helper only runs all the time while a program is set to Realtime.
+- If the PC is cut off while such a program runs as Realtime, Oxet pauses permanent Realtime until you turn it on again in Settings.
+- Oxet refuses programs that Windows needs, and leaves a priority alone that something else set.
+- They are never part of an exported file.
+
+See [ADR 0006](adr/0006-priority-helper.md) for how it works.
 
 ### Group by
 
@@ -399,7 +414,7 @@ Get-FileHash .\OxetTaskManager-Setup-*-x64.exe
 ```
 
 - **Update:** run the new installer. Settings and layouts stay.
-- **Remove:** uninstall it in Windows Settings. This also removes the network helper, brings back Windows Task Manager, and removes the shortcuts Oxet made for you. Your settings stay. Delete the folder above to remove them too.
+- **Remove:** uninstall it in Windows Settings. This also removes both helpers and the permanent priorities, brings back Windows Task Manager, and removes the shortcuts Oxet made for you. Your settings stay. Delete the folder above to remove them too.
 
 ## What the numbers mean
 
@@ -432,7 +447,7 @@ The [roadmap](https://github.com/Oxet-Team/oxet-task-manager/issues/34) shows wh
 ### Rules we keep
 
 - **Native only.** No web view, browser engine or language runtime.
-- **Light.** At most 50 MB of private working set, no constant redrawing, and nothing left running after you close it. The network helper stops within 10 seconds.
+- **Light.** At most 50 MB of private working set, no constant redrawing, and nothing left running after you close it. The helpers stop within 10 seconds. Only a permanent Realtime keeps the priority helper running.
 - **One app, one repository.**
 
 ### Build and check
@@ -465,6 +480,8 @@ Pushing a `v*` tag that matches the version in `Cargo.toml` publishes a release.
 | `crates/tm-core` | The rules, without Windows or UI: layouts, rates, sorting, commands |
 | `crates/tm-win` | Reading from Windows, and actions such as End task |
 | `crates/tm-net` | Network use per process, and its helper service |
+| `crates/tm-priority` | Permanent priorities, and their helper service |
+| `crates/tm-service` | What both helper services share |
 | `crates/tm-ui` | The window, made with GPUI |
 | `crates/tm-app` | The program that puts it together |
 | `installer`, `scripts` | Installer and packaging |
@@ -473,6 +490,7 @@ Pushing a `v*` tag that matches the version in `Cargo.toml` publishes a release.
 flowchart LR
     W[Windows] --> C[tm-win<br>collects] --> R[tm-core<br>works out rates] --> U[tm-ui<br>shows]
     N[tm-net<br>helper service] --> C
+    P[tm-priority<br>helper service] --> C
     U -- needs only what is shown --> C
     U -- End task and other actions --> A[tm-win<br>actions] --> W
     F[JSON files] -- changed by you or an AI tool --> U
@@ -501,5 +519,6 @@ flowchart LR
 | [0003: GPUI](adr/0003-gpui-ui.md) | [Customize mode](measurements/customize-mode.md) |
 | [0004: Network helper](adr/0004-network-helper.md) | [Network helper](measurements/network-helper.md) |
 | [0005: Files and AI tools](adr/0005-files-and-ai-tools.md) | [Customize everything](measurements/customize-everything.md) |
+| [0006: Priority helper](adr/0006-priority-helper.md) | Not measured yet |
 
 Please read [CONTRIBUTING](../CONTRIBUTING.md) before you open a pull request.

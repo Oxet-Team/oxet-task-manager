@@ -21,6 +21,8 @@ mod network;
 mod own_command;
 #[cfg(windows)]
 mod pdh;
+#[cfg(windows)]
+mod priority_helper;
 mod process_list;
 #[cfg(windows)]
 mod services;
