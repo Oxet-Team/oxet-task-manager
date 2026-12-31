@@ -20,6 +20,7 @@ mod own_commands;
 mod performance_page;
 mod priority;
 mod process_groups;
+mod process_menu;
 mod process_parts;
 mod process_table;
 mod reveal;
@@ -63,7 +64,7 @@ use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext, Axis, Bounds, ClipboardItem, Context,
     FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, ParentElement, PathBuilder, Pixels, QuitMode, Render, RenderImage,
-    ScrollHandle, ScrollStrategy, StatefulInteractiveElement, Styled, Subscription, TaskExt,
+    ScrollHandle, ScrollStrategy, StatefulInteractiveElement, Styled, Subscription, Task, TaskExt,
     TitlebarOptions, UniformList, UniformListScrollHandle, Window, WindowAppearance, WindowBounds,
     WindowOptions, canvas, div, point, px, size, uniform_list,
 };
@@ -85,7 +86,8 @@ use own_commands::{
 use performance_page::{DeviceMenu, device_menu, performance_view};
 use priority::{PriorityMenu, priority_menu, realtime_dialog};
 use process_groups::{GroupMenu, group_menu, render_heading};
-use process_parts::{render_menu, render_toolbar, shown_tab, view_after_layout_change};
+use process_menu::{Submenu, process_menu};
+use process_parts::{render_toolbar, shown_tab, view_after_layout_change};
 use process_table::{
     CellContext, ResizeDrag, column_widths, lead_column, render_cell, render_header,
 };
@@ -1095,12 +1097,12 @@ struct MenuState {
     targets: Vec<ProcessTarget>,
     tree_targets: Vec<ProcessTarget>,
     process: ProcessSnapshot,
-    display_name: String,
-    path: Option<String>,
     /// What started it is still running.
     has_parent: bool,
     efficiency_enabled: bool,
-    details: String,
+    /// The item the arrow keys are on.
+    row: Option<&'static str>,
+    submenu: Option<Submenu>,
 }
 
 #[derive(Clone)]
@@ -1161,6 +1163,9 @@ struct SpikeApp {
     priority_menu: Option<PriorityMenu>,
     commands: CommandGate,
     menu: Option<MenuState>,
+    /// The item of the menu that the pointer rests on, until that opens or
+    /// closes choices beside it.
+    menu_wait: Option<(&'static str, Task<()>)>,
     modal: ModalState,
     view: View,
     selected_resource: ResourceKey,
@@ -1459,6 +1464,7 @@ impl SpikeApp {
             priority_menu: None,
             commands: CommandGate::new(commands),
             menu: None,
+            menu_wait: None,
             modal: ModalState::None,
             view,
             selected_resource,
@@ -1988,8 +1994,8 @@ impl SpikeApp {
         let Some(data) = row.process() else { return };
         self.select_process(key);
         self.modal = ModalState::None;
-        let details = process_details(&data.process, self.collected());
         let tree_targets = self.tree_targets_for(data);
+        self.menu_wait = None;
         self.menu = Some(MenuState {
             source: MenuSource::Processes,
             x,
@@ -2000,11 +2006,10 @@ impl SpikeApp {
             targets: data.targets.clone(),
             tree_targets,
             process: data.process.clone(),
-            display_name: data.process.display_name().to_string(),
-            path: data.process.executable_path.clone(),
             has_parent: parent_of(&self.processes, &data.process).is_some(),
             efficiency_enabled: !data.targets.iter().all(|t| t.efficiency_mode),
-            details,
+            row: None,
+            submenu: None,
         });
         cx.notify();
     }
@@ -2274,6 +2279,7 @@ impl SpikeApp {
             efficiency_mode: process.efficiency_mode,
         }];
         let tree_targets = self.tree_targets_for_process(&process);
+        self.menu_wait = None;
         self.menu = Some(MenuState {
             source: MenuSource::Details,
             x,
@@ -2283,12 +2289,11 @@ impl SpikeApp {
             expanded: false,
             targets,
             tree_targets,
-            details: process_details(&process, self.collected()),
-            display_name: process.display_name().to_string(),
-            path: process.executable_path.clone(),
             has_parent: parent_of(&self.processes, &process).is_some(),
             efficiency_enabled: !process.efficiency_mode,
             process,
+            row: None,
+            submenu: None,
         });
         cx.notify();
     }
@@ -2517,10 +2522,7 @@ impl SpikeApp {
             return;
         }
         if self.menu.is_some() {
-            if key == "escape" {
-                self.menu = None;
-                cx.notify();
-            }
+            self.handle_menu_key(key, window, cx);
             return;
         }
 
@@ -3021,26 +3023,8 @@ impl Render for SpikeApp {
             );
         }
 
-        if let Some(menu) = self.menu.clone() {
-            let backdrop = div()
-                .id("spike-menu-backdrop")
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.menu = None;
-                        cx.notify();
-                    }),
-                );
-            let menu_el = render_menu(self, &menu, viewport, cx);
-            root = root.child(backdrop).child(menu_el);
-        }
-
         root = root
+            .children(process_menu(self, viewport, cx))
             .children(render_switcher_menu(self, viewport, cx))
             .children(bar_menu(self, viewport, cx))
             .children(device_menu(self, viewport, cx))
@@ -4384,36 +4368,6 @@ fn toolbar_button(
         el = el.cursor_pointer().hover(|s| s.bg(rgb(0x303030)));
     }
     el
-}
-
-fn menu_item(
-    id: &'static str,
-    label: &'static str,
-    handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .h(px(30.0))
-        .w_full()
-        .px_3()
-        .cursor_pointer()
-        .hover(|s| s.bg(rgb(MENU_LIT)))
-        .on_mouse_down(MouseButton::Left, handler)
-        .child(label)
-}
-
-fn menu_item_disabled(id: &'static str, label: &'static str) -> impl IntoElement {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .h(px(30.0))
-        .w_full()
-        .px_3()
-        .text_color(rgb(DIM))
-        .child(label)
 }
 
 fn menu_button(

@@ -49,7 +49,7 @@ Oxet checks that it is still the same process before it ends one, and it refuses
 
 ### Priority
 
-Right-click a process in Processes or Details and choose **Priority**: Realtime, High, Above normal, Normal, Below normal or Low. The check mark shows what it has now.
+Right-click a process in Processes or Details and point at **Priority**: Realtime, High, Above normal, Normal, Below normal or Low. The check mark shows what it has now.
 
 - On a row that stands for several processes, it changes all of them. The menu says how many.
 - **Realtime** can freeze your PC, so Oxet warns you first. Windows only allows it when Oxet runs as administrator. Without that, the process keeps the priority it had.
@@ -57,7 +57,7 @@ Right-click a process in Processes or Details and choose **Priority**: Realtime,
 
 ### Group by
 
-Right-click a heading or a process and choose **Group by**:
+Right-click a process and point at **Group by**, or right-click a heading:
 
 | Group by | What you see |
 |---|---|
@@ -161,6 +161,7 @@ You can change most of them in **Settings > Keyboard shortcuts**. These are the 
 - If another action has these keys, Oxet asks first. **Use here** takes them away from the other one.
 - **Clear** leaves an action without a shortcut. **Reset** brings back the usual one, and **Reset all** brings back all of them.
 - **Run new task**, **Pause**, **End process tree**, **Efficiency mode**, **Priority**, **Open in Details**, **Select parent** and **Open file location** have no shortcut until you give them one.
+- In the right-click menu of a process, <kbd>↑</kbd> and <kbd>↓</kbd> choose, <kbd>→</kbd> opens **Priority** or **Group by**, <kbd>←</kbd> goes back, and <kbd>Enter</kbd> uses it.
 - The arrows, <kbd>Enter</kbd>, <kbd>Esc</kbd> and <kbd>Tab</kbd> always work the same, and so do the keys in dialogs and Customize mode.
 - A letter alone starts a search, so outside Performance a letter needs <kbd>Ctrl</kbd> or <kbd>Alt</kbd>. <kbd>Ctrl</kbd>+<kbd>Alt</kbd> together cannot be used, because it types characters on many keyboards.
 
@@ -179,7 +180,7 @@ Your shortcuts are for all layouts. They are also in `settings.json`, under `sho
 
 ![Customize mode](images/customize-mode.png)
 
-Press <kbd>Ctrl</kbd>+<kbd>E</kbd>, or right-click almost anything and choose **Customize…**
+Press <kbd>Ctrl</kbd>+<kbd>E</kbd>, or right-click a tab, button, column, graph, device or free space and choose **Customize…**
 
 | To | Do this |
 |---|---|
@@ -189,6 +190,7 @@ Press <kbd>Ctrl</kbd>+<kbd>E</kbd>, or right-click almost anything and choose **
 | Move the tabs | Press **Tabs: Left** at the top. They can be left, right, at the top or at the bottom. |
 | Show only icons, or only text | Press **Icons and text** at the top |
 | Take back a change | Press **Undo** |
+| Change the right-click menu of processes | Right-click a process while you customize |
 
 While you customize, no task can be ended and no service changed by accident. Oxet keeps **Settings**, at least one tab, and at least one of Name, Process name and PID, so you can always find your way.
 

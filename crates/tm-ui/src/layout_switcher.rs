@@ -7,7 +7,7 @@ use gpui::{
 };
 use tm_core::{LayoutSet, Side};
 
-use crate::customize::customize_row;
+use crate::customize::{backdrop, customize_row};
 use crate::layout_store::SwitcherPosition;
 use crate::process_table::text_tooltip;
 use crate::scroll_bar::scroll_area;
@@ -59,6 +59,11 @@ impl SpikeApp {
         self.update_layouts(cx, |layouts| {
             layouts.switch(id);
         });
+    }
+
+    fn close_switcher(&mut self, cx: &mut Context<Self>) {
+        self.switcher_menu = None;
+        cx.notify();
     }
 
     fn set_switcher(&mut self, position: SwitcherPosition, cx: &mut Context<Self>) {
@@ -355,20 +360,7 @@ pub(crate) fn render_switcher_menu(
         )
         .child(customize_row(app, cx));
     Some(
-        div()
-            .id("tm-switcher-backdrop")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .occlude()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.switcher_menu = None;
-                    cx.notify();
-                }),
-            )
+        backdrop("tm-switcher-backdrop", SpikeApp::close_switcher, cx)
             .child(card)
             .into_any_element(),
     )

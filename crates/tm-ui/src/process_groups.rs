@@ -419,6 +419,7 @@ impl SpikeApp {
 
     pub(crate) fn set_group_by(&mut self, by: GroupBy, cx: &mut Context<Self>) {
         self.group_menu = None;
+        self.menu = None;
         self.update_layouts(cx, |layouts| choose(layouts, by));
         // Keep the selected process in sight. It moved to another heading.
         let index = self.selected_index().unwrap_or(0);
@@ -432,20 +433,26 @@ impl SpikeApp {
         let Some(menu) = &mut self.group_menu else {
             return;
         };
-        let count = GroupBy::ALL.len();
-        let now = menu
-            .row
-            .or_else(|| GroupBy::ALL.iter().position(|choice| *choice == by))
-            .unwrap_or(0);
         match key {
-            "down" => menu.row = Some((now + 1) % count),
-            "up" => menu.row = Some((now + count - 1) % count),
-            "enter" => self.set_group_by(GroupBy::ALL[now], cx),
+            "down" | "up" => menu.row = Some(next_group(menu.row, by, key == "down")),
+            "enter" => {
+                let by = menu.row.map_or(by, |row| GroupBy::ALL[row]);
+                self.set_group_by(by, cx);
+            }
             "escape" => self.group_menu = None,
             _ => return,
         }
         cx.notify();
     }
+}
+
+/// The choice after a key press, starting at the current one.
+pub(crate) fn next_group(row: Option<usize>, by: GroupBy, down: bool) -> usize {
+    let count = GroupBy::ALL.len();
+    let now = row
+        .or_else(|| GroupBy::ALL.iter().position(|choice| *choice == by))
+        .unwrap_or(0);
+    (now + if down { 1 } else { count - 1 }) % count
 }
 
 /// Row to select next. The first press of an arrow key goes to a process and
@@ -601,22 +608,13 @@ pub(crate) fn tree_arrow(
         })
 }
 
-pub(crate) fn group_menu(
+/// A row for each way to group.
+pub(crate) fn group_rows(
     app: &SpikeApp,
-    viewport: gpui::Size<Pixels>,
+    lit: Option<usize>,
     cx: &mut Context<SpikeApp>,
-) -> Option<AnyElement> {
-    let menu = app.group_menu?;
-    let title = part(Area::Menu, PART).map_or("", |part| part.label);
-    let mut content = div().id("group-menu").child(
-        div()
-            .px_3()
-            .py_1()
-            .text_xs()
-            .text_color(rgb(DIM))
-            .child(title),
-    );
-    for (index, by) in GroupBy::ALL.into_iter().enumerate() {
+) -> Vec<AnyElement> {
+    let row = |(index, by): (usize, GroupBy)| {
         let mut row = popup_row(("group-by", index))
             .on_mouse_down(
                 MouseButton::Left,
@@ -627,12 +625,32 @@ pub(crate) fn group_menu(
             )
             .child(by.label())
             .children((app.group_by() == by).then_some("✓"));
-        if menu.row == Some(index) {
+        if lit == Some(index) {
             row = row.bg(rgb(MENU_LIT));
         }
-        content = content.child(row);
-    }
-    let content = content
+        row.into_any_element()
+    };
+    GroupBy::ALL.into_iter().enumerate().map(row).collect()
+}
+
+pub(crate) fn group_menu(
+    app: &SpikeApp,
+    viewport: gpui::Size<Pixels>,
+    cx: &mut Context<SpikeApp>,
+) -> Option<AnyElement> {
+    let menu = app.group_menu?;
+    let title = part(Area::Menu, PART).map_or("", |part| part.label);
+    let content = div()
+        .id("group-menu")
+        .child(
+            div()
+                .px_3()
+                .py_1()
+                .text_xs()
+                .text_color(rgb(DIM))
+                .child(title),
+        )
+        .children(group_rows(app, menu.row, cx))
         .child(div().h(px(1.0)).w_full().bg(rgb(0x3a3a3a)).my_1())
         .child(customize_row(app, cx));
     let height = 30.0 * (GroupBy::ALL.len() + 1) as f32 + 44.0;

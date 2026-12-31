@@ -75,6 +75,38 @@ fn next_choice(row: Option<usize>, now: Option<Priority>, down: bool) -> usize {
     }
 }
 
+impl PriorityMenu {
+    pub(crate) fn new(
+        process: &ProcessSnapshot,
+        targets: Vec<ProcessTarget>,
+        at: Point<Pixels>,
+    ) -> Self {
+        Self {
+            at,
+            row: None,
+            title: title(&process.display_name(), targets.len()),
+            now: shared(targets.iter().map(|target| priority_now(target.key))),
+            targets,
+        }
+    }
+
+    pub(crate) fn step(&mut self, down: bool) {
+        self.row = Some(next_choice(self.row, self.now, down));
+    }
+
+    pub(crate) fn start_at_current(&mut self) {
+        self.row = Priority::ALL
+            .iter()
+            .position(|choice| Some(*choice) == self.now);
+    }
+
+    /// What the arrow keys chose. Enter alone keeps things as they are.
+    pub(crate) fn choice(&self) -> Option<(Vec<ProcessTarget>, Priority)> {
+        self.row
+            .map(|row| (self.targets.clone(), Priority::ALL[row]))
+    }
+}
+
 impl SpikeApp {
     pub(crate) fn open_priority_menu(
         &mut self,
@@ -84,13 +116,7 @@ impl SpikeApp {
         cx: &mut Context<Self>,
     ) {
         self.menu = None;
-        self.priority_menu = Some(PriorityMenu {
-            at,
-            row: None,
-            title: title(&process.display_name(), targets.len()),
-            now: shared(targets.iter().map(|target| priority_now(target.key))),
-            targets,
-        });
+        self.priority_menu = Some(PriorityMenu::new(process, targets, at));
         cx.notify();
     }
 
@@ -100,14 +126,12 @@ impl SpikeApp {
             return;
         };
         match key {
-            "down" | "up" => menu.row = Some(next_choice(menu.row, menu.now, key == "down")),
+            "down" | "up" => menu.step(key == "down"),
             "enter" => {
-                // Enter alone keeps things as they are.
-                let targets = menu.targets.clone();
-                let row = menu.row;
+                let choice = menu.choice();
                 self.priority_menu = None;
-                if let Some(row) = row {
-                    self.set_priority(targets, Priority::ALL[row], cx);
+                if let Some((targets, priority)) = choice {
+                    self.set_priority(targets, priority, cx);
                 }
             }
             "escape" => self.priority_menu = None,
@@ -124,6 +148,7 @@ impl SpikeApp {
         cx: &mut Context<Self>,
     ) {
         self.priority_menu = None;
+        self.menu = None;
         if priority == Priority::Realtime {
             self.modal = ModalState::Realtime(targets);
             cx.notify();
@@ -144,22 +169,9 @@ impl SpikeApp {
     }
 }
 
-pub(crate) fn priority_menu(
-    app: &SpikeApp,
-    viewport: gpui::Size<Pixels>,
-    cx: &mut Context<SpikeApp>,
-) -> Option<AnyElement> {
-    let menu = app.priority_menu.as_ref()?;
-    let mut content = div().id("priority-menu").child(
-        div()
-            .px_3()
-            .py_1()
-            .text_xs()
-            .text_color(rgb(DIM))
-            .truncate()
-            .child(menu.title.clone()),
-    );
-    for (index, priority) in Priority::ALL.into_iter().enumerate() {
+/// A row for each priority.
+pub(crate) fn priority_rows(menu: &PriorityMenu, cx: &mut Context<SpikeApp>) -> Vec<AnyElement> {
+    let row = |(index, priority): (usize, Priority)| {
         let targets = menu.targets.clone();
         let mut row = popup_row(("priority", index))
             .on_mouse_down(
@@ -174,8 +186,29 @@ pub(crate) fn priority_menu(
         if menu.row == Some(index) {
             row = row.bg(rgb(MENU_LIT));
         }
-        content = content.child(row);
-    }
+        row.into_any_element()
+    };
+    Priority::ALL.into_iter().enumerate().map(row).collect()
+}
+
+pub(crate) fn priority_menu(
+    app: &SpikeApp,
+    viewport: gpui::Size<Pixels>,
+    cx: &mut Context<SpikeApp>,
+) -> Option<AnyElement> {
+    let menu = app.priority_menu.as_ref()?;
+    let content = div()
+        .id("priority-menu")
+        .child(
+            div()
+                .px_3()
+                .py_1()
+                .text_xs()
+                .text_color(rgb(DIM))
+                .truncate()
+                .child(menu.title.clone()),
+        )
+        .children(priority_rows(menu, cx));
     let height = 30.0 * Priority::ALL.len() as f32 + 34.0;
     Some(popup(menu.at, height, viewport, content, cx))
 }

@@ -8,8 +8,8 @@ use crate::process_table::text_tooltip;
 use flume::Sender;
 use gpui::{
     AnyElement, AppContext, Bounds, Context, DragMoveEvent, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollHandle,
-    StatefulInteractiveElement, Styled, Window, canvas, div, point, px,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Pixels, PlatformInput, Point, Render,
+    ScrollHandle, StatefulInteractiveElement, Styled, Window, canvas, div, point, px,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -27,7 +27,7 @@ use crate::theme::{ACCENT_LINE, MENU_LIT, ON_ACCENT, rgb};
 use crate::{DIM, MUTED, ModalState, SpikeApp, TEXT, View, accent_button, flat_action_button};
 
 const DROP_LINE: u32 = ACCENT_LINE;
-const PANEL_WIDTH: f32 = 240.0;
+pub(crate) const PANEL_WIDTH: f32 = 240.0;
 /// Width of the + over a table header.
 const ADD_CHIP_ROOM: f32 = 40.0;
 
@@ -1916,6 +1916,40 @@ pub(crate) fn customize_popups(
     Some(editable_menu(app, at, viewport, cx))
 }
 
+/// Covers the window behind an open menu. A click beside the menu closes it,
+/// and a right-click also opens the menu of what is there.
+pub(crate) fn backdrop(
+    id: &'static str,
+    close: fn(&mut SpikeApp, &mut Context<SpikeApp>),
+    cx: &mut Context<SpikeApp>,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .occlude()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| close(this, cx)),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                close(this, cx);
+                // What is behind can only be clicked once a frame without the
+                // menu is drawn, which happens between these two.
+                let event = event.clone();
+                window.on_next_frame(move |window, _| {
+                    window.on_next_frame(move |window, cx| {
+                        window.dispatch_event(PlatformInput::MouseDown(event), cx);
+                    });
+                });
+            }),
+        )
+}
+
 pub(crate) fn popup(
     at: Point<Pixels>,
     height: f32,
@@ -1925,17 +1959,7 @@ pub(crate) fn popup(
 ) -> AnyElement {
     let max_left = (viewport.width.as_f32() - PANEL_WIDTH - 8.0).max(8.0);
     let max_top = (viewport.height.as_f32() - height - 8.0).max(8.0);
-    div()
-        .id("customize-backdrop")
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .occlude()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, _, cx| this.close_layer(cx)),
-        )
+    backdrop("customize-backdrop", SpikeApp::close_layer, cx)
         .child(
             content
                 .absolute()
