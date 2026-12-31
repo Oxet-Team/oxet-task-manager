@@ -337,6 +337,7 @@ impl SpikeApp {
         self.rebuild_rows();
         if let Some(index) = self.rows.iter().position(|row| row.is(key)) {
             self.select_row(index, cx);
+            self.followed = Some(key);
             // The list keeps sorting itself, so leave room above and below.
             self.list_scroll
                 .scroll_to_item(index, ScrollStrategy::Center);

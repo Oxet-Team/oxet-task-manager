@@ -1181,6 +1181,9 @@ struct SpikeApp {
     paused: bool,
     focus: FocusHandle,
     list_scroll: UniformListScrollHandle,
+    /// The process someone just went to. The lists sort themselves again with
+    /// every update, so it stays in sight until the person does something.
+    followed: Option<ProcessKey>,
     details_scroll: UniformListScrollHandle,
     services_scroll: UniformListScrollHandle,
     process_h_scroll: ScrollHandle,
@@ -1474,6 +1477,7 @@ impl SpikeApp {
             paused: false,
             focus: cx.focus_handle(),
             list_scroll: UniformListScrollHandle::new(),
+            followed: None,
             details_scroll: UniformListScrollHandle::new(),
             services_scroll: UniformListScrollHandle::new(),
             process_h_scroll: ScrollHandle::new(),
@@ -1603,6 +1607,7 @@ impl SpikeApp {
         if self.view != view {
             self.view = view;
             self.menu = None;
+            self.followed = None;
             self.modal = ModalState::None;
             self.query_focused = false;
             self.found_setting = None;
@@ -1666,6 +1671,7 @@ impl SpikeApp {
         self.details_query.clear();
         self.set_view(View::Details, window, cx);
         self.details_selected = Some(key);
+        self.followed = Some(key);
         let rows = self.filtered_details();
         if let Some(index) = rows.iter().position(|process| process.key == key) {
             self.details_scroll
@@ -1819,6 +1825,38 @@ impl SpikeApp {
         self.snapshot = Some(snapshot);
         self.rebuild_rows();
         self.describe_devices();
+        self.keep_in_sight();
+    }
+
+    /// Scroll to the process someone just went to if it moved away.
+    fn keep_in_sight(&mut self) {
+        let Some(key) = self.followed else {
+            return;
+        };
+        let (selected, index, scroll) = match self.view {
+            View::Processes => (
+                self.selected,
+                self.rows
+                    .iter()
+                    .position(|row| row.process_key() == Some(key)),
+                &self.list_scroll,
+            ),
+            View::Details => (
+                self.details_selected,
+                self.filtered_details()
+                    .iter()
+                    .position(|process| process.key == key),
+                &self.details_scroll,
+            ),
+            _ => return,
+        };
+        match index {
+            // Nothing moves as long as the row can be seen.
+            Some(index) if selected == Some(key) => {
+                scroll.scroll_to_item(index, ScrollStrategy::Center);
+            }
+            _ => self.followed = None,
+        }
     }
 
     fn tree_targets_for(&self, data: &FlatProcess) -> Vec<ProcessTarget> {
@@ -2866,7 +2904,9 @@ impl Render for SpikeApp {
             }))
             .capture_any_mouse_up(cx.listener(|this, _, _, cx| {
                 this.finish_resize(cx);
-            }));
+            }))
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.followed = None))
+            .on_scroll(cx.listener(|this, _, _, _| this.followed = None));
         let page = div()
             .flex()
             .flex_col()
