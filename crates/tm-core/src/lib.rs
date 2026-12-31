@@ -54,7 +54,7 @@ pub use parts::{
     Area, BuiltIn, CATALOG_REVISION, COMMAND_AREAS, DataNeeds, DeviceKind, Page, PartSpec, catalog,
     forget_own_part, own_command_id, own_part_id, own_parts, part, set_own_part,
 };
-pub use priority::Priority;
+pub use priority::{PermanentPriorities, Priority};
 pub use query::{ProcessSort, ProcessSortColumn, SortDirection, filter_processes, sort_processes};
 pub use section::{GroupBy, Section, sections};
 pub use tracker::RateTracker;

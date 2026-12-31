@@ -34,6 +34,7 @@ pub fn integration_status() -> IntegrationStatus {
         elevated,
         everything_elevated: elevated && crate::own_command::everything_is_elevated(),
         task_manager: task_manager_status(),
+        priorities: crate::priority_helper::status(),
     }
 }
 

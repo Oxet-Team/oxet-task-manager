@@ -12,7 +12,7 @@ pub(crate) const FOUND_BG: u32 = 0x31363d;
 
 /// Titles of sections and rows, in the order of the page, with other words to
 /// find them by.
-pub(crate) const SETTINGS: [(&str, &str); 26] = [
+pub(crate) const SETTINGS: [(&str, &str); 28] = [
     ("Theme", "appearance dark light system color mode"),
     ("Scroll bars", "appearance automatic wide hidden"),
     (
@@ -36,6 +36,11 @@ pub(crate) const SETTINGS: [(&str, &str); 26] = [
     ("Keyboard shortcuts", "keys keybinds hotkeys"),
     ("Files and AI tools", "json skill"),
     ("Load changes made outside Oxet", "files json ai tools"),
+    (
+        "Permanent priorities",
+        "keep always start realtime high low",
+    ),
+    ("Priority helper", "permanent realtime keep"),
     ("Network use per app", "helper sent received integration"),
     (RUN_AS_ADMIN, "admin elevated restart integration"),
     (
@@ -101,6 +106,7 @@ mod tests {
             include_str!("layout_switcher.rs"),
             include_str!("network_switch.rs"),
             include_str!("outside.rs"),
+            include_str!("priority.rs"),
             include_str!("share.rs"),
             include_str!("skill.rs"),
         ];
@@ -123,6 +129,8 @@ mod tests {
             "Behavior",
             "Change a shortcut",
             "Changes from outside",
+            // Only there after the PC was cut off.
+            "Realtime is paused",
         ];
         for shown in on_page {
             let known = SETTINGS.iter().any(|(title, _)| *title == shown);

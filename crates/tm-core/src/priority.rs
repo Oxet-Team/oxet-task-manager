@@ -1,5 +1,7 @@
 //! How much processor time Windows gives a process compared to others.
 
+use std::collections::BTreeMap;
+
 /// Lowest first, so that sorting goes from low to high.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Priority {
@@ -53,9 +55,37 @@ impl Priority {
     }
 }
 
+/// Priorities that programs get at every start.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PermanentPriorities {
+    /// The helper that keeps them is set up.
+    pub ready: bool,
+    /// By the name of the program file, in lower case.
+    pub choices: BTreeMap<String, Priority>,
+    /// The PC was cut off while a program ran as Realtime because of a choice,
+    /// so these choices wait until someone turns them on again.
+    pub paused: bool,
+}
+
+impl PermanentPriorities {
+    pub fn of(&self, name: &str) -> Option<Priority> {
+        self.choices.get(&name.to_lowercase()).copied()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kept_priority_is_found_in_any_spelling() {
+        let kept = PermanentPriorities {
+            choices: BTreeMap::from([("game.exe".into(), Priority::High)]),
+            ..Default::default()
+        };
+        assert_eq!(kept.of("Game.EXE"), Some(Priority::High));
+        assert_eq!(kept.of("other.exe"), None);
+    }
 
     #[test]
     fn every_class_leads_back_to_its_priority() {

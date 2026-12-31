@@ -150,6 +150,7 @@ impl SpikeApp {
 
     fn show_submenu(&mut self, id: Option<&'static str>, cx: &mut Context<Self>) {
         self.menu_wait = None;
+        let permanent = self.permanent();
         let Some(menu) = &mut self.menu else {
             return;
         };
@@ -161,6 +162,7 @@ impl SpikeApp {
                 &menu.process,
                 menu.targets.clone(),
                 Point::default(),
+                &permanent,
             ))),
             Some("group_by") => Some(Submenu::GroupBy(None)),
             _ => None,
@@ -258,8 +260,8 @@ impl SpikeApp {
             }
             (Some(Submenu::Priority(choices)), "down" | "up") => choices.step(down),
             (Some(Submenu::Priority(choices)), "enter") => {
-                if let Some((targets, priority)) = choices.choice() {
-                    self.set_priority(targets, priority, cx);
+                if let Some(picked) = choices.choice() {
+                    self.pick_priority(picked, cx);
                 }
             }
             (Some(Submenu::GroupBy(row)), "down" | "up") => {

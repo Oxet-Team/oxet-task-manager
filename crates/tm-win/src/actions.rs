@@ -30,6 +30,24 @@ pub fn execute(command: AppCommand) -> ActionResult {
             set_efficiency_mode(&targets, enabled)
         }
         AppCommand::SetPriority { targets, priority } => set_priority(&targets, priority),
+        AppCommand::KeepPriority { targets, priority } => {
+            crate::priority_helper::keep(&targets, priority)
+        }
+        AppCommand::ForgetPriorities { names } => crate::priority_helper::forget(&names),
+        AppCommand::ResumeRealtime => crate::priority_helper::resume(),
+        AppCommand::SetUpPriorityHelper { then } => {
+            let done = set_up_priority_helper();
+            match then {
+                Some(next) if done.ok => execute(*next),
+                _ => done,
+            }
+        }
+        AppCommand::RemovePriorityHelper => run_setup(
+            tm_priority::setup::HELPER_EXE,
+            "--uninstall",
+            "The priority helper and its permanent priorities were removed.",
+            "Could not remove the priority helper",
+        ),
         AppCommand::OpenFileLocation { display_name, path } => {
             open_file_location(&display_name, &path)
         }
@@ -329,16 +347,6 @@ fn open_services() -> ActionResult {
 
 /// Set up or remove the network service, with one administrator prompt.
 fn network_helper(install: bool) -> ActionResult {
-    let helper = std::env::current_exe()
-        .ok()
-        .map(|exe| exe.with_file_name(tm_net::setup::HELPER_EXE))
-        .filter(|helper| helper.is_file());
-    let Some(helper) = helper else {
-        return ActionResult::error(format!(
-            "{} is missing from Oxet's folder. Install Oxet again to get it back.",
-            tm_net::setup::HELPER_EXE
-        ));
-    };
     let (argument, done, failed) = if install {
         (
             "--install",
@@ -352,7 +360,36 @@ fn network_helper(install: bool) -> ActionResult {
             "Could not remove the network helper",
         )
     };
-    match run_as_administrator(&helper, argument) {
+    run_setup(tm_net::setup::HELPER_EXE, argument, done, failed)
+}
+
+/// Set up the service that keeps priorities, for this account.
+fn set_up_priority_helper() -> ActionResult {
+    match tm_service::account::own() {
+        Ok(account) => run_setup(
+            tm_priority::setup::HELPER_EXE,
+            &format!("--install {account}"),
+            "The priority helper is on. You won't be asked again.",
+            "Could not set up the priority helper",
+        ),
+        Err(error) => ActionResult::error(format!(
+            "Could not tell which account this is (Windows error {error})."
+        )),
+    }
+}
+
+/// Run a helper beside Oxet as administrator and say how it went.
+fn run_setup(helper: &str, argument: &str, done: &str, failed: &str) -> ActionResult {
+    let path = std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name(helper))
+        .filter(|path| path.is_file());
+    let Some(path) = path else {
+        return ActionResult::error(format!(
+            "{helper} is missing from Oxet's folder. Install Oxet again to get it back."
+        ));
+    };
+    match run_as_administrator(&path, argument) {
         Ok(0) => ActionResult::success(done),
         Ok(code) => ActionResult::error(format!("{failed} (Windows error {code}).")),
         Err(result) => result,
@@ -582,7 +619,7 @@ fn set_target_efficiency(target: &ProcessTarget, enabled: bool) -> Result<(), St
     })
 }
 
-fn set_priority(targets: &[ProcessTarget], priority: Priority) -> ActionResult {
+pub(crate) fn set_priority(targets: &[ProcessTarget], priority: Priority) -> ActionResult {
     let Some(first) = targets.first() else {
         return ActionResult::error("No process is selected.");
     };
@@ -616,6 +653,13 @@ fn set_target_priority(target: &ProcessTarget, priority: Priority) -> Result<(),
         "change the priority of",
     )?;
     validate_identity(handle.0, target)?;
+    // The helper may use Realtime, a normal app may not.
+    if priority == Priority::Realtime
+        && !process_is_elevated()
+        && tm_priority::setup::is_installed()
+    {
+        return crate::priority_helper::realtime(target);
+    }
 
     let before = query_priority(handle.0);
     let set = |priority: Priority| {

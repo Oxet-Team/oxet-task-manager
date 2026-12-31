@@ -16,6 +16,7 @@ path = "src/main.rs"
 embed-resource = "2"
 
 [target.'cfg(windows)'.dependencies]
+tm-service.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",

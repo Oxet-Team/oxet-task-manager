@@ -4685,6 +4685,24 @@ name = "tm-net"
 version = "0.3.9"
 dependencies = [
  "embed-resource 2.5.2",
+ "tm-service",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "tm-priority"
+version = "0.3.9"
+dependencies = [
+ "embed-resource 2.5.2",
+ "tm-core",
+ "tm-service",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "tm-service"
+version = "0.3.9"
+dependencies = [
  "windows 0.62.2",
 ]
 
@@ -4711,6 +4729,8 @@ dependencies = [
  "thiserror",
  "tm-core",
  "tm-net",
+ "tm-priority",
+ "tm-service",
  "windows 0.62.2",
 ]
 

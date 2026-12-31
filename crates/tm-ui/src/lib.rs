@@ -84,7 +84,7 @@ use own_commands::{
     ReadyCommand, command_labels_width, commands_settings, delete_dialog, run_dialog,
 };
 use performance_page::{DeviceMenu, device_menu, performance_view};
-use priority::{PriorityMenu, priority_menu, realtime_dialog};
+use priority::{PriorityChange, PriorityMenu, priority_dialog, priority_menu, priority_settings};
 use process_groups::{GroupMenu, group_menu, render_heading};
 use process_menu::{Submenu, process_menu};
 use process_parts::{render_toolbar, shown_tab, view_after_layout_change};
@@ -1144,8 +1144,8 @@ enum ModalState {
     },
     /// Layouts from before an AI tool changed them.
     RestoreLayouts(Vec<Layout>),
-    /// The warning before these get the highest priority.
-    Realtime(Vec<ProcessTarget>),
+    /// A priority that needs a warning or the priority helper.
+    Priority(PriorityChange),
 }
 
 struct SpikeApp {
@@ -2455,11 +2455,11 @@ impl SpikeApp {
                 cx.notify();
                 return;
             }
-            ModalState::Realtime(targets) => {
+            ModalState::Priority(change) => {
                 if key == "escape" {
                     self.modal = ModalState::None;
                 } else if key == "enter" {
-                    self.confirm_realtime(targets, cx);
+                    self.confirm_priority(&change, cx);
                 }
                 cx.notify();
                 return;
@@ -3055,8 +3055,8 @@ impl Render for SpikeApp {
                 let card = restore_dialog(&layouts, cx);
                 root = root.children(modal_layer(card, true, cx));
             }
-            ModalState::Realtime(targets) => {
-                let card = realtime_dialog(self, &targets, cx);
+            ModalState::Priority(change) => {
+                let card = priority_dialog(self, &change, cx);
                 root = root.children(modal_layer(card, true, cx));
             }
             ModalState::DeleteCommand { id, name } => {
@@ -3982,7 +3982,7 @@ fn format_cpu_time(ticks_100ns: u64) -> String {
 }
 
 fn flat_action_button(
-    id: &'static str,
+    id: impl Into<gpui::ElementId>,
     label: &str,
     enabled: bool,
     handler: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
@@ -4272,6 +4272,10 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
         ))
         .child(settings_section("Files and AI tools", outside_settings(app, cx)))
         .child(settings_section(
+            "Permanent priorities",
+            priority_settings(app, cx),
+        ))
+        .child(settings_section(
             "Integration",
             network_settings(app, cx)
                 .into_iter()
@@ -4297,7 +4301,7 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
                 ),
                 settings_row(
                     "Resource target",
-                    "Private working set stays under 50 MB at idle. Nothing keeps running after exit; the network helper, if on, stops within 10 seconds.",
+                    "Private working set stays under 50 MB at idle. Nothing keeps running after exit; the helpers, if on, stop within 10 seconds, except while a program is set to Realtime permanently.",
                     div()
                         .text_xs()
                         .text_color(rgb(MUTED))

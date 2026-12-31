@@ -11,6 +11,8 @@ authors.workspace = true
 thiserror.workspace = true
 tm-core.workspace = true
 tm-net.workspace = true
+tm-priority.workspace = true
+tm-service.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dxgi",
