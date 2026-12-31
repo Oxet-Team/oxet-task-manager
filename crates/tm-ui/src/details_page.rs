@@ -53,7 +53,9 @@ pub(crate) fn details_value(
         DetailsColumn::Commit => format_bytes(details.commit_bytes),
         DetailsColumn::PagedPool => format_bytes(details.paged_pool_bytes),
         DetailsColumn::NonpagedPool => format_bytes(details.nonpaged_pool_bytes),
-        DetailsColumn::Priority => or_dash(&details.priority),
+        DetailsColumn::Priority => details
+            .priority
+            .map_or_else(|| "-".to_string(), |priority| priority.label().to_string()),
         DetailsColumn::CpuTime => format_cpu_time(details.cpu_time_100ns),
         DetailsColumn::Threads => details.thread_count.to_string(),
         DetailsColumn::Handles => details.handle_count.to_string(),

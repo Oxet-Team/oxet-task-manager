@@ -95,7 +95,7 @@ pub(crate) enum MenuRow {
 fn menu_group(id: &str) -> u8 {
     match id {
         "expand" => 0,
-        "end" | "end_tree" | "efficiency" => 1,
+        "end" | "end_tree" | "efficiency" | "priority" => 1,
         id if own_command_id(id).is_some() => 3,
         "group_by" => 4,
         _ => 2,
@@ -279,6 +279,13 @@ pub(crate) fn render_menu(
     element.child(customize_row(app, cx)).into_any_element()
 }
 
+/// An item that opens another menu.
+fn submenu_row(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    popup_row(id)
+        .child(label)
+        .child(div().text_color(rgb(DIM)).child("›"))
+}
+
 fn menu_part(id: &'static str, menu: &MenuState, cx: &mut Context<SpikeApp>) -> AnyElement {
     match id {
         "expand" => {
@@ -367,6 +374,32 @@ fn menu_part(id: &'static str, menu: &MenuState, cx: &mut Context<SpikeApp>) -> 
             )
             .into_any_element()
         }
+        "priority" => {
+            let at = gpui::point(menu.x, menu.y);
+            let process = menu.process.clone();
+            let targets = menu.targets.clone();
+            submenu_row("tm-menu-priority", "Priority")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.open_priority_menu(&process, targets.clone(), at, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .into_any_element()
+        }
+        "select_parent" if !menu.has_parent => {
+            menu_item_disabled("tm-menu-parent", "Select parent").into_any_element()
+        }
+        "select_parent" => {
+            let process = menu.process.clone();
+            menu_item(
+                "tm-menu-parent",
+                "Select parent",
+                cx.listener(move |this, _, window, cx| this.select_parent(&process, window, cx)),
+            )
+            .into_any_element()
+        }
         "open_location" => {
             let Some(path) = menu.path.clone() else {
                 return menu_item_disabled("spike-menu-open", "Open file location")
@@ -390,7 +423,7 @@ fn menu_part(id: &'static str, menu: &MenuState, cx: &mut Context<SpikeApp>) -> 
         }
         "group_by" => {
             let at = gpui::point(menu.x, menu.y);
-            popup_row("tm-menu-group-by")
+            submenu_row("tm-menu-group-by", "Group by")
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _, _, cx| {
@@ -398,8 +431,6 @@ fn menu_part(id: &'static str, menu: &MenuState, cx: &mut Context<SpikeApp>) -> 
                         cx.stop_propagation();
                     }),
                 )
-                .child("Group by")
-                .child(div().text_color(rgb(DIM)).child("›"))
                 .into_any_element()
         }
         "copy_details" => {
@@ -495,9 +526,11 @@ mod tests {
                 "end",
                 "end_tree",
                 "efficiency",
+                "priority",
                 "|",
                 "details",
                 "open_in_details",
+                "select_parent",
                 "open_location",
                 "copy_details",
                 "|",

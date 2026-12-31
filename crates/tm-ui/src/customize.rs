@@ -613,6 +613,7 @@ impl SpikeApp {
         self.bar_menu = None;
         self.device_menu = None;
         self.group_menu = None;
+        self.priority_menu = None;
         self.switcher_menu = None;
     }
 
@@ -987,6 +988,7 @@ impl SpikeApp {
         self.bar_menu = None;
         self.device_menu = None;
         self.group_menu = None;
+        self.priority_menu = None;
         if had_menu {
             return;
         }
@@ -1004,6 +1006,7 @@ impl SpikeApp {
             || self.bar_menu.is_some()
             || self.device_menu.is_some()
             || self.group_menu.is_some()
+            || self.priority_menu.is_some()
     }
 
     /// Every key press while customizing. Nothing here reaches the normal

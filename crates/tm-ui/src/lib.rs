@@ -18,6 +18,7 @@ mod network_switch;
 mod outside;
 mod own_commands;
 mod performance_page;
+mod priority;
 mod process_groups;
 mod process_parts;
 mod process_table;
@@ -82,8 +83,9 @@ use own_commands::{
     ReadyCommand, command_labels_width, commands_settings, delete_dialog, run_dialog,
 };
 use performance_page::{DeviceMenu, device_menu, performance_view};
+use priority::{PriorityMenu, priority_menu, realtime_dialog};
 use process_groups::{GroupMenu, group_menu, render_heading};
-use process_parts::{render_menu, render_toolbar, view_after_layout_change};
+use process_parts::{render_menu, render_toolbar, shown_tab, view_after_layout_change};
 use process_table::{
     CellContext, ResizeDrag, column_widths, lead_column, render_cell, render_header,
 };
@@ -106,7 +108,8 @@ use tm_core::{
     NetworkDeviceSnapshot, Page, ProcessKey, ProcessSnapshot, ProcessTarget, SavedSort,
     ServiceAction, ServiceSnapshot, Shortcuts, Side, Snapshot, SystemSnapshot, TabBar,
     TaskManagerIntegration, end_task_prompt, format_bytes, format_disk_rate, format_gpu_percent,
-    format_network_rate, format_percent, format_percent_header, own_command_id, process_tree,
+    format_network_rate, format_percent, format_percent_header, own_command_id, parent_of,
+    process_tree,
 };
 use toolbar::icons_only;
 
@@ -1094,6 +1097,8 @@ struct MenuState {
     process: ProcessSnapshot,
     display_name: String,
     path: Option<String>,
+    /// What started it is still running.
+    has_parent: bool,
     efficiency_enabled: bool,
     details: String,
 }
@@ -1137,6 +1142,8 @@ enum ModalState {
     },
     /// Layouts from before an AI tool changed them.
     RestoreLayouts(Vec<Layout>),
+    /// The warning before these get the highest priority.
+    Realtime(Vec<ProcessTarget>),
 }
 
 struct SpikeApp {
@@ -1151,6 +1158,7 @@ struct SpikeApp {
     /// A heading instead of a process.
     selected_heading: Option<String>,
     group_menu: Option<GroupMenu>,
+    priority_menu: Option<PriorityMenu>,
     commands: CommandGate,
     menu: Option<MenuState>,
     modal: ModalState,
@@ -1445,6 +1453,7 @@ impl SpikeApp {
             selected: None,
             selected_heading: None,
             group_menu: None,
+            priority_menu: None,
             commands: CommandGate::new(commands),
             menu: None,
             modal: ModalState::None,
@@ -1620,6 +1629,36 @@ impl SpikeApp {
             reveal,
             scroll: self.part_scrolls.settings.clone(),
         });
+    }
+
+    /// Go to the process that started this one, on the same page if possible.
+    fn select_parent(
+        &mut self,
+        process: &ProcessSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.menu = None;
+        match parent_of(&self.processes, process).map(|parent| parent.key) {
+            None => {
+                let text = format!(
+                    "The process that started {} is not running anymore.",
+                    process.display_name()
+                );
+                self.show_notice(false, &text, cx);
+            }
+            Some(parent) if self.view == View::Details => self.show_in_details(parent, window, cx),
+            Some(parent) => self.show_process(parent, window, cx),
+        }
+    }
+
+    /// Go to a process in Processes, or in Details if that is hidden.
+    fn show_process(&mut self, key: ProcessKey, window: &mut Window, cx: &mut Context<Self>) {
+        if shown_tab(Page::Processes, &self.layouts.active().content).is_some() {
+            self.show_in_processes(key, window, cx);
+        } else {
+            self.show_in_details(key, window, cx);
+        }
     }
 
     /// Open Details with a process selected.
@@ -1925,6 +1964,7 @@ impl SpikeApp {
             process: data.process.clone(),
             display_name: data.process.display_name().to_string(),
             path: data.process.executable_path.clone(),
+            has_parent: parent_of(&self.processes, &data.process).is_some(),
             efficiency_enabled: !data.targets.iter().all(|t| t.efficiency_mode),
             details,
         });
@@ -2045,9 +2085,7 @@ impl SpikeApp {
                     .details
                     .nonpaged_pool_bytes
                     .cmp(&b.details.nonpaged_pool_bytes),
-                DetailsColumn::Priority => {
-                    compare_option_text(&a.details.priority, &b.details.priority)
-                }
+                DetailsColumn::Priority => a.details.priority.cmp(&b.details.priority),
                 DetailsColumn::CpuTime => a.details.cpu_time_100ns.cmp(&b.details.cpu_time_100ns),
                 DetailsColumn::Threads => a.details.thread_count.cmp(&b.details.thread_count),
                 DetailsColumn::Handles => a.details.handle_count.cmp(&b.details.handle_count),
@@ -2210,6 +2248,7 @@ impl SpikeApp {
             details: process_details(&process, self.collected()),
             display_name: process.display_name().to_string(),
             path: process.executable_path.clone(),
+            has_parent: parent_of(&self.processes, &process).is_some(),
             efficiency_enabled: !process.efficiency_mode,
             process,
         });
@@ -2373,6 +2412,15 @@ impl SpikeApp {
                 cx.notify();
                 return;
             }
+            ModalState::Realtime(targets) => {
+                if key == "escape" {
+                    self.modal = ModalState::None;
+                } else if key == "enter" {
+                    self.confirm_realtime(targets, cx);
+                }
+                cx.notify();
+                return;
+            }
             ModalState::DeleteCommand { id, name } => {
                 if key == "escape" {
                     self.modal = ModalState::None;
@@ -2408,6 +2456,10 @@ impl SpikeApp {
         }
         if self.group_menu.is_some() {
             self.handle_group_menu_key(key, cx);
+            return;
+        }
+        if self.priority_menu.is_some() {
+            self.handle_priority_menu_key(key, cx);
             return;
         }
         if self.part_menu.is_some() || self.bar_menu.is_some() || self.device_menu.is_some() {
@@ -2951,6 +3003,7 @@ impl Render for SpikeApp {
             .children(bar_menu(self, viewport, cx))
             .children(device_menu(self, viewport, cx))
             .children(group_menu(self, viewport, cx))
+            .children(priority_menu(self, viewport, cx))
             .children(customize_popups(self, viewport, cx));
 
         match modal_state {
@@ -2974,6 +3027,10 @@ impl Render for SpikeApp {
             }
             ModalState::RestoreLayouts(layouts) => {
                 let card = restore_dialog(&layouts, cx);
+                root = root.children(modal_layer(card, true, cx));
+            }
+            ModalState::Realtime(targets) => {
+                let card = realtime_dialog(self, &targets, cx);
                 root = root.children(modal_layer(card, true, cx));
             }
             ModalState::DeleteCommand { id, name } => {
@@ -4480,7 +4537,14 @@ fn process_details(process: &ProcessSnapshot, collected: DataNeeds) -> String {
         ("Status", status.to_string()),
         ("User", detail(or_dash(&details.user_name))),
         ("Architecture", detail(or_dash(&details.architecture))),
-        ("Priority", detail(or_dash(&details.priority))),
+        (
+            "Priority",
+            detail(or_dash(
+                &details
+                    .priority
+                    .map(|priority| priority.label().to_string()),
+            )),
+        ),
         ("CPU", format!("{}%", format_percent(process.cpu_percent))),
         ("CPU time", format_cpu_time(details.cpu_time_100ns)),
         (

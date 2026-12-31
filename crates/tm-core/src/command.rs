@@ -2,6 +2,7 @@
 
 use crate::model::ProcessKey;
 use crate::own_command::Prepared;
+use crate::priority::Priority;
 
 /// A process targeted by an action. The UI only knows snapshots; the native
 /// worker revalidates the key before acting.
@@ -28,6 +29,10 @@ pub enum AppCommand {
     SetEfficiencyMode {
         targets: Vec<ProcessTarget>,
         enabled: bool,
+    },
+    SetPriority {
+        targets: Vec<ProcessTarget>,
+        priority: Priority,
     },
     OpenFileLocation {
         display_name: String,

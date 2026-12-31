@@ -1145,7 +1145,7 @@ mod tests {
             ids(BuiltIn::Simple, Area::Tabs),
             ["processes", "performance"]
         );
-        assert_eq!(ids(BuiltIn::Simple, Area::Menu).len(), 9);
+        assert_eq!(ids(BuiltIn::Simple, Area::Menu).len(), 11);
     }
 
     #[test]

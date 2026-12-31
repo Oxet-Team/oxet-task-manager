@@ -9,8 +9,8 @@ use gpui::{
     px,
 };
 use tm_core::{
-    AppCommand, Approval, GroupBy, KeyAction, Page, ProcessKey, ProcessSnapshot, ProcessTarget,
-    ServiceAction, match_rank,
+    AppCommand, Approval, GroupBy, KeyAction, Page, Priority, ProcessKey, ProcessSnapshot,
+    ProcessTarget, ServiceAction, match_rank, parent_of,
 };
 
 use crate::keyboard::{ActionTarget, pressed, tab_of};
@@ -39,7 +39,7 @@ const PAGE: usize = 8;
 enum Does {
     Key(KeyAction),
     ShowDetails,
-    OpenInDetails,
+    Priority(Priority),
     Service(ServiceAction),
     OpenServices,
     Group(GroupBy),
@@ -73,6 +73,9 @@ impl Act {
                 "turn on efficiency mode",
                 "turn off efficiency mode",
             ],
+            Self::Key(KeyAction::Priority) => &["priority", "set priority", "change priority"],
+            Self::Key(KeyAction::OpenInDetails) => &["open in details", "show in details"],
+            Self::Key(KeyAction::SelectParent) => &["select parent", "go to parent"],
             Self::Key(KeyAction::OpenLocation) => &["open file location", "file location"],
             Self::Key(KeyAction::CopyDetails) => &["copy details", "copy"],
             Self::Key(_) => &[],
@@ -105,7 +108,10 @@ impl Act {
         } else {
             format!("{name} · {} · PID {}", process.name, key.pid)
         };
-        let all = matches!(self, Self::Key(KeyAction::EndTask | KeyAction::Efficiency));
+        let all = matches!(
+            self,
+            Self::Key(KeyAction::EndTask | KeyAction::Efficiency | KeyAction::Priority)
+        );
         if all && targets.len() > 1 {
             about += &format!(" · {} processes", targets.len());
         }
@@ -391,8 +397,9 @@ impl SpikeApp {
         if let Some((process, _, _)) = self.shortcut_target() {
             let about = process.display_name().to_string();
             entries.push(Entry::new(Kind::Action, "Show details", Does::ShowDetails).about(&about));
-            if self.view != View::Details && shown_tab(Page::Details, content).is_some() {
-                let entry = Entry::new(Kind::Action, "Open in Details", Does::OpenInDetails);
+            for priority in Priority::ALL {
+                let name = format!("Priority: {}", priority.label());
+                let entry = Entry::new(Kind::Action, &name, Does::Priority(priority));
                 entries.push(entry.about(&about));
             }
         }
@@ -468,6 +475,14 @@ impl SpikeApp {
             _ if !needs_process(action) => entry(action.label()),
             _ => {
                 let (process, targets, _) = self.shortcut_target()?;
+                let works = match action {
+                    KeyAction::OpenInDetails => page != Some(Page::Details) && self.has_details(),
+                    KeyAction::SelectParent => parent_of(&self.processes, &process).is_some(),
+                    _ => true,
+                };
+                if !works {
+                    return None;
+                }
                 let entry = entry(name_for(action, &process, &targets)?);
                 let also = match action {
                     KeyAction::EndTask => "kill close stop",
@@ -560,6 +575,10 @@ impl SpikeApp {
         }
     }
 
+    fn has_details(&self) -> bool {
+        shown_tab(Page::Details, &self.layouts.active().content).is_some()
+    }
+
     /// What can be done with a program whose name is typed too.
     fn center_acts(&self) -> Vec<Act> {
         let own =
@@ -570,7 +589,10 @@ impl SpikeApp {
             id: command.id.clone(),
             name: command.name.clone(),
         });
-        let actions = KeyAction::ALL.into_iter().filter(|key| needs_process(*key));
+        let details = self.has_details();
+        let actions = KeyAction::ALL
+            .into_iter()
+            .filter(|key| needs_process(*key) && (details || *key != KeyAction::OpenInDetails));
         actions.map(Act::Key).chain(own).collect()
     }
 
@@ -611,8 +633,8 @@ impl SpikeApp {
                 }
                 None => self.show_notice(false, gone, cx),
             },
-            Does::OpenInDetails => match self.shortcut_target() {
-                Some((process, _, _)) => self.show_in_details(process.key, window, cx),
+            Does::Priority(priority) => match self.shortcut_target() {
+                Some((_, targets, _)) => self.set_priority(targets, priority, cx),
                 None => self.show_notice(false, gone, cx),
             },
             Does::Service(action) => {
@@ -640,10 +662,8 @@ impl SpikeApp {
             Does::Process(key) => {
                 if !self.processes.iter().any(|process| process.key == key) {
                     self.show_notice(false, gone, cx);
-                } else if shown_tab(Page::Processes, &self.layouts.active().content).is_some() {
-                    self.show_in_processes(key, window, cx);
                 } else {
-                    self.show_in_details(key, window, cx);
+                    self.show_process(key, window, cx);
                 }
             }
         }
@@ -669,6 +689,9 @@ fn needs_process(action: KeyAction) -> bool {
         KeyAction::EndTask
             | KeyAction::EndTree
             | KeyAction::Efficiency
+            | KeyAction::Priority
+            | KeyAction::OpenInDetails
+            | KeyAction::SelectParent
             | KeyAction::OpenLocation
             | KeyAction::CopyDetails
     )
@@ -935,6 +958,8 @@ mod tests {
             Act::Key(KeyAction::EndTask),
             Act::Key(KeyAction::EndTree),
             Act::Key(KeyAction::Efficiency),
+            Act::Key(KeyAction::Priority),
+            Act::Key(KeyAction::SelectParent),
             Act::Own {
                 id: "scan".to_string(),
                 name: "Scan it".to_string(),
@@ -971,6 +996,15 @@ mod tests {
             ["End process tree: steamwebhelper.exe · PID 10"]
         );
         assert_eq!(together("scan it host"), ["Scan it: Task Host · PID 30"]);
+        assert_eq!(
+            together("set priority steam")[0],
+            "Priority: Steam · PID 20 · 2 processes"
+        );
+        // It goes to the parent of one process, not of all of them.
+        assert_eq!(
+            together("select parent steam")[0],
+            "Select parent: Steam · PID 20"
+        );
         assert!(together("end nothing").is_empty());
         assert!(together("steam").is_empty());
         // "end" is not a word of its own here.

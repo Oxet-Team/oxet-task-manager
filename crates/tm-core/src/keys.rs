@@ -128,6 +128,9 @@ pub enum KeyAction {
     EndTask,
     EndTree,
     Efficiency,
+    Priority,
+    OpenInDetails,
+    SelectParent,
     OpenLocation,
     CopyDetails,
     PreviousDevice,
@@ -137,7 +140,7 @@ pub enum KeyAction {
 }
 
 impl KeyAction {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 22] = [
         Self::Processes,
         Self::Performance,
         Self::Details,
@@ -151,6 +154,9 @@ impl KeyAction {
         Self::EndTask,
         Self::EndTree,
         Self::Efficiency,
+        Self::Priority,
+        Self::OpenInDetails,
+        Self::SelectParent,
         Self::OpenLocation,
         Self::CopyDetails,
         Self::PreviousDevice,
@@ -175,6 +181,9 @@ impl KeyAction {
             Self::EndTask => "end_task",
             Self::EndTree => "end_tree",
             Self::Efficiency => "efficiency",
+            Self::Priority => "priority",
+            Self::OpenInDetails => "open_in_details",
+            Self::SelectParent => "select_parent",
             Self::OpenLocation => "open_location",
             Self::CopyDetails => "copy_details",
             Self::PreviousDevice => "previous_device",
@@ -203,6 +212,9 @@ impl KeyAction {
             Self::EndTask => "End task",
             Self::EndTree => "End process tree",
             Self::Efficiency => "Efficiency mode",
+            Self::Priority => "Priority",
+            Self::OpenInDetails => "Open in Details",
+            Self::SelectParent => "Select parent",
             Self::OpenLocation => "Open file location",
             Self::CopyDetails => "Copy details",
             Self::PreviousDevice => "Previous device",
@@ -228,9 +240,14 @@ impl KeyAction {
             Self::NextDevice => "]",
             Self::ViewAll => "v",
             Self::AllAdapters => "a",
-            Self::RunTask | Self::Pause | Self::EndTree | Self::Efficiency | Self::OpenLocation => {
-                return None;
-            }
+            Self::RunTask
+            | Self::Pause
+            | Self::EndTree
+            | Self::Efficiency
+            | Self::Priority
+            | Self::OpenInDetails
+            | Self::SelectParent
+            | Self::OpenLocation => return None,
         })
     }
 
@@ -255,6 +272,9 @@ impl KeyAction {
             Self::EndTask
             | Self::EndTree
             | Self::Efficiency
+            | Self::Priority
+            | Self::OpenInDetails
+            | Self::SelectParent
             | Self::OpenLocation
             | Self::CopyDetails => Some(&[Page::Processes, Page::Details]),
             Self::PreviousDevice | Self::NextDevice | Self::ViewAll | Self::AllAdapters => {

@@ -5,7 +5,7 @@ use std::slice;
 use std::time::{Duration, Instant};
 
 use tm_core::{
-    CpuTimes, DataNeeds, IntegrationStatus, ProcessDetails, ProcessKey, ProcessReading,
+    CpuTimes, DataNeeds, IntegrationStatus, Priority, ProcessDetails, ProcessKey, ProcessReading,
     SystemReading, clean_description,
 };
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
@@ -547,19 +547,9 @@ fn query_command_line(handle: HANDLE) -> Option<String> {
     None
 }
 
-fn query_priority(handle: HANDLE) -> Option<String> {
+pub(crate) fn query_priority(handle: HANDLE) -> Option<Priority> {
     // SAFETY: GetPriorityClass reads the priority of an open process handle.
-    let class = unsafe { GetPriorityClass(handle) };
-    let label = match class {
-        0x0000_0040 => "Idle",
-        0x0000_4000 => "Below normal",
-        0x0000_0020 => "Normal",
-        0x0000_8000 => "Above normal",
-        0x0000_0080 => "High",
-        0x0000_0100 => "Realtime",
-        _ => return None,
-    };
-    Some(label.to_string())
+    Priority::from_class(unsafe { GetPriorityClass(handle) })
 }
 
 fn query_app_user_model_id(handle: HANDLE) -> Option<String> {

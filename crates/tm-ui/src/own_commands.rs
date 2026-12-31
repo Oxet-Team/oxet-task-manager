@@ -199,7 +199,7 @@ pub(crate) fn command_labels_width(labels: impl Iterator<Item = &'static str>) -
         .sum()
 }
 
-fn dialog(id: &'static str, title: &str, text: &str) -> gpui::Stateful<gpui::Div> {
+pub(crate) fn dialog(id: &'static str, title: &str, text: &str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .occlude()
@@ -221,7 +221,7 @@ fn dialog(id: &'static str, title: &str, text: &str) -> gpui::Stateful<gpui::Div
         .child(div().text_color(rgb(MUTED)).child(text.to_string()))
 }
 
-fn close_button(cx: &mut Context<SpikeApp>) -> impl IntoElement {
+pub(crate) fn close_button(cx: &mut Context<SpikeApp>) -> impl IntoElement {
     menu_button(
         "command-dialog-cancel",
         "Cancel",

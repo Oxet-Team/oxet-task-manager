@@ -246,7 +246,7 @@ pub struct PartSpec {
 }
 
 /// Increase this when adding parts, and use the new value as their `since`.
-pub const CATALOG_REVISION: u32 = 3;
+pub const CATALOG_REVISION: u32 = 4;
 
 const FULL: &[BuiltIn] = &[BuiltIn::Full];
 const FULL_GAMING: &[BuiltIn] = &[BuiltIn::Full, BuiltIn::Gaming];
@@ -510,6 +510,15 @@ static CATALOG: &[PartSpec] = &[
         DataNeeds::NONE,
     ),
     spec(
+        4,
+        Area::Menu,
+        "priority",
+        "Priority",
+        "Gives the process more or less processor time than others.",
+        EVERY,
+        DataNeeds::NONE,
+    ),
+    spec(
         1,
         Area::Menu,
         "details",
@@ -524,6 +533,15 @@ static CATALOG: &[PartSpec] = &[
         "open_in_details",
         "Open in Details",
         "Goes to the process in Details.",
+        EVERY,
+        DataNeeds::NONE,
+    ),
+    spec(
+        4,
+        Area::Menu,
+        "select_parent",
+        "Select parent",
+        "Goes to the process that started it.",
         EVERY,
         DataNeeds::NONE,
     ),
@@ -789,6 +807,15 @@ static CATALOG: &[PartSpec] = &[
         DataNeeds::NONE,
     ),
     spec(
+        4,
+        Area::DetailsMenu,
+        "priority",
+        "Priority",
+        "Gives the process more or less processor time than others.",
+        EVERY,
+        DataNeeds::NONE,
+    ),
+    spec(
         2,
         Area::DetailsMenu,
         "details",
@@ -803,6 +830,15 @@ static CATALOG: &[PartSpec] = &[
         "open_in_details",
         "Open in Details",
         "Clears the search and keeps the process selected.",
+        EVERY,
+        DataNeeds::NONE,
+    ),
+    spec(
+        4,
+        Area::DetailsMenu,
+        "select_parent",
+        "Select parent",
+        "Goes to the process that started it.",
         EVERY,
         DataNeeds::NONE,
     ),

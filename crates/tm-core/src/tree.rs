@@ -15,10 +15,24 @@ const KERNEL_PIDS: [u32; 2] = [0, 4];
 /// because ending an unrelated program is worse than leaving one out. So does
 /// the kernel as a parent, because ending its tree would end Windows.
 pub fn is_child_of(child: &ProcessSnapshot, parent: &ProcessSnapshot) -> bool {
+    !KERNEL_PIDS.contains(&parent.key.pid) && was_started_by(child, parent)
+}
+
+/// The process that started this one, if it is still running. The kernel
+/// counts here, because looking at it harms nothing.
+pub fn parent_of<'a>(
+    processes: &'a [ProcessSnapshot],
+    child: &ProcessSnapshot,
+) -> Option<&'a ProcessSnapshot> {
+    processes
+        .iter()
+        .find(|process| was_started_by(child, process))
+}
+
+fn was_started_by(child: &ProcessSnapshot, parent: &ProcessSnapshot) -> bool {
     let (child_started, parent_started) = (child.key.start_time_100ns, parent.key.start_time_100ns);
     child.parent_pid == parent.key.pid
         && child.key.pid != parent.key.pid
-        && !KERNEL_PIDS.contains(&parent.key.pid)
         && child_started != 0
         && parent_started != 0
         && parent_started <= child_started
@@ -214,6 +228,27 @@ mod tests {
         assert_eq!(tree_pids(&known_parent, &[key(10, 500)]), [10]);
         let unknown_parent = [process(10, 0, 1), process(20, 600, 10)];
         assert_eq!(tree_pids(&unknown_parent, &[key(10, 0)]), [10]);
+    }
+
+    #[test]
+    fn a_parent_has_to_be_running_and_older() {
+        let processes = [
+            process(4, 1, 0),
+            process(10, 500, 4),
+            process(20, 600, 10),
+            process(30, 400, 10),
+            process(40, 700, 99),
+        ];
+        let parent =
+            |index: usize| parent_of(&processes, &processes[index]).map(|process| process.key.pid);
+        assert_eq!(parent(2), Some(10));
+        // Started before today's 10, so an earlier 10 started it.
+        assert_eq!(parent(3), None);
+        // Its parent has ended.
+        assert_eq!(parent(4), None);
+        // The kernel can be looked at, and nothing started it.
+        assert_eq!(parent(1), Some(4));
+        assert_eq!(parent(0), None);
     }
 
     #[test]

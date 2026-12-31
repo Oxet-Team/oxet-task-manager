@@ -14,6 +14,7 @@ mod model;
 mod outside;
 mod own_command;
 mod parts;
+mod priority;
 mod query;
 mod section;
 mod tracker;
@@ -53,7 +54,8 @@ pub use parts::{
     Area, BuiltIn, CATALOG_REVISION, COMMAND_AREAS, DataNeeds, DeviceKind, Page, PartSpec, catalog,
     forget_own_part, own_command_id, own_part_id, own_parts, part, set_own_part,
 };
+pub use priority::Priority;
 pub use query::{ProcessSort, ProcessSortColumn, SortDirection, filter_processes, sort_processes};
 pub use section::{GroupBy, Section, sections};
 pub use tracker::RateTracker;
-pub use tree::{TreeRow, is_child_of, process_tree, tree_rows};
+pub use tree::{TreeRow, is_child_of, parent_of, process_tree, tree_rows};
