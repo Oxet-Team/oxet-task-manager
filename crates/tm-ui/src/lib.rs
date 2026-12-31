@@ -38,6 +38,7 @@ mod tab_bar;
 mod text_field;
 mod theme;
 mod toolbar;
+mod updates;
 mod watch;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -114,6 +115,7 @@ use tm_core::{
     process_tree,
 };
 use toolbar::icons_only;
+use updates::{UpdateMode, UpdateState, update_message, update_settings};
 
 /// Developer builds have a name of their own, so they run next to an installed
 /// Oxet and never move its window.
@@ -902,6 +904,16 @@ struct UiPrefs {
     /// Network use per app, once someone switched it on or off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     network_use: Option<bool>,
+    /// Not in `settings.json`: only the person decides when Oxet uses the
+    /// internet.
+    #[serde(default = "default_updates")]
+    updates: String,
+    /// When GitHub was last asked for a new version, in seconds since 1970.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    update_checked: Option<u64>,
+    /// The version someone does not want to hear about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    update_skipped: Option<String>,
     /// Show changes others make to Oxet's files.
     #[serde(default)]
     load_outside: bool,
@@ -940,6 +952,10 @@ fn default_switcher() -> String {
 
 fn default_scroll_bars() -> String {
     ScrollBarMode::default().pref_value().to_string()
+}
+
+fn default_updates() -> String {
+    UpdateMode::default().pref_value().to_string()
 }
 
 fn default_theme() -> String {
@@ -984,6 +1000,9 @@ impl Default for UiPrefs {
             restore_last_page: true,
             refresh_ms: default_refresh_ms(),
             network_use: None,
+            updates: default_updates(),
+            update_checked: None,
+            update_skipped: None,
             load_outside: false,
             backup: None,
             details_sort_column: 0,
@@ -1257,6 +1276,7 @@ struct SpikeApp {
     bar_shape: BarShape,
     /// Layouts from before a quick hide, while its notice is showing.
     notice_undo: Option<QuickUndo>,
+    updates: UpdateState,
 }
 
 fn process_targets(processes: &[&ProcessSnapshot]) -> Vec<ProcessTarget> {
@@ -1423,6 +1443,7 @@ impl SpikeApp {
         };
         let view = view_after_layout_change(last_view, &loaded.set.active().content);
         let this_later = cx.weak_entity();
+        Self::watch_updates(cx);
         cx.on_app_quit(|this, _| {
             // Changes made just before closing are still waiting for the timer.
             this.customize = None;
@@ -1537,6 +1558,7 @@ impl SpikeApp {
             bar_menu: None,
             bar_shape: BarShape::new(TabBar::default(), 0.0),
             notice_undo: None,
+            updates: UpdateState::new(),
         }
     }
 
@@ -3024,6 +3046,7 @@ impl Render for SpikeApp {
         }
 
         root = root
+            .children(update_message(self, (inset_right, inset_bottom), cx))
             .children(process_menu(self, viewport, cx))
             .children(render_switcher_menu(self, viewport, cx))
             .children(bar_menu(self, viewport, cx))
@@ -4287,6 +4310,7 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
                 .collect(),
         ))
         .child(settings_section("Behavior", behavior))
+        .child(settings_section("Updates", update_settings(app, cx)))
         .child(settings_section(
             "About",
             vec![

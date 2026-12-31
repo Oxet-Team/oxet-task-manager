@@ -103,7 +103,7 @@ See [Files and AI tools](docs/README.md#files-and-ai-tools).
 | **`OxetTaskManager-…-x64-portable.zip`** | Running it from any folder. Keep the two programs in it together. |
 | `SHA256SUMS.txt` | Checking that a download is complete and unchanged. |
 
-**[Go to the downloads](https://github.com/Oxet-Team/oxet-task-manager/releases)**. An update keeps your settings and layouts.
+**[Go to the downloads](https://github.com/Oxet-Team/oxet-task-manager/releases)**. After that, Oxet tells you when there is a new version. An update keeps your settings and layouts.
 
 Want <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Esc</kbd> to open Oxet? Turn on **Settings > Integration > Replace Windows Task Manager**. You can turn it off again at any time.
 

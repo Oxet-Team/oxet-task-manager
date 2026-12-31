@@ -396,8 +396,9 @@ Everything is in `%LOCALAPPDATA%\Oxet\Task Manager`:
 | `ui-state.json` | Everything else, such as the window position |
 | `before-change\` | The copy from before something was changed outside Oxet |
 | `last-change.json`, `last-saved.json`, `this-pc.json` | Written by Oxet while it loads changes from outside |
+| `updates\` | A new version that was downloaded and waits for you |
 
-Oxet has no telemetry and no account.
+Oxet has no telemetry and no account. It only uses the internet to [look for updates](#updates), and you can turn that off.
 
 ## Install, update, remove
 
@@ -406,6 +407,7 @@ Oxet has no telemetry and no account.
 | `OxetTaskManager-Setup-<version>-x64.exe` | Installs for everyone on the PC, in `Program Files`. Adds a Start menu shortcut, a desktop shortcut if you want, and can set up the network helper. Windows asks for an administrator once. |
 | `OxetTaskManager-<version>-x64-portable.zip` | Extract it and run `oxet-task-manager.exe`. Keep the two programs in the same folder. |
 | `SHA256SUMS.txt` | Checksums of both files |
+| `update.json`, `update.json.sig` | For Oxet itself, to check an update. You do not need them. |
 
 To check a download, compare this with the line in `SHA256SUMS.txt`:
 
@@ -413,8 +415,28 @@ To check a download, compare this with the line in `SHA256SUMS.txt`:
 Get-FileHash .\OxetTaskManager-Setup-*-x64.exe
 ```
 
-- **Update:** run the new installer. Settings and layouts stay.
+- **Update:** press **Update** when Oxet tells you about a new version, or run the new installer. Settings and layouts stay. Versions up to 0.3.10 cannot update themselves.
 - **Remove:** uninstall it in Windows Settings. This also removes both helpers and the permanent priorities, brings back Windows Task Manager, and removes the shortcuts Oxet made for you. Your settings stay. Delete the folder above to remove them too.
+
+### Updates
+
+While it is open, Oxet asks GitHub once a day for a new version. When there is one, a message in the corner offers **Update**, **Later**, **Skip this version** and **What's new**.
+
+Choose in **Settings > Updates**:
+
+| Choice | What Oxet does |
+|---|---|
+| **Automatic** | Downloads and checks the new version, then asks you. This is the default. |
+| **Tell me** | Only tells you. It downloads when you press **Update**. |
+| **Off** | Never contacts GitHub by itself. **Check now** still works. |
+
+- After you press **Update**, Windows asks for an administrator. Oxet then closes, and opens again as the new version. If you say no, nothing changes.
+- **Later** hides the message until you open Oxet again. **Skip this version** hides it until there is a newer one.
+- The portable version shows the message with a link and downloads nothing.
+- Oxet refuses an installer that does not have its signature, or that was changed.
+- GitHub sees your IP address, as with any website, and that the request comes from Oxet. Nothing about you or your PC is sent.
+
+See [ADR 0007](adr/0007-updates.md) for how it works.
 
 ## What the numbers mean
 
@@ -471,7 +493,7 @@ To build the installer and the portable zip into `dist/`, with Inno Setup 6 inst
 pwsh ./scripts/package.ps1
 ```
 
-Pushing a `v*` tag that matches the version in `Cargo.toml` publishes a release. Running the Release workflow by hand from a branch builds the same files without publishing them.
+Pushing a `v*` tag that matches the version in `Cargo.toml` publishes a release. It is signed for updates with the secret `OXET_UPDATE_KEY`, which `scripts/new-update-key.ps1` makes once. Running the Release workflow by hand from a branch builds the same files without publishing them.
 
 ### How it is built up
 
@@ -482,6 +504,7 @@ Pushing a `v*` tag that matches the version in `Cargo.toml` publishes a release.
 | `crates/tm-net` | Network use per process, and its helper service |
 | `crates/tm-priority` | Permanent priorities, and their helper service |
 | `crates/tm-service` | What both helper services share |
+| `crates/tm-update` | Finding, checking and starting updates |
 | `crates/tm-ui` | The window, made with GPUI |
 | `crates/tm-app` | The program that puts it together |
 | `installer`, `scripts` | Installer and packaging |
@@ -520,5 +543,6 @@ flowchart LR
 | [0004: Network helper](adr/0004-network-helper.md) | [Network helper](measurements/network-helper.md) |
 | [0005: Files and AI tools](adr/0005-files-and-ai-tools.md) | [Customize everything](measurements/customize-everything.md) |
 | [0006: Priority helper](adr/0006-priority-helper.md) | About 2 MB of RAM and 0.2% of one core, only while a program has a permanent Realtime |
+| [0007: Updates](adr/0007-updates.md) | – |
 
 Please read [CONTRIBUTING](../CONTRIBUTING.md) before you open a pull request.

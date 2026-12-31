@@ -78,12 +78,14 @@ Type: files; Name: "{userdesktop}\{#AppName}.lnk"
 Type: files; Name: "{localappdata}\Oxet\Task Manager\logo-*.ico"
 
 [Run]
-Filename: "{app}\{#HelperExeName}"; Parameters: "--install"; StatusMsg: "Setting up the network helper..."; Flags: runhidden waituntilterminated; Tasks: networkhelper
-Filename: "{app}\{#HelperExeName}"; Parameters: "--uninstall"; Flags: runhidden waituntilterminated; Tasks: not networkhelper
+Filename: "{app}\{#HelperExeName}"; Parameters: "--install"; StatusMsg: "Setting up the network helper..."; Flags: runhidden waituntilterminated; Check: WantsNetworkHelper
+Filename: "{app}\{#HelperExeName}"; Parameters: "--uninstall"; Flags: runhidden waituntilterminated; Check: not WantsNetworkHelper
 ; Does nothing unless someone turned it on in Oxet.
 Filename: "{app}\{#PriorityExeName}"; Parameters: "--after-update"; Flags: runhidden waituntilterminated
-Filename: "{app}\{#AppExeName}"; Parameters: "--desktop-shortcut"; Flags: runasoriginaluser; Tasks: desktopicon
+Filename: "{app}\{#AppExeName}"; Parameters: "--desktop-shortcut"; Flags: runasoriginaluser; Tasks: desktopicon; Check: not IsOxetUpdate
 Filename: "{app}\{#AppExeName}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+; Oxet was open when it started this update.
+Filename: "{app}\{#AppExeName}"; Flags: nowait runasoriginaluser; Check: IsOxetUpdate
 
 [UninstallRun]
 Filename: "{app}\{#HelperExeName}"; Parameters: "--uninstall"; RunOnceId: "RemoveNetworkHelper"; Flags: runhidden waituntilterminated skipifdoesntexist
@@ -91,6 +93,30 @@ Filename: "{app}\{#PriorityExeName}"; Parameters: "--uninstall"; RunOnceId: "Rem
 Filename: "{app}\{#AppExeName}"; Parameters: "--remove-task-manager-replacement"; RunOnceId: "RemoveTaskManagerReplacement"; Flags: runhidden waituntilterminated skipifdoesntexist
 
 [Code]
+var
+  HelperWasSetUp: Boolean;
+
+function InitializeSetup: Boolean;
+begin
+  HelperWasSetUp := RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\{#HelperService}');
+  Result := True;
+end;
+
+{ Oxet started this Setup itself. Nobody sees the choices then, so everything
+  stays as it is. }
+function IsOxetUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:OXETUPDATE|0}') = '1';
+end;
+
+function WantsNetworkHelper: Boolean;
+begin
+  if IsOxetUpdate then
+    Result := HelperWasSetUp
+  else
+    Result := WizardIsTaskSelected('networkhelper');
+end;
+
 { A helper cleans up when it is stopped properly. Only one that does not react
   is ended. }
 procedure StopHelper(Service, Exe: String);
@@ -136,7 +162,7 @@ begin
   if (CurPageID = wpSelectTasks) and not HelperTaskChecked then
   begin
     HelperTaskChecked := True;
-    if RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\{#HelperService}') and
+    if HelperWasSetUp and
       (ExpandConstant('{param:TASKS|}') = '') then
       WizardSelectTasks('networkhelper');
   end;
