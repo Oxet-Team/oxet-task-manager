@@ -476,6 +476,8 @@ pub(crate) struct CellContext {
     pub total_ram: u64,
     pub lead: &'static str,
     pub selected: bool,
+    /// A menu is open, and a hint would cover it.
+    pub menu_open: bool,
     /// Set while the table is a tree, whose arrows are buttons.
     pub tree: Option<Entity<SpikeApp>>,
 }
@@ -509,6 +511,7 @@ pub(crate) fn render_cell(
         _ => MUTED,
     };
     let tooltip = match id {
+        _ if context.menu_open => None,
         "name" => Some(format!(
             "{} (PID {})",
             one_line(&process.name),

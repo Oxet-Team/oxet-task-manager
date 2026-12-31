@@ -2684,6 +2684,7 @@ impl Render for SpikeApp {
         let modal_state = self.modal.clone();
         let query_empty = self.query.is_empty();
         let list_scroll = self.list_scroll.clone();
+        let menu_open = self.menu.is_some() || self.popup_open();
 
         let toolbar = render_toolbar(self, cx);
 
@@ -2782,6 +2783,7 @@ impl Render for SpikeApp {
                                             total_ram: total_memory,
                                             lead,
                                             selected,
+                                            menu_open,
                                             tree: tree.then(|| entity.clone()),
                                         };
                                         for &(id, width) in &widths {
