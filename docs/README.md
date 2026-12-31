@@ -456,7 +456,7 @@ These are our own definitions. They are close to Windows Task Manager, but not a
 
 ## Known limits
 
-- The downloads are not signed yet, and Oxet does not update itself.
+- The downloads are not signed for Windows yet.
 - You can select one process at a time.
 - There are no pages yet for startup apps, users and app history.
 - Oxet has not been fully tested with Narrator, and the switches in Settings need a mouse.
