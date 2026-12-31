@@ -420,6 +420,15 @@ static CATALOG: &[PartSpec] = &[
         DataNeeds::NONE,
     ),
     spec(
+        4,
+        Area::Columns,
+        "ram_both",
+        "RAM (private/full)",
+        "Memory only this process uses, then all of it with shared memory.",
+        NOWHERE,
+        DataNeeds::PRIVATE_RAM,
+    ),
+    spec(
         1,
         Area::Toolbar,
         "search",
@@ -1759,7 +1768,7 @@ mod tests {
 
     #[test]
     fn process_name_command_line_and_full_ram_are_in_no_built_in() {
-        for id in ["process_name", "command_line", "ram_full"] {
+        for id in ["process_name", "command_line", "ram_full", "ram_both"] {
             assert!(part(Area::Columns, id).unwrap().built_ins.is_empty());
         }
     }

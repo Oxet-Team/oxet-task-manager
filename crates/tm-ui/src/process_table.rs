@@ -68,6 +68,7 @@ fn process_column_style(id: &str) -> ColumnStyle {
         "pid" => (60.0, 72.0, false),
         "command_line" => (120.0, 360.0, false),
         "ram_full" => (84.0, 96.0, true),
+        "ram_both" => (140.0, 156.0, true),
         _ => (100.0, 160.0, false),
     };
     ColumnStyle {
@@ -166,6 +167,12 @@ pub(crate) fn cell_value(id: &str, process: &ProcessSnapshot, collected: DataNee
         "cpu" => CellValue::Text(format!("{}%", format_percent(process.cpu_percent))),
         "ram" => CellValue::from_option(process.private_working_set_bytes.map(format_bytes), "—"),
         "ram_full" => CellValue::from_option(process.working_set_bytes.map(format_bytes), "-"),
+        "ram_both" => {
+            let sizes = [process.private_working_set_bytes, process.working_set_bytes];
+            let text = |bytes: Option<u64>| bytes.map_or_else(|| "—".to_string(), format_bytes);
+            let known = sizes.iter().any(Option::is_some);
+            CellValue::from_option(known.then(|| sizes.map(text).join(" / ")), "—")
+        }
         "disk" => CellValue::Text(format_disk_rate(process.disk_bytes_per_sec)),
         "network" => CellValue::from_option(
             process
@@ -194,7 +201,7 @@ fn heat(id: &str, process: &ProcessSnapshot, total_ram: u64) -> f32 {
     };
     let raw = match id {
         "cpu" => (process.cpu_percent / 100.0).clamp(0.0, 1.0),
-        "ram" => ram(process.private_working_set_bytes),
+        "ram" | "ram_both" => ram(process.private_working_set_bytes),
         "ram_full" => ram(process.working_set_bytes),
         "disk" => ((process.disk_bytes_per_sec / 1_000_000.0) / 50.0)
             .sqrt()
@@ -225,7 +232,7 @@ pub(crate) fn heat_hex(id: &str, process: &ProcessSnapshot, total_ram: u64) -> u
 fn header_percent(id: &str, system: Option<&SystemSnapshot>) -> String {
     format_percent_header(system.and_then(|system| match id {
         "cpu" => Some(system.cpu_percent),
-        "ram" | "ram_full" => Some(system.memory_used_percent()),
+        "ram" | "ram_full" | "ram_both" => Some(system.memory_used_percent()),
         "disk" => system.disk_busy_percent,
         "network" => system.network_percent,
         "gpu" => system.gpu_percent,
@@ -492,11 +499,12 @@ pub(crate) fn render_cell(
     let (text, known) = cell_value(id, process, context.collected).into_text();
     if column_style(Area::Columns, id).metric {
         let cell = metric_cell(text, width, heat_hex(id, process, context.total_ram));
-        if id == "ram_full" && data.is_root && data.group_size > 1 {
+        let shared_twice = matches!(id, "ram_full" | "ram_both") && data.group_size > 1;
+        if shared_twice && data.is_root && !context.menu_open {
             return cell
-                .id(("cell-ram-full", process.key.pid as usize))
+                .id((id, process.key.pid as usize))
                 .tooltip(text_tooltip(
-                    "Approximate: shared memory can be counted more than once.",
+                    "The full RAM is approximate: shared memory can be counted more than once.",
                 ))
                 .into_any_element();
         }
@@ -728,6 +736,23 @@ pub(crate) mod tests {
             cell_value("ram", &process, DataNeeds::ALL),
             CellValue::Text(_)
         ));
+    }
+
+    #[test]
+    fn private_and_full_ram_share_a_column() {
+        let mut process = process(1, 0);
+        let shown =
+            |process: &ProcessSnapshot| cell_value("ram_both", process, DataNeeds::ALL).into_text();
+        assert_eq!(shown(&process), ("—".to_string(), false));
+        process.working_set_bytes = Some(410 << 20);
+        assert_eq!(shown(&process), ("— / 410 MiB".to_string(), true));
+        process.private_working_set_bytes = Some(250 << 20);
+        assert_eq!(shown(&process), ("250 MiB / 410 MiB".to_string(), true));
+        // It is not shown half when the private part is not collected.
+        assert_eq!(
+            cell_value("ram_both", &process, DataNeeds::NONE),
+            CellValue::Waiting
+        );
     }
 
     #[test]

@@ -25,6 +25,7 @@ Processes are listed under three headings: **Apps**, **Background processes** an
 | **PID** | The number Windows gives the process |
 | **CPU, RAM, Disk, Network, GPU** | What it uses now. The top row shows the whole PC. |
 | **RAM (full)** | All its memory, including memory shared with others. Hidden at first. |
+| **RAM (private/full)** | Both in one column, such as `250 MiB / 410 MiB`. Sorts by the first. Hidden at first. |
 | **Command line** | The full command that started it. Can contain passwords. Hidden at first. |
 
 Click a column header to sort. Drag its edge to change the width.
