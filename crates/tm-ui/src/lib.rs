@@ -104,6 +104,7 @@ use share::{ShareDialog, share_view};
 #[cfg(windows)]
 pub use shortcuts::create_desktop_shortcut;
 use tab_bar::{BarShape, bar_menu, render_tab_bar};
+use text_field::{FieldKey, TextField};
 use theme::{ACCENT_LINE, MENU_LIT, ON_ACCENT, rgb, rgba, set_colors, set_light_theme};
 use tm_core::{
     ActionResult, AppCommand, Approval, Area, ColorEntries, Colors, DataNeeds, DiskDeviceSnapshot,
@@ -1195,7 +1196,7 @@ struct SpikeApp {
     /// Right-click menu of a device on the Performance page.
     device_menu: Option<DeviceMenu>,
     /// Search and chosen row of the hidden parts in Settings.
-    hidden_query: String,
+    hidden_query: TextField,
     hidden_query_focused: bool,
     hidden_row: usize,
     hidden_reveal: RevealRequest,
@@ -1203,7 +1204,7 @@ struct SpikeApp {
     notice: Option<(bool, String)>,
     notice_seq: u64,
     window_handle: Option<AnyWindowHandle>,
-    query: String,
+    query: TextField,
     query_focused: bool,
     run_query: String,
     paused: bool,
@@ -1250,10 +1251,10 @@ struct SpikeApp {
     refresh_interval: Arc<AtomicU64>,
     /// Tells the sampler which optional data the layout shows.
     data_needs: Arc<AtomicU32>,
-    details_query: String,
+    details_query: TextField,
     details_query_focused: bool,
     details_selected: Option<ProcessKey>,
-    services_query: String,
+    services_query: TextField,
     services_query_focused: bool,
     services_selected: Option<String>,
     layouts: LayoutSet,
@@ -1495,7 +1496,7 @@ impl SpikeApp {
             view,
             selected_resource,
             device_menu: None,
-            hidden_query: String::new(),
+            hidden_query: TextField::default(),
             hidden_query_focused: false,
             hidden_row: 0,
             hidden_reveal: RevealRequest::default(),
@@ -1503,7 +1504,7 @@ impl SpikeApp {
             notice: None,
             notice_seq: 0,
             window_handle: None,
-            query: String::new(),
+            query: TextField::default(),
             query_focused: false,
             run_query: String::new(),
             paused: false,
@@ -1540,10 +1541,10 @@ impl SpikeApp {
             network_at_start: NetworkAccess::NeedsSetup,
             refresh_interval,
             data_needs,
-            details_query: String::new(),
+            details_query: TextField::default(),
             details_query_focused: false,
             details_selected: None,
-            services_query: String::new(),
+            services_query: TextField::default(),
             services_query_focused: false,
             services_selected: None,
             layouts: loaded.set,
@@ -1642,13 +1643,17 @@ impl SpikeApp {
             self.menu = None;
             self.followed = None;
             self.modal = ModalState::None;
-            self.query_focused = false;
+            for field in [
+                SearchField::Processes,
+                SearchField::Details,
+                SearchField::Services,
+                SearchField::HiddenParts,
+            ] {
+                self.set_search_focus(field, false);
+            }
             self.found_setting = None;
             // Settings starts at the top.
             self.part_scrolls.settings = ScrollHandle::new();
-            self.details_query_focused = false;
-            self.services_query_focused = false;
-            self.hidden_query_focused = false;
             self.key_edit = None;
             self.color_edit = None;
             self.persist_preferences(cx);
@@ -1772,11 +1777,16 @@ impl SpikeApp {
 
     fn after_layout_change(&mut self) {
         self.request_data();
-        self.query_focused &= search_keeps_focus(
-            &self.layouts.active().content,
+        for field in [
             SearchField::Processes,
-            &self.query,
-        );
+            SearchField::Details,
+            SearchField::Services,
+        ] {
+            let (query, focused) = self.search_state(field);
+            let keeps =
+                focused && search_keeps_focus(&self.layouts.active().content, field, query.text());
+            self.set_search_focus(field, keeps);
+        }
         let view = view_after_layout_change(self.view, &self.layouts.active().content);
         if self.view != view {
             self.view = view;
@@ -2127,7 +2137,7 @@ impl SpikeApp {
         let Some(snapshot) = &self.snapshot else {
             return Vec::new();
         };
-        let query = self.details_query.trim().to_ascii_lowercase();
+        let query = self.details_query.text().trim().to_ascii_lowercase();
         let mut rows: Vec<ProcessSnapshot> = snapshot
             .processes
             .iter()
@@ -2183,7 +2193,7 @@ impl SpikeApp {
         let Some(snapshot) = &self.snapshot else {
             return Vec::new();
         };
-        let query = self.services_query.trim().to_ascii_lowercase();
+        let query = self.services_query.text().trim().to_ascii_lowercase();
         snapshot
             .system
             .services
@@ -2223,7 +2233,7 @@ impl SpikeApp {
             },
         };
         self.details_selected = Some(rows[next].key);
-        self.details_query_focused = false;
+        self.set_search_focus(SearchField::Details, false);
         self.details_scroll
             .scroll_to_item(next, ScrollStrategy::Nearest);
         cx.notify();
@@ -2260,7 +2270,7 @@ impl SpikeApp {
             },
         };
         self.services_selected = Some(services[next].name.clone());
-        self.services_query_focused = false;
+        self.set_search_focus(SearchField::Services, false);
         self.services_scroll
             .scroll_to_item(next, ScrollStrategy::Nearest);
         cx.notify();
@@ -2268,14 +2278,14 @@ impl SpikeApp {
 
     fn selected_detail(&self) -> Option<ProcessSnapshot> {
         let key = self.details_selected?;
-        let query = self.details_query.trim().to_ascii_lowercase();
+        let query = self.details_query.text().trim().to_ascii_lowercase();
         let processes = &self.snapshot.as_ref()?.processes;
         listed_process(processes, key, &query).cloned()
     }
 
     fn selected_service(&self) -> Option<ServiceSnapshot> {
         let name = self.services_selected.as_deref()?;
-        let query = self.services_query.trim().to_ascii_lowercase();
+        let query = self.services_query.text().trim().to_ascii_lowercase();
         let services = &self.snapshot.as_ref()?.system.services;
         listed_service(services, name, &query).cloned()
     }
@@ -2298,7 +2308,7 @@ impl SpikeApp {
         cx: &mut Context<Self>,
     ) {
         self.details_selected = Some(process.key);
-        self.details_query_focused = false;
+        self.set_search_focus(SearchField::Details, false);
         self.modal = ModalState::None;
         let targets = vec![ProcessTarget {
             key: process.key,
@@ -2553,6 +2563,9 @@ impl SpikeApp {
             return;
         }
 
+        if self.handle_search_key(event, cx) {
+            return;
+        }
         if self.handle_shortcut(event, window, cx) {
             return;
         }
@@ -2586,23 +2599,26 @@ impl SpikeApp {
                 "pagedown" => self.select_details_row(10, None, cx),
                 "escape" => {
                     if !self.details_query.is_empty() {
-                        self.details_query.clear();
+                        self.clear_search(SearchField::Details);
                     }
-                    self.details_query_focused = false;
+                    self.set_search_focus(SearchField::Details, false);
                     cx.notify();
                 }
-                "backspace" => {
-                    if self.details_query.pop().is_some() {
+                "backspace" if !control && !alt => {
+                    if !self.details_query.is_empty()
+                        && self.details_query.key("backspace", false) == FieldKey::Changed
+                    {
+                        self.after_search_change(SearchField::Details, true);
                         cx.notify();
                     }
                 }
                 _ => {
                     if let Some(ch) = typed
-                        && !control
-                        && !alt
+                        && control == alt
                     {
-                        self.details_query_focused = true;
-                        self.details_query.push_str(ch);
+                        self.set_search_focus(SearchField::Details, true);
+                        self.details_query.insert(ch);
+                        self.after_search_change(SearchField::Details, false);
                         cx.notify();
                     }
                 }
@@ -2619,23 +2635,26 @@ impl SpikeApp {
                 "pagedown" => self.select_service_row(10, None, cx),
                 "escape" => {
                     if !self.services_query.is_empty() {
-                        self.services_query.clear();
+                        self.clear_search(SearchField::Services);
                     }
-                    self.services_query_focused = false;
+                    self.set_search_focus(SearchField::Services, false);
                     cx.notify();
                 }
-                "backspace" => {
-                    if self.services_query.pop().is_some() {
+                "backspace" if !control && !alt => {
+                    if !self.services_query.is_empty()
+                        && self.services_query.key("backspace", false) == FieldKey::Changed
+                    {
+                        self.after_search_change(SearchField::Services, true);
                         cx.notify();
                     }
                 }
                 _ => {
                     if let Some(ch) = typed
-                        && !control
-                        && !alt
+                        && control == alt
                     {
-                        self.services_query_focused = true;
-                        self.services_query.push_str(ch);
+                        self.set_search_focus(SearchField::Services, true);
+                        self.services_query.insert(ch);
+                        self.after_search_change(SearchField::Services, false);
                         cx.notify();
                     }
                 }
@@ -2654,31 +2673,25 @@ impl SpikeApp {
             "left" => self.step_row(false, cx),
             "escape" => {
                 if !self.query.is_empty() {
-                    self.query.clear();
-                    self.rebuild_rows();
+                    self.clear_search(SearchField::Processes);
                 }
-                self.query_focused = false;
+                self.set_search_focus(SearchField::Processes, false);
                 cx.notify();
             }
-            "backspace" => {
-                if self.query.pop().is_some() {
-                    self.query_focused = search_keeps_focus(
-                        &self.layouts.active().content,
-                        SearchField::Processes,
-                        &self.query,
-                    );
-                    self.rebuild_rows();
+            "backspace" if !control && !alt => {
+                if !self.query.is_empty() && self.query.key("backspace", false) == FieldKey::Changed
+                {
+                    self.after_search_change(SearchField::Processes, true);
                     cx.notify();
                 }
             }
             _ => {
                 if let Some(ch) = typed
-                    && !control
-                    && !alt
+                    && control == alt
                 {
-                    self.query_focused = true;
-                    self.query.push_str(ch);
-                    self.rebuild_rows();
+                    self.set_search_focus(SearchField::Processes, true);
+                    self.query.insert(ch);
+                    self.after_search_change(SearchField::Processes, false);
                     cx.notify();
                 }
             }

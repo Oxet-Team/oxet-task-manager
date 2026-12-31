@@ -33,6 +33,16 @@ impl TextField {
         &self.text
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.text.clear();
+        self.caret = 0;
+        self.selected = false;
+    }
+
     pub(crate) fn is_selected(&self) -> bool {
         self.selected && !self.text.is_empty()
     }
@@ -182,5 +192,19 @@ mod tests {
         field.key("home", false);
         assert_eq!(field.shown(true, 5), "|0123");
         assert_eq!(field.shown(false, 5), "01234");
+    }
+
+    #[test]
+    fn clearing_resets_text_caret_and_selection() {
+        let mut field = TextField::new("steam");
+        field.select_all();
+        assert!(!field.is_empty());
+        assert!(field.is_selected());
+        field.clear();
+        assert!(field.is_empty());
+        assert!(!field.is_selected());
+        assert_eq!(field.shown(true, 10), "|");
+        field.insert("a");
+        assert_eq!(field.text(), "a");
     }
 }

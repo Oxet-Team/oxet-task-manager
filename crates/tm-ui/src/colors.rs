@@ -9,6 +9,7 @@ use gpui::{
 use tm_core::{ColorPart, Colors, Hsv, color_text, parse_color};
 
 use crate::own_commands::row_button;
+use crate::search_box::SearchField;
 use crate::text_field::{FieldKey, TextField};
 use crate::theme::{self, WARNING, exact, in_usual_colors, rgb};
 use crate::{DIM, MUTED, SpikeApp, TEXT, flat_action_button};
@@ -127,7 +128,7 @@ impl SpikeApp {
     fn wait_for_color(&mut self, edit: ColorEdit, window: &mut Window, cx: &mut Context<Self>) {
         self.color_edit = Some(edit);
         self.key_edit = None;
-        self.hidden_query_focused = false;
+        self.set_search_focus(SearchField::HiddenParts, false);
         window.focus(&self.focus, cx);
         cx.notify();
     }

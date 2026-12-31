@@ -228,7 +228,7 @@ fn details_row(
                     return;
                 }
                 this.details_selected = Some(key);
-                this.details_query_focused = false;
+                this.set_search_focus(SearchField::Details, false);
                 cx.notify();
             }),
         )
