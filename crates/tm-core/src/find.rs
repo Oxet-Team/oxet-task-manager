@@ -22,7 +22,11 @@ pub fn match_rank(typed: &str, name: &str, also: &str) -> Option<u8> {
             });
             Some(if starts_word { start } else { start + 1 })
         };
-        fits(&name, 2).or_else(|| fits(&also, 4))
+        // A process ID is part of longer ones, so all of it has to count more.
+        let whole = also.split_whitespace().any(|other| other == *word);
+        fits(&name, 2)
+            .or_else(|| whole.then_some(4))
+            .or_else(|| fits(&also, 5))
     };
     // The word that fits worst decides.
     words
@@ -82,6 +86,16 @@ mod tests {
             Some(4)
         );
         assert_eq!(match_rank("412", "Port 1412", ""), Some(3));
+    }
+
+    #[test]
+    fn a_whole_word_beside_the_name_beats_a_part_of_one() {
+        let names = [
+            ("Phone", "phone.exe 6928"),
+            ("Service", "service.exe 1692"),
+            ("Ping", "ping.exe 692"),
+        ];
+        assert_eq!(find("692", &names), ["Ping", "Phone", "Service"]);
     }
 
     #[test]
