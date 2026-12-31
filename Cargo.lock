@@ -4719,6 +4719,16 @@ dependencies = [
  "serde",
  "serde_json",
  "tm-core",
+ "tm-update",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "tm-update"
+version = "0.3.10"
+dependencies = [
+ "serde",
+ "serde_json",
  "windows 0.62.2",
 ]
 

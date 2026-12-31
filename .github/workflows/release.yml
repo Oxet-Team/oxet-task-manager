@@ -23,6 +23,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Look for the update key
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          OXET_UPDATE_KEY: ${{ secrets.OXET_UPDATE_KEY }}
+        run: |
+          if (-not $env:OXET_UPDATE_KEY) {
+            throw 'The secret OXET_UPDATE_KEY is missing. Make it with scripts/new-update-key.ps1.'
+          }
+
       - name: Install pinned Rust toolchain
         run: rustup show active-toolchain
 
@@ -68,6 +78,15 @@ jobs:
         shell: pwsh
         run: ./scripts/package.ps1 -Version "${{ steps.version.outputs.version }}"
 
+      - name: Sign the installer for updates
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          OXET_UPDATE_KEY: ${{ secrets.OXET_UPDATE_KEY }}
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          ./scripts/sign-update.ps1 -Installer "dist/OxetTaskManager-Setup-$version-x64.exe" -Version $version
+
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -89,7 +108,9 @@ jobs:
           $assets = @(
             "dist/OxetTaskManager-Setup-$version-x64.exe",
             "dist/OxetTaskManager-$version-x64-portable.zip",
-            "dist/SHA256SUMS.txt"
+            "dist/SHA256SUMS.txt",
+            "dist/update.json",
+            "dist/update.json.sig"
           )
           gh release view $tag *> $null
           if ($LASTEXITCODE -eq 0) {

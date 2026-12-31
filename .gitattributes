@@ -1,0 +1,3 @@
+# Signed, so every byte counts.
+crates/tm-update/tests/update.json -text
+*.sig binary

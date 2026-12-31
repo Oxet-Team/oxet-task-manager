@@ -12,7 +12,7 @@ pub(crate) const FOUND_BG: u32 = 0x31363d;
 
 /// Titles of sections and rows, in the order of the page, with other words to
 /// find them by.
-pub(crate) const SETTINGS: [(&str, &str); 28] = [
+pub(crate) const SETTINGS: [(&str, &str); 31] = [
     ("Theme", "appearance dark light system color mode"),
     ("Scroll bars", "appearance automatic wide hidden"),
     (
@@ -50,6 +50,9 @@ pub(crate) const SETTINGS: [(&str, &str); 28] = [
     ("Refresh interval", "update speed seconds behavior"),
     ("Confirm before ending tasks", "ask end task behavior"),
     ("Restore last page and window", "start remember behavior"),
+    ("Updates", "new version upgrade github internet"),
+    ("New versions", "update automatic tell off github internet"),
+    ("Check for updates", "new version upgrade now"),
     ("About", "version"),
     ("Oxet Task Manager", "version about"),
     ("Resource target", "memory telemetry about"),
@@ -109,6 +112,7 @@ mod tests {
             include_str!("priority.rs"),
             include_str!("share.rs"),
             include_str!("skill.rs"),
+            include_str!("updates.rs"),
         ];
         let on_page: Vec<String> = sources
             .iter()
