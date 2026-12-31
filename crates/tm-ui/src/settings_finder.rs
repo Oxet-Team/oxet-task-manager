@@ -12,7 +12,7 @@ pub(crate) const FOUND_BG: u32 = 0x31363d;
 
 /// Titles of sections and rows, in the order of the page, with other words to
 /// find them by.
-pub(crate) const SETTINGS: [(&str, &str); 31] = [
+pub(crate) const SETTINGS: [(&str, &str); 32] = [
     ("Theme", "appearance dark light system color mode"),
     ("Scroll bars", "appearance automatic wide hidden"),
     (
@@ -52,6 +52,7 @@ pub(crate) const SETTINGS: [(&str, &str); 31] = [
     ("Restore last page and window", "start remember behavior"),
     ("Updates", "new version upgrade github internet"),
     ("New versions", "update automatic tell off github internet"),
+    ("Update channel", "stable beta preview test updates"),
     ("Check for updates", "new version upgrade now"),
     ("About", "version"),
     ("Oxet Task Manager", "version about"),

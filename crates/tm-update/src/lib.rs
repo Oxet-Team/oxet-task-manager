@@ -69,6 +69,26 @@ impl Installing {
     }
 }
 
+/// Which releases Oxet accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Channel {
+    /// Only finished releases (`0.3.11`).
+    #[default]
+    Stable,
+    /// Beta test releases (`0.3.11-beta.1`) as well as finished releases.
+    Beta,
+}
+
+impl Channel {
+    /// Whether this channel accepts a version.
+    pub fn accepts(self, version: Version) -> bool {
+        match self {
+            Self::Stable => !version.is_beta(),
+            Self::Beta => true,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Updates {
     releases: String,
@@ -76,6 +96,7 @@ pub struct Updates {
     key: Option<PublicKey>,
     folder: PathBuf,
     current: Version,
+    channel: Channel,
 }
 
 #[derive(Deserialize)]
@@ -83,6 +104,8 @@ struct Release {
     tag_name: String,
     #[serde(default)]
     draft: bool,
+    #[serde(default)]
+    prerelease: bool,
     #[serde(default)]
     assets: Vec<Asset>,
 }
@@ -101,36 +124,43 @@ fn installer_name(version: Version) -> String {
     format!("OxetTaskManager-Setup-{version}-x64.exe")
 }
 
-/// The newest version in GitHub's list that is newer than this one. Previews
-/// count. A release without a signature was made before updates existed, or is
-/// not finished.
-fn newest(list: &[u8], current: Version) -> Result<Option<Version>, Problem> {
+/// The newest version in GitHub's list that is newer than this one and fits
+/// `channel`. A release without a signature was made before updates existed,
+/// or is not finished.
+fn newest(list: &[u8], current: Version, channel: Channel) -> Result<Option<Version>, Problem> {
     let releases: Vec<Release> = serde_json::from_slice(list).map_err(|_| Problem::Answer)?;
     Ok(releases
         .iter()
         .filter(|release| !release.draft)
+        .filter(|release| channel == Channel::Beta || !release.prerelease)
         .filter(|release| {
             let has = |name| release.assets.iter().any(|asset| asset.name == name);
             has(STATEMENT) && has(SIGNATURE)
         })
         .filter_map(|release| Version::from_tag(&release.tag_name))
+        .filter(|version| channel.accepts(*version))
         .filter(|version| *version > current)
         .max())
 }
 
 impl Updates {
     /// `folder` belongs to updates alone: old files in it are deleted.
-    pub fn new(folder: PathBuf) -> Self {
+    pub fn new(folder: PathBuf, channel: Channel) -> Self {
         let updates = Self {
             releases: RELEASES.into(),
             downloads: DOWNLOADS.into(),
             key: from_hex(KEY.trim()),
             folder,
             current: Version::current(),
+            channel,
         };
         #[cfg(debug_assertions)]
         let updates = updates.with_test_server();
         updates
+    }
+
+    pub fn set_channel(&mut self, channel: Channel) {
+        self.channel = channel;
     }
 
     /// Only in builds for developers: take updates from a server on this PC.
@@ -158,9 +188,9 @@ impl Updates {
     /// if there is one.
     pub fn check(&self) -> Result<Option<Update>, Problem> {
         let mut list = Vec::new();
-        let url = format!("{}?per_page=10", self.releases);
+        let url = format!("{}?per_page=30", self.releases);
         http::get(&url, 4 * 1024 * 1024, &mut list)?;
-        let Some(version) = newest(&list, self.current)? else {
+        let Some(version) = newest(&list, self.current, self.channel)? else {
             self.keep_only(None);
             return Ok(None);
         };
@@ -193,7 +223,7 @@ impl Updates {
         let found = fs::read_dir(&self.folder)
             .ok()?
             .filter_map(|entry| Version::parse(entry.ok()?.file_name().to_str()?))
-            .filter(|version| *version > self.current)
+            .filter(|version| self.channel.accepts(*version) && *version > self.current)
             .max();
         self.keep_only(found);
         let place = self.place(found?);
@@ -361,13 +391,14 @@ mod tests {
                 std::env::temp_dir().join(format!("oxet-update-{}-{name}", std::process::id()));
             let _ = fs::remove_dir_all(&folder);
             let (server, key) = (Server::new(), TestKey::new());
-            server.put("/releases?per_page=10", "[]");
+            server.put("/releases?per_page=30", "[]");
             let updates = Updates {
                 releases: format!("{}/releases", server.address),
                 downloads: format!("{}/download", server.address),
                 key: Some(key.public()),
                 folder,
                 current: version("1.0.0"),
+                channel: Channel::Stable,
             };
             Self {
                 server,
@@ -385,13 +416,14 @@ mod tests {
             let (hash, size) = sha256(installer).unwrap();
             let hash: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
             let text = format!(r#"{{"version":"{version}","size":{size},"sha256":"{hash}"}}"#);
+            let prerelease = tag.contains("-beta.");
             let list = format!(
-                r#"[{{"tag_name":"v{tag}","prerelease":true,"draft":false,"assets":[{{"name":"update.json"}},{{"name":"update.json.sig"}}]}}]"#
+                r#"[{{"tag_name":"v{tag}","prerelease":{prerelease},"draft":false,"assets":[{{"name":"update.json"}},{{"name":"update.json.sig"}}]}}]"#
             );
             let put = |name: &str, body: &[u8]| {
                 self.server.put(&format!("/download/v{tag}/{name}"), body);
             };
-            self.server.put("/releases?per_page=10", list);
+            self.server.put("/releases?per_page=30", list);
             put(STATEMENT, text.as_bytes());
             put(SIGNATURE, &self.key.sign(text.as_bytes()));
             put(&format!("OxetTaskManager-Setup-{tag}-x64.exe"), installer);
@@ -404,33 +436,96 @@ mod tests {
 
     #[test]
     fn the_newest_signed_version_is_picked() {
-        let release = |tag: &str, draft: bool, signed: bool| {
+        let release = |tag: &str, draft: bool, prerelease: bool, signed: bool| {
             let assets = if signed {
                 r#"[{"name":"update.json"},{"name":"update.json.sig"}]"#
             } else {
                 r#"[{"name":"SHA256SUMS.txt"}]"#
             };
-            format!(r#"{{"tag_name":"{tag}","draft":{draft},"assets":{assets}}}"#)
+            format!(
+                r#"{{"tag_name":"{tag}","draft":{draft},"prerelease":{prerelease},"assets":{assets}}}"#
+            )
         };
-        let pick = |releases: &[String]| {
+        let pick = |releases: &[String], current: &str, channel: Channel| {
             let list = format!("[{}]", releases.join(","));
-            newest(list.as_bytes(), version("0.3.10")).unwrap()
+            newest(list.as_bytes(), version(current), channel).unwrap()
         };
-        let old = release("v0.3.9", false, true);
-        let same = release("v0.3.10", false, true);
-        let next = release("v0.3.11", false, true);
-        let last = release("v0.4.0", false, true);
-        assert_eq!(pick(&[]), None);
-        assert_eq!(pick(&[same.clone(), old.clone()]), None);
+        let old = release("v0.3.9", false, false, true);
+        let same = release("v0.3.10", false, false, true);
+        let beta1 = release("v0.3.11-beta.1", false, true, true);
+        let beta2 = release("v0.3.11-beta.2", false, true, true);
+        let next = release("v0.3.11", false, false, true);
+        let next_beta = release("v0.3.12-beta.1", false, true, true);
+        let last = release("v0.4.0", false, false, true);
+        assert_eq!(pick(&[], "0.3.10", Channel::Stable), None);
         assert_eq!(
-            pick(&[old, next.clone(), last, same]),
+            pick(&[same.clone(), old.clone()], "0.3.10", Channel::Stable),
+            None
+        );
+        assert_eq!(
+            pick(&[old, next.clone(), last, same], "0.3.10", Channel::Stable),
             Some(version("0.4.0"))
         );
-        let draft = release("v0.5.0", true, true);
-        let unsigned = release("v0.6.0", false, false);
-        let odd = release("nightly", false, true);
-        assert_eq!(pick(&[draft, unsigned, odd, next]), Some(version("0.3.11")));
-        assert_eq!(newest(b"{}", version("0.3.10")), Err(Problem::Answer));
+        // Stable ignores betas and prereleases; Beta picks them and graduates to Stable.
+        assert_eq!(
+            pick(&[beta1.clone(), beta2.clone()], "0.3.10", Channel::Stable),
+            None
+        );
+        assert_eq!(
+            pick(&[beta1.clone(), beta2.clone()], "0.3.10", Channel::Beta),
+            Some(version("0.3.11-beta.2"))
+        );
+        assert_eq!(
+            pick(
+                &[beta1, beta2, next.clone()],
+                "0.3.11-beta.1",
+                Channel::Beta
+            ),
+            Some(version("0.3.11"))
+        );
+        assert_eq!(
+            pick(
+                &[next.clone(), next_beta.clone()],
+                "0.3.11-beta.1",
+                Channel::Stable
+            ),
+            Some(version("0.3.11"))
+        );
+        assert_eq!(
+            pick(&[next.clone(), next_beta], "0.3.11", Channel::Beta),
+            Some(version("0.3.12-beta.1"))
+        );
+        let draft = release("v0.5.0", true, false, true);
+        let pre_plain = release("v0.5.1", false, true, true);
+        let unsigned = release("v0.6.0", false, false, false);
+        let odd = release("nightly", false, false, true);
+        assert_eq!(
+            pick(
+                &[draft, pre_plain, unsigned, odd, next],
+                "0.3.10",
+                Channel::Stable
+            ),
+            Some(version("0.3.11"))
+        );
+        assert_eq!(
+            newest(b"{}", version("0.3.10"), Channel::Stable),
+            Err(Problem::Answer)
+        );
+    }
+
+    #[test]
+    fn switching_to_stable_drops_a_stored_beta() {
+        let mut setup = Setup::new("channel");
+        setup.updates.set_channel(Channel::Beta);
+        setup.publish("1.0.1-beta.1", b"beta installer");
+        let update = setup.updates.check().unwrap().unwrap();
+        assert_eq!(update.statement.version, version("1.0.1-beta.1"));
+        setup.updates.download(&update.statement).unwrap();
+        assert!(setup.updates.stored().is_some());
+
+        setup.updates.set_channel(Channel::Stable);
+        assert_eq!(setup.updates.stored(), None);
+        assert!(!setup.updates.folder.join("1.0.1-beta.1").exists());
     }
 
     #[test]

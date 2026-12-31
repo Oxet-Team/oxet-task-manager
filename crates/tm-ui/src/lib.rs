@@ -115,7 +115,7 @@ use tm_core::{
     process_tree,
 };
 use toolbar::icons_only;
-use updates::{UpdateMode, UpdateState, update_message, update_settings};
+use updates::{UpdateMode, UpdateState, channel_from_pref, update_message, update_settings};
 
 /// Developer builds have a name of their own, so they run next to an installed
 /// Oxet and never move its window.
@@ -908,6 +908,9 @@ struct UiPrefs {
     /// internet.
     #[serde(default = "default_updates")]
     updates: String,
+    /// `stable`, `beta`, or empty (follows the running version).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    update_channel: String,
     /// When GitHub was last asked for a new version, in seconds since 1970.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     update_checked: Option<u64>,
@@ -1001,6 +1004,7 @@ impl Default for UiPrefs {
             refresh_ms: default_refresh_ms(),
             network_use: None,
             updates: default_updates(),
+            update_channel: String::new(),
             update_checked: None,
             update_skipped: None,
             load_outside: false,
@@ -1473,6 +1477,7 @@ impl SpikeApp {
                 });
             });
         }
+        let update_channel = channel_from_pref(&preferences.update_channel);
         Self {
             snapshot: None,
             processes: Vec::new(),
@@ -1558,7 +1563,7 @@ impl SpikeApp {
             bar_menu: None,
             bar_shape: BarShape::new(TabBar::default(), 0.0),
             notice_undo: None,
-            updates: UpdateState::new(),
+            updates: UpdateState::new(update_channel),
         }
     }
 
