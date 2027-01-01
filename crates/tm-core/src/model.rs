@@ -275,6 +275,70 @@ impl PowerUsage {
     }
 }
 
+/// Process isolation level reported by Windows token and protection info.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ProcessIsolation {
+    AppContainer,
+    Untrusted,
+    Low,
+    Restricted,
+    PartiallySandboxed,
+    Medium,
+    High,
+    System,
+    Protected,
+}
+
+impl ProcessIsolation {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AppContainer => "AppContainer",
+            Self::Untrusted => "Untrusted",
+            Self::Low => "Low",
+            Self::Restricted => "Restricted",
+            Self::PartiallySandboxed => "Partially sandboxed",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::System => "System",
+            Self::Protected => "Protected",
+        }
+    }
+
+    pub const fn is_sandboxed(self) -> bool {
+        matches!(
+            self,
+            Self::AppContainer
+                | Self::Untrusted
+                | Self::Low
+                | Self::Restricted
+                | Self::PartiallySandboxed
+        )
+    }
+
+    /// Plain-language explanation shown in hover tooltips.
+    pub const fn about(self) -> &'static str {
+        match self {
+            Self::AppContainer => {
+                "Runs inside a Windows AppContainer sandbox with restricted file and system access."
+            }
+            Self::Untrusted => {
+                "Runs at Untrusted integrity (strong sandbox, such as a browser renderer)."
+            }
+            Self::Low => "Runs at Low integrity (sandboxed from most user files and settings).",
+            Self::Restricted => "Runs with a restricted Windows security token.",
+            Self::PartiallySandboxed => {
+                "Main process runs at Medium integrity, with sandboxed child processes. Expand the group to see each process."
+            }
+            Self::Medium => "Runs at Medium integrity (standard desktop app).",
+            Self::High => "Runs at High integrity (elevated / administrator).",
+            Self::System => "Runs at System integrity (Windows service or system component).",
+            Self::Protected => {
+                "Windows Protected Process (isolated so other apps cannot tamper with it)."
+            }
+        }
+    }
+}
+
 /// One raw collection of system-wide counters.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SystemReading {
@@ -340,6 +404,8 @@ pub struct ProcessReading {
     pub gpu_percent: Option<f32>,
     /// Busiest GPU and engine when the process uses a GPU, such as `GPU 0 - 3D`.
     pub gpu_engine: Option<String>,
+    /// Windows process isolation level, when requested and readable.
+    pub isolation: Option<ProcessIsolation>,
     /// Detail-view fields; protected processes leave fields empty.
     pub details: ProcessDetails,
 }
@@ -418,6 +484,8 @@ pub struct ProcessSnapshot {
     pub power_score: f32,
     /// Two-minute rolling estimated power score derived from recent samples.
     pub power_trend_score: f32,
+    /// Windows process isolation level, when requested and readable.
+    pub isolation: Option<ProcessIsolation>,
     /// Detail-view fields; protected processes leave fields empty.
     pub details: ProcessDetails,
 }

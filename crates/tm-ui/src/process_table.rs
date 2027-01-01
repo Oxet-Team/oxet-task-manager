@@ -6,10 +6,10 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img, px,
 };
 use tm_core::{
-    Area, DataNeeds, LayoutContent, PartSpec, PowerUsage, ProcessSnapshot, ProcessSort,
-    ProcessSortColumn, SavedSort, SortDirection, SystemSnapshot, format_bytes, format_disk_rate,
-    format_estimated_watts, format_gpu_percent, format_network_rate, format_percent,
-    format_percent_header, format_power_watts_header, one_line, part,
+    Area, DataNeeds, LayoutContent, PartSpec, PowerUsage, ProcessIsolation, ProcessSnapshot,
+    ProcessSort, ProcessSortColumn, SavedSort, SortDirection, SystemSnapshot, format_bytes,
+    format_disk_rate, format_estimated_watts, format_gpu_percent, format_network_rate,
+    format_percent, format_percent_header, format_power_watts_header, one_line, part,
 };
 
 use crate::customize::{Flow, Zone, editable, part_spot, with_zone_menu};
@@ -70,6 +70,7 @@ fn process_column_style(id: &str) -> ColumnStyle {
         "power" => (72.0, 86.0, true),
         "power_usage" => (88.0, 108.0, false),
         "power_usage_trend" => (120.0, 144.0, false),
+        "isolation" => (100.0, 136.0, false),
         "pid" => (60.0, 72.0, false),
         "command_line" => (120.0, 360.0, false),
         "ram_full" => (84.0, 96.0, true),
@@ -200,6 +201,12 @@ pub(crate) fn cell_value(id: &str, process: &ProcessSnapshot, collected: DataNee
         ),
         "power_usage" => CellValue::Text(process.power_usage().label().to_string()),
         "power_usage_trend" => CellValue::Text(process.power_usage_trend().label().to_string()),
+        "isolation" => CellValue::from_option(
+            process
+                .isolation
+                .map(|isolation| isolation.label().to_string()),
+            "—",
+        ),
         _ => CellValue::Missing("-"),
     }
 }
@@ -280,6 +287,9 @@ fn header_tooltip(id: &str) -> Option<&'static str> {
         ),
         "power_usage_trend" => Some(
             "Estimated power draw over the last 2 minutes from CPU, GPU and disk activity (not a hardware sensor).",
+        ),
+        "isolation" => Some(
+            "Windows process isolation level from token and protection info. — means Windows denied access.",
         ),
         _ => None,
     }
@@ -589,6 +599,13 @@ pub(crate) fn render_cell(
         "name" if data.is_root => TEXT,
         _ if context.selected => TEXT,
         "status" => GREEN,
+        "isolation" => match process.isolation {
+            Some(level) if level.is_sandboxed() => GREEN,
+            Some(
+                ProcessIsolation::High | ProcessIsolation::System | ProcessIsolation::Protected,
+            ) => TEXT,
+            _ => MUTED,
+        },
         _ => MUTED,
     };
     let tooltip = match id {
@@ -599,6 +616,7 @@ pub(crate) fn render_cell(
             process.key.pid
         )),
         "command_line" if known => process.details.command_line.clone(),
+        "isolation" if known => process.isolation.map(|level| level.about().to_string()),
         _ => None,
     };
     let cell = if id == context.lead {
@@ -609,10 +627,10 @@ pub(crate) fn render_cell(
     match tooltip {
         Some(tooltip) => cell
             .id((
-                if id == "name" {
-                    "cell-name"
-                } else {
-                    "cell-command"
+                match id {
+                    "name" => "cell-name",
+                    "isolation" => "cell-isolation",
+                    _ => "cell-command",
                 },
                 process.key.pid as usize,
             ))
@@ -745,6 +763,7 @@ pub(crate) mod tests {
             power_watts: None,
             power_score: 0.0,
             power_trend_score: 0.0,
+            isolation: None,
             details: Default::default(),
         }
     }
@@ -880,6 +899,29 @@ pub(crate) mod tests {
         assert_eq!(
             cell_value("power_usage_trend", &process, DataNeeds::ALL),
             CellValue::Text("Moderate".to_string())
+        );
+    }
+
+    #[test]
+    fn isolation_column_waits_for_data_and_formats_levels() {
+        let mut process = process(1, 0);
+        assert_eq!(
+            cell_value("isolation", &process, DataNeeds::NONE),
+            CellValue::Waiting
+        );
+        assert_eq!(
+            cell_value("isolation", &process, DataNeeds::ALL),
+            CellValue::Missing("—")
+        );
+        process.isolation = Some(ProcessIsolation::AppContainer);
+        assert_eq!(
+            cell_value("isolation", &process, DataNeeds::ALL),
+            CellValue::Text("AppContainer".to_string())
+        );
+        process.isolation = Some(ProcessIsolation::PartiallySandboxed);
+        assert_eq!(
+            cell_value("isolation", &process, DataNeeds::ALL),
+            CellValue::Text("Partially sandboxed".to_string())
         );
     }
 

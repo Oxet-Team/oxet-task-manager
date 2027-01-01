@@ -43,8 +43,9 @@ pub use layout::{
 pub use model::{
     CpuDeviceSnapshot, CpuTimes, DevicesSnapshot, DiskDeviceSnapshot, GpuDeviceSnapshot,
     IntegrationStatus, NetworkAccess, NetworkDeviceSnapshot, PowerUsage, ProcessDetails,
-    ProcessKey, ProcessReading, ProcessSnapshot, ServiceSnapshot, ServiceState, Snapshot,
-    SystemReading, SystemSnapshot, TaskManagerIntegration, clean_description, one_line, reveal,
+    ProcessIsolation, ProcessKey, ProcessReading, ProcessSnapshot, ServiceSnapshot, ServiceState,
+    Snapshot, SystemReading, SystemSnapshot, TaskManagerIntegration, clean_description, one_line,
+    reveal,
 };
 pub use outside::{Touched, device_aliases};
 pub use own_command::{
