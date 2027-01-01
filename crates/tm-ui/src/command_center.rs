@@ -10,7 +10,7 @@ use gpui::{
 };
 use tm_core::{
     AppCommand, Approval, GroupBy, KeyAction, Page, Priority, ProcessKey, ProcessSnapshot,
-    ProcessTarget, ServiceAction, match_rank, parent_of,
+    ProcessTarget, ServiceAction, UserSessionAction, match_rank, parent_of,
 };
 
 use crate::keyboard::{ActionTarget, pressed, tab_of};
@@ -26,6 +26,7 @@ use crate::startup_page::can_set_enabled;
 use crate::tab_bar::tab_look;
 use crate::text_field::{FieldKey, TextField, field_view};
 use crate::theme::{MENU_LIT, rgb};
+use crate::users_page::can_control_session;
 use crate::{DIM, ModalState, SpikeApp, TEXT, View, process_targets};
 
 /// More are not worth scrolling through: typing another letter is faster.
@@ -44,6 +45,7 @@ enum Does {
     Service(ServiceAction),
     OpenServices,
     StartupEnabled(bool),
+    UserSession(UserSessionAction),
     Group(GroupBy),
     Own(String),
     Layout(String),
@@ -429,6 +431,21 @@ impl SpikeApp {
                 }
             }
         }
+        if self.view == View::Users {
+            let session = self.selected_user_session();
+            for (action, name) in [
+                (UserSessionAction::Disconnect, "Disconnect user"),
+                (UserSessionAction::SignOut, "Sign out user"),
+            ] {
+                if let Some(session) = session
+                    .as_ref()
+                    .filter(|s| can_control_session(Some(s), action))
+                {
+                    let entry = Entry::new(Kind::Action, name, Does::UserSession(action));
+                    entries.push(entry.about(&session.user_name));
+                }
+            }
+        }
         if self.view == View::Processes {
             for by in GroupBy::ALL.into_iter().filter(|by| *by != self.group_by()) {
                 let name = format!("Group by: {}", by.label());
@@ -670,6 +687,11 @@ impl SpikeApp {
             Does::StartupEnabled(enabled) => {
                 if let Some(item) = self.selected_startup_app() {
                     self.set_startup_app_enabled(&item, enabled, cx);
+                }
+            }
+            Does::UserSession(action) => {
+                if let Some(session) = self.selected_user_session() {
+                    self.request_user_session_action(&session, action, window, cx);
                 }
             }
             Does::Group(by) => self.set_group_by(by, cx),

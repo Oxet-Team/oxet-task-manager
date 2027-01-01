@@ -268,6 +268,7 @@ mod tests {
             name: name.to_string(),
             description: None,
             parent_pid: 0,
+            session_id: 1,
             executable_path: None,
             is_windows_image: false,
             has_window: false,

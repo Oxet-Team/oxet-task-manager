@@ -24,7 +24,7 @@ pub use colors::{
     ColorEntries, ColorPart, Colors, Hsv, channels, color_entry, color_text, contrast, is_bright,
     parse_color,
 };
-pub use command::{ActionResult, AppCommand, ProcessTarget, ServiceAction};
+pub use command::{ActionResult, AppCommand, ProcessTarget, ServiceAction, UserSessionAction};
 pub use devices::{
     DeviceRef, DeviceSetup, GraphSize, ListSide, PerformanceSetup, Scope, device_refs,
 };
@@ -44,8 +44,9 @@ pub use model::{
     CpuDeviceSnapshot, CpuTimes, DevicesSnapshot, DiskDeviceSnapshot, GpuDeviceSnapshot,
     IntegrationStatus, NetworkAccess, NetworkDeviceSnapshot, PowerUsage, ProcessDetails,
     ProcessIsolation, ProcessKey, ProcessReading, ProcessSnapshot, ServiceSnapshot, ServiceState,
-    Snapshot, StartupAppSnapshot, StartupSource, StartupStatus, StartupTarget, SystemReading,
-    SystemSnapshot, TaskManagerIntegration, clean_description, one_line, reveal,
+    SessionState, Snapshot, StartupAppSnapshot, StartupSource, StartupStatus, StartupTarget,
+    SystemReading, SystemSnapshot, TaskManagerIntegration, UserSessionSnapshot, clean_description,
+    one_line, reveal,
 };
 pub use outside::{Touched, device_aliases};
 pub use own_command::{

@@ -309,6 +309,7 @@ impl LayoutContent {
         for (page, area) in [
             (Page::Processes, Area::Columns),
             (Page::Details, Area::DetailsColumns),
+            (Page::Users, Area::UsersColumns),
         ] {
             if self.shows(Area::Tabs, page.tab()) {
                 parts.extend(self.visible(area));
@@ -344,6 +345,8 @@ impl LayoutContent {
             Some(LayoutError::ServiceName)
         } else if !names_rows(Area::StartupColumns) {
             Some(LayoutError::StartupAppName)
+        } else if !names_rows(Area::UsersColumns) {
+            Some(LayoutError::UserName)
         } else if !present.is_empty() && self.performance.arrange(present).is_empty() {
             Some(LayoutError::LastDevice)
         } else {
@@ -433,6 +436,7 @@ impl LayoutContent {
             Area::DetailsColumns,
             Area::ServicesColumns,
             Area::StartupColumns,
+            Area::UsersColumns,
         ] {
             if !self.parts(area).iter().any(|id| is_identity(area, id)) {
                 self.parts_mut(area).insert(0, "name".to_string());
@@ -472,7 +476,7 @@ fn is_identity(area: Area, id: &str) -> bool {
     match area {
         Area::Columns => IDENTITY_COLUMNS.contains(&id),
         Area::DetailsColumns => DETAILS_IDENTITY_COLUMNS.contains(&id),
-        Area::ServicesColumns | Area::StartupColumns => id == "name",
+        Area::ServicesColumns | Area::StartupColumns | Area::UsersColumns => id == "name",
         _ => false,
     }
 }
@@ -524,6 +528,7 @@ pub enum LayoutError {
     LastDetailsIdentityColumn,
     ServiceName,
     StartupAppName,
+    UserName,
     LastDevice,
     LastLayout,
     EmptyName,
@@ -541,6 +546,7 @@ impl fmt::Display for LayoutError {
             Self::LastDetailsIdentityColumn => "Keep Name or PID, so rows can be told apart.",
             Self::ServiceName => "Keep Name, so services can be told apart.",
             Self::StartupAppName => "Keep Name, so startup apps can be told apart.",
+            Self::UserName => "Keep User, so users and processes can be told apart.",
             Self::LastDevice => "Keep at least one device.",
             Self::LastLayout => "Keep at least one layout.",
             Self::EmptyName => "Enter a name.",
@@ -737,6 +743,7 @@ impl LayoutSet {
                 Area::DetailsColumns => LayoutError::LastDetailsIdentityColumn,
                 Area::ServicesColumns => LayoutError::ServiceName,
                 Area::StartupColumns => LayoutError::StartupAppName,
+                Area::UsersColumns => LayoutError::UserName,
                 _ => LayoutError::LastIdentityColumn,
             });
         }
@@ -1206,6 +1213,7 @@ mod tests {
                             LayoutError::LastIdentityColumn
                                 | LayoutError::ServiceName
                                 | LayoutError::StartupAppName
+                                | LayoutError::UserName
                         ),
                         "{:?} {}: {error}",
                         part.area,
@@ -1600,6 +1608,8 @@ mod tests {
         set.hide(Area::Columns, "gpu").unwrap();
         assert!(set.active().content.needs().contains(DataNeeds::GPU));
         set.hide_kind(DeviceKind::Gpu, &[]).unwrap();
+        assert!(set.active().content.needs().contains(DataNeeds::GPU));
+        set.hide(Area::UsersColumns, "gpu").unwrap();
         assert!(!set.active().content.needs().contains(DataNeeds::GPU));
     }
 

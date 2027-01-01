@@ -28,6 +28,8 @@ mod process_list;
 mod services;
 #[cfg(windows)]
 mod startup;
+#[cfg(windows)]
+mod users;
 
 #[cfg(windows)]
 pub use actions::{execute, wait_for_process_exit};

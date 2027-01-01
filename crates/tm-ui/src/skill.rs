@@ -453,7 +453,7 @@ mod tests {
             line.contains("RAM (full)") && line.contains("memory"),
             "{line}"
         );
-        assert!(text.len() < 60_000, "{}", text.len());
+        assert!(text.len() < 70_000, "{}", text.len());
     }
 
     #[test]

@@ -153,6 +153,56 @@ impl ServiceState {
     }
 }
 
+/// Connection state of a signed-in Windows user session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub enum SessionState {
+    #[default]
+    Active,
+    Connected,
+    Disconnected,
+    Idle,
+    Other,
+}
+
+impl SessionState {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Active => "Active",
+            Self::Connected => "Connected",
+            Self::Disconnected => "Disconnected",
+            Self::Idle => "Idle",
+            Self::Other => "Other",
+        }
+    }
+
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Active | Self::Connected)
+    }
+}
+
+/// One signed-in Windows user session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserSessionSnapshot {
+    pub session_id: u32,
+    pub user_name: String,
+    pub domain: String,
+    /// Station or remote client name, such as `Console` or an RDP host.
+    pub client_name: String,
+    pub state: SessionState,
+    /// True when this is the session Oxet itself runs in.
+    pub is_current: bool,
+}
+
+impl UserSessionSnapshot {
+    pub fn qualified_name(&self) -> String {
+        if self.domain.is_empty() {
+            self.user_name.clone()
+        } else {
+            format!("{}\\{}", self.domain, self.user_name)
+        }
+    }
+}
+
 /// Where Windows launches a startup app from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum StartupSource {
@@ -453,6 +503,8 @@ pub struct SystemReading {
     pub services: Vec<ServiceSnapshot>,
     /// Apps configured to start with Windows.
     pub startup_apps: Vec<StartupAppSnapshot>,
+    /// Signed-in Windows user sessions.
+    pub users: Vec<UserSessionSnapshot>,
     /// One-time integration status for Settings.
     pub integration: IntegrationStatus,
 }
@@ -466,6 +518,8 @@ pub struct ProcessReading {
     /// so it is never used to identify or classify a process.
     pub description: Option<String>,
     pub parent_pid: u32,
+    /// Windows session ID owning this process.
+    pub session_id: u32,
     /// Full executable path. Parts of Windows itself have none.
     pub executable_path: Option<String>,
     /// True when the executable lives under the Windows directory or is a
@@ -523,6 +577,8 @@ pub struct SystemSnapshot {
     pub services: Vec<ServiceSnapshot>,
     /// Apps configured to start with Windows.
     pub startup_apps: Vec<StartupAppSnapshot>,
+    /// Signed-in Windows user sessions.
+    pub users: Vec<UserSessionSnapshot>,
     /// One-time integration status for Settings.
     pub integration: IntegrationStatus,
 }
@@ -546,6 +602,8 @@ pub struct ProcessSnapshot {
     /// so it is never used to identify or classify a process.
     pub description: Option<String>,
     pub parent_pid: u32,
+    /// Windows session ID owning this process.
+    pub session_id: u32,
     pub executable_path: Option<String>,
     pub is_windows_image: bool,
     pub has_window: bool,

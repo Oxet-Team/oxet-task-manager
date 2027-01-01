@@ -154,6 +154,7 @@ pub(crate) fn tab_look(view: View) -> (&'static str, &'static str) {
         View::Details => ("tm-nav-details", "\u{E8A5}"),
         View::Services => ("tm-nav-services", "\u{E90F}"),
         View::StartupApps => ("tm-nav-startup", "\u{EC4A}"),
+        View::Users => ("tm-nav-users", "\u{E716}"),
         View::Settings => ("tm-nav-settings", "\u{E713}"),
     }
 }

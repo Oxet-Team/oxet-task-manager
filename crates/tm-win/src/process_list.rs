@@ -28,6 +28,7 @@ struct ImageName {
 pub struct ListedProcess {
     pub pid: u32,
     pub parent_pid: u32,
+    pub session_id: u32,
     pub name: String,
     pub start_time_100ns: u64,
     pub cpu_time_100ns: u64,
@@ -214,6 +215,7 @@ fn listed(raw: &RawProcess, name: String) -> ListedProcess {
     ListedProcess {
         pid,
         parent_pid: raw.parent_pid as u32,
+        session_id: raw.session_id,
         name,
         start_time_100ns: raw.create_time.max(0) as u64,
         cpu_time_100ns: (raw.kernel_time.max(0) as u64).saturating_add(raw.user_time.max(0) as u64),
