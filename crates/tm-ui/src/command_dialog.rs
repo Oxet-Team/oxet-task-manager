@@ -349,12 +349,19 @@ impl SpikeApp {
         let Some(field) = draft.field() else {
             return;
         };
-        if control && key == "c" {
-            let text = field.text().to_string();
+        if control && !modifiers.shift && key == "c" {
+            let text = field.selected_text().unwrap_or(field.text()).to_string();
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             return;
         }
-        if field.key(key, control) != FieldKey::Ignored {
+        if control && !modifiers.shift && key == "x" {
+            if let Some(text) = field.cut_selected() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                draft.look_up();
+            }
+            return;
+        }
+        if field.key(key, control, modifiers.shift) != FieldKey::Ignored {
             return draft.look_up();
         }
         let typed = keystroke

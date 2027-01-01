@@ -1,10 +1,10 @@
 //! Settings > Colors: choosing colors, while the rest of Oxet shows them.
 
 use gpui::{
-    AnyElement, Bounds, Context, DispatchPhase, HitboxBehavior, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    StatefulInteractiveElement, Styled, Window, canvas, div, fill, hsla, linear_color_stop,
-    linear_gradient, point, px, size,
+    AnyElement, Bounds, ClipboardItem, Context, DispatchPhase, HitboxBehavior, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, StatefulInteractiveElement, Styled, Window, canvas, div, fill, hsla,
+    linear_color_stop, linear_gradient, point, px, size,
 };
 use tm_core::{ColorPart, Colors, Hsv, color_text, parse_color};
 
@@ -201,6 +201,31 @@ impl SpikeApp {
         }
         // AltGr reports Control and Alt together and types a character.
         let control = modifiers.control && !modifiers.alt;
+        if control && !modifiers.shift && key == "c" {
+            if let Some(ColorEdit::Pick(picker)) = &self.color_edit {
+                let text = picker
+                    .typed
+                    .selected_text()
+                    .unwrap_or(picker.typed.text())
+                    .to_string();
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            return;
+        }
+        if control && !modifiers.shift && key == "x" {
+            let mut cut = None;
+            self.change_picker(
+                |picker| {
+                    cut = picker.typed.cut_selected();
+                    picker.use_typed(false);
+                },
+                cx,
+            );
+            if let Some(text) = cut {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            return;
+        }
         let pasted = (control && key == "v")
             .then(|| cx.read_from_clipboard().and_then(|item| item.text()))
             .flatten();
@@ -213,7 +238,7 @@ impl SpikeApp {
             |picker| {
                 if let Some(text) = &pasted {
                     picker.typed.insert(text.trim());
-                } else if picker.typed.key(key, control) == FieldKey::Ignored
+                } else if picker.typed.key(key, control, modifiers.shift) == FieldKey::Ignored
                     && let Some(typed) = typed
                 {
                     picker.typed.insert(typed);

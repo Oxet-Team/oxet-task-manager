@@ -2606,7 +2606,7 @@ impl SpikeApp {
                 }
                 "backspace" if !control && !alt => {
                     if !self.details_query.is_empty()
-                        && self.details_query.key("backspace", false) == FieldKey::Changed
+                        && self.details_query.key("backspace", false, false) == FieldKey::Changed
                     {
                         self.after_search_change(SearchField::Details, true);
                         cx.notify();
@@ -2642,7 +2642,7 @@ impl SpikeApp {
                 }
                 "backspace" if !control && !alt => {
                     if !self.services_query.is_empty()
-                        && self.services_query.key("backspace", false) == FieldKey::Changed
+                        && self.services_query.key("backspace", false, false) == FieldKey::Changed
                     {
                         self.after_search_change(SearchField::Services, true);
                         cx.notify();
@@ -2679,7 +2679,8 @@ impl SpikeApp {
                 cx.notify();
             }
             "backspace" if !control && !alt => {
-                if !self.query.is_empty() && self.query.key("backspace", false) == FieldKey::Changed
+                if !self.query.is_empty()
+                    && self.query.key("backspace", false, false) == FieldKey::Changed
                 {
                     self.after_search_change(SearchField::Processes, true);
                     cx.notify();

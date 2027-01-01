@@ -4,9 +4,9 @@
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit,
-    ParentElement, RenderImage, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
-    px,
+    AnyElement, ClipboardItem, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    ObjectFit, ParentElement, RenderImage, StatefulInteractiveElement, Styled, StyledImage, Window,
+    div, img, px,
 };
 use tm_core::{
     AppCommand, Approval, GroupBy, KeyAction, Page, Priority, ProcessKey, ProcessSnapshot,
@@ -554,11 +554,24 @@ impl SpikeApp {
             self.center_reveal.set(true);
             return;
         }
+        if control && !modifiers.shift && key == "c" {
+            if let Some(text) = center.typed.selected_text() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+            }
+            return;
+        }
+        if control && !modifiers.shift && key == "x" {
+            if let Some(text) = center.typed.cut_selected() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                return self.look_up_commands();
+            }
+            return;
+        }
         if let Some(text) = clipboard {
             center.typed.insert(&text);
             return self.look_up_commands();
         }
-        match center.typed.key(key, control) {
+        match center.typed.key(key, control, modifiers.shift) {
             FieldKey::Changed => return self.look_up_commands(),
             FieldKey::Moved => return,
             FieldKey::Ignored => {}

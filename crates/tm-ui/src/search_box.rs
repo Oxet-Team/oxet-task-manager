@@ -96,22 +96,22 @@ pub(crate) fn search_key(
     // AltGr reports Control and Alt together and types a character.
     let ctrl = control && !alt;
     if ctrl && !shift {
-        return match key {
+        match key {
             "a" => {
-                field.key("a", true);
-                SearchAction::Moved
+                field.key("a", true, false);
+                return SearchAction::Moved;
             }
-            "v" => SearchAction::Paste,
-            "c" if field.is_selected() => SearchAction::Copy,
-            "x" if field.is_selected() => SearchAction::Cut,
-            _ => SearchAction::Ignored,
-        };
+            "v" => return SearchAction::Paste,
+            "c" if field.is_selected() => return SearchAction::Copy,
+            "x" if field.is_selected() => return SearchAction::Cut,
+            _ => {}
+        }
     }
-    if !ctrl && !alt {
+    if !alt {
         let edit = matches!(key, "backspace" | "left" | "right" | "home" | "end")
-            || (key == "delete" && !shift);
+            || (key == "delete" && (ctrl || !shift || field.is_selected()));
         if edit {
-            return match field.key(key, false) {
+            return match field.key(key, ctrl, shift) {
                 FieldKey::Changed => SearchAction::Changed { deleted: true },
                 FieldKey::Moved => SearchAction::Moved,
                 FieldKey::Ignored => SearchAction::Ignored,
@@ -271,14 +271,15 @@ impl SpikeApp {
             SearchAction::Moved => {}
             SearchAction::Changed { deleted } => self.after_search_change(field, deleted),
             SearchAction::Copy => {
-                let text = self.search_field(field).text().to_string();
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                if let Some(text) = self.search_field(field).selected_text() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                }
             }
             SearchAction::Cut => {
-                let text = self.search_field(field).text().to_string();
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                self.search_field_mut(field).clear();
-                self.after_search_change(field, true);
+                if let Some(text) = self.search_field_mut(field).cut_selected() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.after_search_change(field, true);
+                }
             }
             SearchAction::Paste => {
                 if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
@@ -495,6 +496,28 @@ mod tests {
             SearchAction::Changed { deleted: false }
         );
         assert_eq!(field.text(), "oxet@");
+        // Shift+arrows, Ctrl+arrows, Ctrl+Shift+arrows, Ctrl+Backspace/Delete work.
+        let mut words = TextField::new("oxet task manager");
+        assert_eq!(
+            search_key(&mut words, "left", true, false, false, None),
+            SearchAction::Moved
+        );
+        assert_eq!(
+            search_key(&mut words, "left", true, false, true, None),
+            SearchAction::Moved
+        );
+        assert_eq!(words.selected_text(), Some("task "));
+        assert_eq!(
+            search_key(&mut words, "left", false, false, true, None),
+            SearchAction::Moved
+        );
+        assert_eq!(words.selected_text(), Some(" task "));
+        assert_eq!(
+            search_key(&mut words, "backspace", false, false, false, None),
+            SearchAction::Changed { deleted: true }
+        );
+        assert_eq!(words.text(), "oxetmanager");
+
         // Page navigation and app shortcuts are left alone.
         for (key, ctrl, alt, shift) in [
             ("up", false, false, false),
@@ -504,7 +527,6 @@ mod tests {
             ("f", true, false, false),
             ("k", true, false, false),
             ("delete", false, false, true),
-            ("left", true, false, false),
         ] {
             assert_eq!(
                 search_key(&mut field, key, ctrl, alt, shift, None),
