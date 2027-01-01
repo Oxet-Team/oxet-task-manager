@@ -293,6 +293,8 @@ pub struct ProcessReading {
     pub network_bytes_total: Option<u64>,
     /// Most recent per-process GPU utilization percentage, when available.
     pub gpu_percent: Option<f32>,
+    /// Busiest GPU and engine when the process uses a GPU, such as `GPU 0 - 3D`.
+    pub gpu_engine: Option<String>,
     /// Detail-view fields; protected processes leave fields empty.
     pub details: ProcessDetails,
 }
@@ -360,6 +362,8 @@ pub struct ProcessSnapshot {
     pub network_megabits_per_sec: Option<f64>,
     /// GPU utilization percentage, `None` when GPU counters are unavailable.
     pub gpu_percent: Option<f32>,
+    /// Busiest GPU and engine when the process uses a GPU, such as `GPU 0 - 3D`.
+    pub gpu_engine: Option<String>,
     /// Detail-view fields; protected processes leave fields empty.
     pub details: ProcessDetails,
 }
