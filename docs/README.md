@@ -24,6 +24,7 @@ Processes are listed under three headings: **Apps**, **Background processes** an
 | **Publisher** | The company named in the program file |
 | **PID** | The number Windows gives the process |
 | **CPU, RAM, Disk, Network, GPU** | What it uses now. The top row shows the whole PC. |
+| **GPU engine** | Which graphics card and engine it uses, such as `GPU 0 - 3D`. Hidden at first. |
 | **RAM (full)** | All its memory, including memory shared with others. Hidden at first. |
 | **RAM (private/full)** | Both in one column, such as `250 MiB / 410 MiB`. Sorts by the first. Hidden at first. |
 | **Command line** | The full command that started it. Can contain passwords. Hidden at first. |

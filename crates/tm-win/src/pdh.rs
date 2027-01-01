@@ -57,6 +57,14 @@ pub struct GpuAdapterPdh {
     pub shared_used_bytes: Option<u64>,
 }
 
+/// Busiest active GPU engine reported by PDH for a single process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessGpuEngine {
+    pub luid_key: String,
+    pub phys: u32,
+    pub engine_type: String,
+}
+
 /// One PDH collection. Missing counters are represented as `None`.
 #[derive(Debug, Clone, Default)]
 pub struct PdhSample {
@@ -64,6 +72,7 @@ pub struct PdhSample {
     pub network_percent: Option<f32>,
     pub gpu_percent: Option<f32>,
     pub gpu_percent_by_pid: HashMap<u32, f32>,
+    pub gpu_engine_by_pid: HashMap<u32, ProcessGpuEngine>,
     pub private_working_set_by_pid: HashMap<u32, u64>,
     pub disk_instances: HashMap<u32, DiskPdh>,
     pub network_instances: HashMap<String, NetworkPdh>,
@@ -227,9 +236,10 @@ impl PdhSampler {
                 Some(current.map_or(value, |old| old.max(value)))
             });
 
-        let (gpu_percent, gpu_percent_by_pid, mut gpu_instances) = match self.gpu {
+        let (gpu_percent, gpu_percent_by_pid, gpu_engine_by_pid, mut gpu_instances) = match self.gpu
+        {
             Some(counter) => gpu_utilization(counter),
-            None => (None, HashMap::new(), HashMap::new()),
+            None => (None, HashMap::new(), HashMap::new(), HashMap::new()),
         };
         gpu_memory(self.gpu_dedicated, self.gpu_shared, &mut gpu_instances);
         let gpu_percent = gpu_instances
@@ -274,6 +284,7 @@ impl PdhSampler {
             network_percent,
             gpu_percent,
             gpu_percent_by_pid,
+            gpu_engine_by_pid,
             private_working_set_by_pid,
             disk_instances,
             network_instances,
@@ -497,22 +508,42 @@ fn network_utilization_percent(network: &NetworkPdh) -> Option<f32> {
     Some(((bytes * 8.0 / bandwidth) * 100.0).clamp(0.0, 100.0) as f32)
 }
 
-fn gpu_utilization(
-    counter: PDH_HCOUNTER,
-) -> (
+/// Minimum utilization (%) for an engine to count as active, matching the
+/// 0.1% display threshold so idle processes stay blank in the GPU engine column.
+const MIN_ACTIVE_GPU_PERCENT: f32 = 0.05;
+
+type GpuUtilization = (
     Option<f32>,
     HashMap<u32, f32>,
+    HashMap<u32, ProcessGpuEngine>,
     HashMap<String, GpuAdapterPdh>,
-) {
+);
+
+fn gpu_utilization(counter: PDH_HCOUNTER) -> GpuUtilization {
+    aggregate_gpu_samples(read_array(counter))
+}
+
+fn aggregate_gpu_samples(samples: impl IntoIterator<Item = (String, f64)>) -> GpuUtilization {
     let mut by_pid: HashMap<u32, f32> = HashMap::new();
+    let mut by_pid_engine: HashMap<(u32, String, u32, String), f32> = HashMap::new();
     let mut by_adapter_engine: HashMap<(String, String), f32> = HashMap::new();
 
-    for (instance, value) in read_array(counter) {
+    for (instance, value) in samples {
         let Some(parsed) = parse_gpu_instance(&instance) else {
             continue;
         };
         let value = value.max(0.0) as f32;
         *by_pid.entry(parsed.pid).or_default() += value;
+        if let Some(engine_type) = parsed.engine_type {
+            *by_pid_engine
+                .entry((
+                    parsed.pid,
+                    parsed.luid_key.clone(),
+                    parsed.phys,
+                    engine_type,
+                ))
+                .or_default() += value;
+        }
         *by_adapter_engine
             .entry((parsed.luid_key, parsed.engine_key))
             .or_default() += value;
@@ -521,6 +552,34 @@ fn gpu_utilization(
     for value in by_pid.values_mut() {
         *value = value.clamp(0.0, 100.0);
     }
+
+    let mut busiest_by_pid: HashMap<u32, (f32, ProcessGpuEngine)> = HashMap::new();
+    for ((pid, luid_key, phys, engine_type), value) in by_pid_engine {
+        if value < MIN_ACTIVE_GPU_PERCENT {
+            continue;
+        }
+        let candidate = ProcessGpuEngine {
+            luid_key,
+            phys,
+            engine_type,
+        };
+        let replace = match busiest_by_pid.get(&pid) {
+            None => true,
+            Some((best, current)) => {
+                value > *best
+                    || ((value - *best).abs() < f32::EPSILON
+                        && (&candidate.luid_key, &candidate.engine_type)
+                            < (&current.luid_key, &current.engine_type))
+            }
+        };
+        if replace {
+            busiest_by_pid.insert(pid, (value, candidate));
+        }
+    }
+    let gpu_engine_by_pid = busiest_by_pid
+        .into_iter()
+        .map(|(pid, (_, engine))| (pid, engine))
+        .collect();
 
     let mut gpu_instances: HashMap<String, GpuAdapterPdh> = HashMap::new();
     for ((luid_key, _engine), value) in by_adapter_engine {
@@ -537,7 +596,7 @@ fn gpu_utilization(
         .values()
         .filter_map(|adapter| adapter.utilization_percent)
         .fold(0.0_f32, f32::max);
-    (Some(overall), by_pid, gpu_instances)
+    (Some(overall), by_pid, gpu_engine_by_pid, gpu_instances)
 }
 
 fn gpu_memory(
@@ -588,7 +647,9 @@ fn cpu_per_core(counter: Option<PDH_HCOUNTER>) -> Vec<f32> {
 struct ParsedGpuInstance {
     pid: u32,
     luid_key: String,
+    phys: u32,
     engine_key: String,
+    engine_type: Option<String>,
 }
 
 /// Parse `pid_1234_luid_0x00000000_0x0000f0f0_phys_0_eng_7_engtype_3d`.
@@ -597,11 +658,82 @@ fn parse_gpu_instance(instance: &str) -> Option<ParsedGpuInstance> {
     let (pid, remainder) = rest.split_once('_')?;
     let pid = pid.parse::<u32>().ok()?;
     let luid_key = parse_luid_key(remainder)?;
+    let lower = remainder.to_ascii_lowercase();
+    let phys = lower
+        .split("_phys_")
+        .nth(1)
+        .and_then(|after| after.split('_').next())
+        .and_then(|value| value.parse::<u32>().ok())
+        .unwrap_or(0);
+    let engine_type = lower
+        .find("_engtype_")
+        .map(|index| &remainder[index + "_engtype_".len()..])
+        .map(format_gpu_engine_type)
+        .filter(|name| !name.is_empty());
     Some(ParsedGpuInstance {
         pid,
         luid_key,
-        engine_key: remainder.to_ascii_lowercase(),
+        phys,
+        engine_key: lower,
+        engine_type,
     })
+}
+
+/// Format a raw PDH `engtype_` suffix (such as `3d` or `VideoDecode`) to match
+/// Windows Task Manager labels.
+pub(crate) fn format_gpu_engine_type(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let compact: String = trimmed
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '_')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    match compact.as_str() {
+        "3d" => return "3D".to_string(),
+        "copy" => return "Copy".to_string(),
+        "videodecode" => return "Video Decode".to_string(),
+        "videoencode" => return "Video Encode".to_string(),
+        "videoprocessing" => return "Video Processing".to_string(),
+        "sceneassembly" => return "Scene Assembly".to_string(),
+        "legacyoverlay" => return "Legacy Overlay".to_string(),
+        "highpriority3d" => return "High Priority 3D".to_string(),
+        "highprioritycompute" => return "High Priority Compute".to_string(),
+        "security" => return "Security".to_string(),
+        "vr" => return "VR".to_string(),
+        "gdirender" => return "GDI Render".to_string(),
+        "cuda" => return "CUDA".to_string(),
+        "rtcore" => return "RT Core".to_string(),
+        _ => {}
+    }
+
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut out = String::with_capacity(trimmed.len() + 4);
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '_' || c.is_whitespace() {
+            if !out.ends_with(' ') && !out.is_empty() {
+                out.push(' ');
+            }
+            continue;
+        }
+        if i > 0 {
+            let prev = chars[i - 1];
+            let next_lower = chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
+            let camel_break = (prev.is_ascii_lowercase() && c.is_ascii_uppercase())
+                || (prev.is_ascii_uppercase() && c.is_ascii_uppercase() && next_lower);
+            if camel_break && !out.ends_with(' ') {
+                out.push(' ');
+            }
+        }
+        if out.is_empty() || out.ends_with(' ') {
+            out.push(c.to_ascii_uppercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out.trim().to_string()
 }
 
 fn parse_gpu_memory_instance(instance: &str) -> Option<String> {
@@ -689,17 +821,59 @@ mod tests {
     #[test]
     fn parses_gpu_engine_instances() {
         let parsed = parse_gpu_instance(
-            "pid_13232_luid_0x00000000_0x0000f0f0_phys_0_eng_7_engtype_videoencode",
+            "pid_13232_luid_0x00000000_0x0000f0f0_phys_1_eng_7_engtype_videoencode",
         )
         .expect("instance should parse");
         assert_eq!(parsed.pid, 13232);
         assert_eq!(parsed.luid_key, luid_key(0, 0x0000f0f0));
+        assert_eq!(parsed.phys, 1);
+        assert_eq!(parsed.engine_type.as_deref(), Some("Video Encode"));
         assert_eq!(
             parsed.engine_key,
-            "luid_0x00000000_0x0000f0f0_phys_0_eng_7_engtype_videoencode"
+            "luid_0x00000000_0x0000f0f0_phys_1_eng_7_engtype_videoencode"
         );
+        assert_eq!(format_gpu_engine_type("3d"), "3D");
+        assert_eq!(format_gpu_engine_type("VideoDecode"), "Video Decode");
+        assert_eq!(format_gpu_engine_type("Compute_0"), "Compute 0");
+        assert_eq!(format_gpu_engine_type("Graphics_1"), "Graphics 1");
         assert!(parse_gpu_instance("not_a_gpu_instance").is_none());
         assert!(parse_gpu_instance("pid_notanumber_luid_0").is_none());
+    }
+
+    #[test]
+    fn picks_busiest_gpu_engine_and_leaves_idle_processes_blank() {
+        let samples = vec![
+            (
+                "pid_100_luid_0x00000000_0x0000f0f0_phys_0_eng_0_engtype_3D".to_string(),
+                12.5,
+            ),
+            (
+                "pid_100_luid_0x00000000_0x0000f0f0_phys_0_eng_1_engtype_Copy".to_string(),
+                2.0,
+            ),
+            // Two Copy engines combined beat 3D for PID 200.
+            (
+                "pid_200_luid_0x00000000_0x0000f0f0_phys_0_eng_0_engtype_3D".to_string(),
+                4.0,
+            ),
+            (
+                "pid_200_luid_0x00000000_0x0000f0f0_phys_0_eng_1_engtype_Copy".to_string(),
+                3.0,
+            ),
+            (
+                "pid_200_luid_0x00000000_0x0000f0f0_phys_0_eng_2_engtype_Copy".to_string(),
+                3.0,
+            ),
+            // Idle process stays blank.
+            (
+                "pid_300_luid_0x00000000_0x0000f0f0_phys_0_eng_0_engtype_3D".to_string(),
+                0.0,
+            ),
+        ];
+        let (_overall, _by_pid, engines, _adapters) = aggregate_gpu_samples(samples);
+        assert_eq!(engines.get(&100).unwrap().engine_type, "3D");
+        assert_eq!(engines.get(&200).unwrap().engine_type, "Copy");
+        assert!(!engines.contains_key(&300));
     }
 
     #[test]

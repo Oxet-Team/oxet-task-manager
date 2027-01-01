@@ -5168,6 +5168,7 @@ mod tests {
             disk_bytes_per_sec: 0.0,
             network_megabits_per_sec: None,
             gpu_percent: None,
+            gpu_engine: None,
             details: Default::default(),
         };
         let skipped = process_details(&process, DataNeeds::NONE);

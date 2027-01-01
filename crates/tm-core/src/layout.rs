@@ -1456,7 +1456,13 @@ mod tests {
         let new: Vec<&str> = set.new_parts().iter().map(|part| part.id).collect();
         assert_eq!(
             new,
-            ["process_name", "command_line", "ram_full", "ram_both"]
+            [
+                "gpu_engine",
+                "process_name",
+                "command_line",
+                "ram_full",
+                "ram_both",
+            ]
         );
         set.mark_parts_seen();
         assert!(set.new_parts().is_empty());

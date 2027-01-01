@@ -360,6 +360,18 @@ impl WindowsCollector {
                 .contains(DataNeeds::GPU)
                 .then(|| pdh.gpu_percent_by_pid.get(&pid).copied())
                 .flatten(),
+            gpu_engine: collected
+                .contains(DataNeeds::GPU)
+                .then(|| {
+                    pdh.gpu_engine_by_pid.get(&pid).map(|engine| {
+                        let index = self
+                            .devices
+                            .gpu_index(&engine.luid_key)
+                            .unwrap_or(engine.phys);
+                        format!("GPU {index} - {}", engine.engine_type)
+                    })
+                })
+                .flatten(),
             details,
         }
     }

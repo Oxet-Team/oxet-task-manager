@@ -65,6 +65,7 @@ fn process_column_style(id: &str) -> ColumnStyle {
         "cpu" => (68.0, 76.0, true),
         "ram" | "disk" | "network" => (76.0, 88.0, true),
         "gpu" => (60.0, 66.0, true),
+        "gpu_engine" => (110.0, 140.0, false),
         "pid" => (60.0, 72.0, false),
         "command_line" => (120.0, 360.0, false),
         "ram_full" => (84.0, 96.0, true),
@@ -186,6 +187,7 @@ pub(crate) fn cell_value(id: &str, process: &ProcessSnapshot, collected: DataNee
                 .map(|percent| format_gpu_percent(Some(percent))),
             "—",
         ),
+        "gpu_engine" => CellValue::Text(process.gpu_engine.clone().unwrap_or_default()),
         _ => CellValue::Missing("-"),
     }
 }
@@ -668,6 +670,7 @@ pub(crate) mod tests {
             disk_bytes_per_sec: 0.0,
             network_megabits_per_sec: None,
             gpu_percent: None,
+            gpu_engine: None,
             details: Default::default(),
         }
     }
@@ -752,6 +755,24 @@ pub(crate) mod tests {
         assert_eq!(
             cell_value("ram_both", &process, DataNeeds::NONE),
             CellValue::Waiting
+        );
+    }
+
+    #[test]
+    fn gpu_engine_shows_busiest_engine_and_leaves_idle_blank() {
+        let mut process = process(1, 0);
+        assert_eq!(
+            cell_value("gpu_engine", &process, DataNeeds::NONE),
+            CellValue::Waiting
+        );
+        assert_eq!(
+            cell_value("gpu_engine", &process, DataNeeds::ALL).into_text(),
+            (String::new(), true)
+        );
+        process.gpu_engine = Some("GPU 0 - 3D".to_string());
+        assert_eq!(
+            cell_value("gpu_engine", &process, DataNeeds::ALL).into_text(),
+            ("GPU 0 - 3D".to_string(), true)
         );
     }
 

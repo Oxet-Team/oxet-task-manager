@@ -14,6 +14,7 @@ pub enum ProcessSortColumn {
     Disk,
     Network,
     Gpu,
+    GpuEngine,
     ProcessName,
     Pid,
     CommandLine,
@@ -28,6 +29,7 @@ impl ProcessSortColumn {
             Self::Name
             | Self::Status
             | Self::Publisher
+            | Self::GpuEngine
             | Self::ProcessName
             | Self::Pid
             | Self::CommandLine => SortDirection::Ascending,
@@ -41,7 +43,7 @@ impl ProcessSortColumn {
         }
     }
 
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::Name,
         Self::Status,
         Self::Publisher,
@@ -50,6 +52,7 @@ impl ProcessSortColumn {
         Self::Disk,
         Self::Network,
         Self::Gpu,
+        Self::GpuEngine,
         Self::ProcessName,
         Self::Pid,
         Self::CommandLine,
@@ -68,6 +71,7 @@ impl ProcessSortColumn {
             Self::Disk => "disk",
             Self::Network => "network",
             Self::Gpu => "gpu",
+            Self::GpuEngine => "gpu_engine",
             Self::ProcessName => "process_name",
             Self::Pid => "pid",
             Self::CommandLine => "command_line",
@@ -156,6 +160,10 @@ pub fn sort_processes(processes: &mut [ProcessSnapshot], sort: ProcessSort) {
                 compare_optional_rates(a.network_megabits_per_sec, b.network_megabits_per_sec)
             }
             ProcessSortColumn::Gpu => compare_optional_percents(a.gpu_percent, b.gpu_percent),
+            ProcessSortColumn::GpuEngine => compare_optional_names(
+                a.gpu_engine.as_deref().unwrap_or(""),
+                b.gpu_engine.as_deref().unwrap_or(""),
+            ),
         };
         let ordered = match sort.direction {
             SortDirection::Ascending => primary,
@@ -241,6 +249,7 @@ mod tests {
             disk_bytes_per_sec: 0.0,
             network_megabits_per_sec: None,
             gpu_percent: None,
+            gpu_engine: None,
             details: Default::default(),
         }
     }

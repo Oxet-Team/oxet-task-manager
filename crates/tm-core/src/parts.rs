@@ -246,7 +246,7 @@ pub struct PartSpec {
 }
 
 /// Increase this when adding parts, and use the new value as their `since`.
-pub const CATALOG_REVISION: u32 = 4;
+pub const CATALOG_REVISION: u32 = 5;
 
 const FULL: &[BuiltIn] = &[BuiltIn::Full];
 const FULL_GAMING: &[BuiltIn] = &[BuiltIn::Full, BuiltIn::Gaming];
@@ -390,6 +390,15 @@ static CATALOG: &[PartSpec] = &[
         "GPU",
         "How much of the graphics card is used.",
         FULL_GAMING,
+        DataNeeds::GPU,
+    ),
+    spec(
+        5,
+        Area::Columns,
+        "gpu_engine",
+        "GPU engine",
+        "Which graphics card and engine it uses, such as GPU 0 - 3D.",
+        NOWHERE,
         DataNeeds::GPU,
     ),
     spec(
@@ -1768,7 +1777,13 @@ mod tests {
 
     #[test]
     fn process_name_command_line_and_full_ram_are_in_no_built_in() {
-        for id in ["process_name", "command_line", "ram_full", "ram_both"] {
+        for id in [
+            "gpu_engine",
+            "process_name",
+            "command_line",
+            "ram_full",
+            "ram_both",
+        ] {
             assert!(part(Area::Columns, id).unwrap().built_ins.is_empty());
         }
     }
