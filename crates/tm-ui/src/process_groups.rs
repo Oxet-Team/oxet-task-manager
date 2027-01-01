@@ -14,6 +14,7 @@ use tm_core::{
 
 use crate::customize::{Zone, customize_row, popup, popup_row};
 use crate::process_table::process_sort;
+use crate::search_box::SearchField;
 use crate::theme::{MENU_LIT, rgb};
 use crate::{
     DIM, FlatProcess, FlatRow, MUTED, RowKind, SELECTED_BG, SpikeApp, TABLE_BG, TEXT, View,
@@ -213,8 +214,9 @@ impl SpikeApp {
     }
 
     pub(crate) fn rebuild_rows(&mut self) {
-        let found = (!self.query.trim().is_empty()).then(|| {
-            filter_processes(&self.processes, &self.query)
+        let query = self.query.text();
+        let found = (!query.trim().is_empty()).then(|| {
+            filter_processes(&self.processes, query)
                 .iter()
                 .map(|process| process.key)
                 .collect()
@@ -295,7 +297,7 @@ impl SpikeApp {
     pub(crate) fn select_process(&mut self, key: ProcessKey) {
         self.selected = Some(key);
         self.selected_heading = None;
-        self.query_focused = false;
+        self.set_search_focus(SearchField::Processes, false);
     }
 
     /// Open Processes with a process selected and in sight.
@@ -353,7 +355,7 @@ impl SpikeApp {
             Some(RowKind::Section { id, .. }) => {
                 self.selected_heading = Some(id.clone());
                 self.selected = None;
-                self.query_focused = false;
+                self.set_search_focus(SearchField::Processes, false);
             }
             None => return,
         }
@@ -383,7 +385,7 @@ impl SpikeApp {
     /// Enter: open or close the selected row.
     pub(crate) fn toggle_selected_group(&mut self, cx: &mut Context<Self>) {
         // A search keeps everything open.
-        if !self.query.trim().is_empty() {
+        if !self.query.text().trim().is_empty() {
             return;
         }
         let Some(row) = self.selected_index().map(|index| self.rows[index].clone()) else {
@@ -403,7 +405,7 @@ impl SpikeApp {
         let Some(index) = self.selected_index() else {
             return;
         };
-        let searching = !self.query.trim().is_empty();
+        let searching = !self.query.text().trim().is_empty();
         match step(&self.rows, index, inward, searching) {
             Step::Toggle => self.toggle_selected_group(cx),
             Step::Select(index) => self.select_row(index, cx),
@@ -538,9 +540,9 @@ pub(crate) fn render_heading(
                 }
                 this.selected = None;
                 this.selected_heading = Some(id.clone());
-                this.query_focused = false;
+                this.set_search_focus(SearchField::Processes, false);
                 // A search keeps every heading open.
-                if this.query.trim().is_empty() {
+                if this.query.text().trim().is_empty() {
                     this.toggle_heading(&id, cx);
                 }
                 cx.notify();

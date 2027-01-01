@@ -138,7 +138,7 @@ impl SpikeApp {
             }
             KeyAction::Search => {
                 if let Some(field) = self.view.page().and_then(SearchField::of) {
-                    self.focus_search(field, window, cx);
+                    self.focus_search(field, true, window, cx);
                 }
             }
             KeyAction::CommandCenter => self.open_command_center(window, cx),
@@ -297,7 +297,7 @@ impl SpikeApp {
 
     fn edit_keys(&mut self, edit: Option<KeyEdit>, window: &mut Window, cx: &mut Context<Self>) {
         self.key_edit = edit;
-        self.hidden_query_focused = false;
+        self.set_search_focus(SearchField::HiddenParts, false);
         window.focus(&self.focus, cx);
         cx.notify();
     }

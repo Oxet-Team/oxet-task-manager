@@ -178,7 +178,7 @@ fn service_row(
                     return;
                 }
                 this.services_selected = Some(name.clone());
-                this.services_query_focused = false;
+                this.set_search_focus(SearchField::Services, false);
                 cx.notify();
             }),
         );

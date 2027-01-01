@@ -35,6 +35,10 @@ try {
     if (-not (Test-Path -LiteralPath $exe)) {
         throw "Release executable not found at $exe."
     }
+    $exeVersion = (Get-Item -LiteralPath $exe).VersionInfo.FileVersion
+    if ($exeVersion -ne $Version) {
+        throw "Release executable FileVersion '$exeVersion' does not match requested version '$Version'."
+    }
 
     $helpers = 'oxet-network-helper.exe', 'oxet-priority-helper.exe' |
         ForEach-Object { Join-Path $repoRoot "target\release\$_" }

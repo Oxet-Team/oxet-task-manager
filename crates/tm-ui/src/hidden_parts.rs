@@ -144,7 +144,7 @@ impl SpikeApp {
             self.layouts.active().content.hidden_parts(),
             self.performance(),
             &devices,
-            &self.hidden_query,
+            self.hidden_query.text(),
         )
     }
 
@@ -163,22 +163,17 @@ impl SpikeApp {
         self.show_notice(true, &format!("{} is back.", entry.label), cx);
     }
 
-    /// Keys on the Settings page: typing searches the hidden parts, arrows
-    /// choose one and Enter brings it back.
+    /// Keys on the Settings page: arrows choose a hidden part and Enter brings
+    /// it back. Text editing is handled by `handle_search_key`.
     pub(crate) fn handle_settings_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         if !self.hidden_query_focused {
             return;
         }
-        let modifiers = event.keystroke.modifiers;
         let count = self.hidden_entries().len();
         match event.keystroke.key.as_str() {
             "escape" => {
-                self.hidden_query.clear();
-                self.hidden_query_focused = false;
-            }
-            "backspace" => {
-                self.hidden_query.pop();
-                self.hidden_row = 0;
+                self.clear_search(SearchField::HiddenParts);
+                self.set_search_focus(SearchField::HiddenParts, false);
             }
             "down" => self.hidden_row = (self.hidden_row + 1).min(count.saturating_sub(1)),
             "up" => self.hidden_row = self.hidden_row.saturating_sub(1),
@@ -188,19 +183,7 @@ impl SpikeApp {
                     self.hidden_row = self.hidden_row.min(count.saturating_sub(2));
                 }
             }
-            _ => {
-                let typed = event
-                    .keystroke
-                    .key_char
-                    .as_deref()
-                    .filter(|typed| !typed.chars().any(char::is_control));
-                if let Some(typed) = typed
-                    && modifiers.control == modifiers.alt
-                {
-                    self.hidden_query.push_str(typed);
-                    self.hidden_row = 0;
-                }
-            }
+            _ => return,
         }
         self.hidden_reveal.set(true);
         cx.notify();

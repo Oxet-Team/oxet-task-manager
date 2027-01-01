@@ -1,15 +1,16 @@
 //! Settings > Colors: choosing colors, while the rest of Oxet shows them.
 
 use gpui::{
-    AnyElement, Bounds, Context, DispatchPhase, HitboxBehavior, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    StatefulInteractiveElement, Styled, Window, canvas, div, fill, hsla, linear_color_stop,
-    linear_gradient, point, px, size,
+    AnyElement, Bounds, ClipboardItem, Context, DispatchPhase, HitboxBehavior, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, StatefulInteractiveElement, Styled, Window, canvas, div, fill, hsla,
+    linear_color_stop, linear_gradient, point, px, size,
 };
 use tm_core::{ColorPart, Colors, Hsv, color_text, parse_color};
 
 use crate::own_commands::row_button;
-use crate::text_field::{FieldKey, TextField};
+use crate::search_box::SearchField;
+use crate::text_field::{FieldKey, TextField, field_view};
 use crate::theme::{self, WARNING, exact, in_usual_colors, rgb};
 use crate::{DIM, MUTED, SpikeApp, TEXT, flat_action_button};
 
@@ -127,7 +128,7 @@ impl SpikeApp {
     fn wait_for_color(&mut self, edit: ColorEdit, window: &mut Window, cx: &mut Context<Self>) {
         self.color_edit = Some(edit);
         self.key_edit = None;
-        self.hidden_query_focused = false;
+        self.set_search_focus(SearchField::HiddenParts, false);
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -200,6 +201,31 @@ impl SpikeApp {
         }
         // AltGr reports Control and Alt together and types a character.
         let control = modifiers.control && !modifiers.alt;
+        if control && !modifiers.shift && key == "c" {
+            if let Some(ColorEdit::Pick(picker)) = &self.color_edit {
+                let text = picker
+                    .typed
+                    .selected_text()
+                    .unwrap_or(picker.typed.text())
+                    .to_string();
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            return;
+        }
+        if control && !modifiers.shift && key == "x" {
+            let mut cut = None;
+            self.change_picker(
+                |picker| {
+                    cut = picker.typed.cut_selected();
+                    picker.use_typed(false);
+                },
+                cx,
+            );
+            if let Some(text) = cut {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            return;
+        }
         let pasted = (control && key == "v")
             .then(|| cx.read_from_clipboard().and_then(|item| item.text()))
             .flatten();
@@ -212,7 +238,7 @@ impl SpikeApp {
             |picker| {
                 if let Some(text) = &pasted {
                     picker.typed.insert(text.trim());
-                } else if picker.typed.key(key, control) == FieldKey::Ignored
+                } else if picker.typed.key(key, control, modifiers.shift) == FieldKey::Ignored
                     && let Some(typed) = typed
                 {
                     picker.typed.insert(typed);
@@ -443,7 +469,6 @@ fn picker_view(picker: &Picker, cx: &mut Context<SpikeApp>) -> AnyElement {
         .child(slider(picker, Slider::Square, cx))
         .child(slider(picker, Slider::Strip, cx));
     let wrong = parse_color(picker.typed.text()).is_none();
-    let selected = picker.typed.is_selected();
     let field = div()
         .id("color-code")
         .flex()
@@ -455,13 +480,8 @@ fn picker_view(picker: &Picker, cx: &mut Context<SpikeApp>) -> AnyElement {
         .border_color(rgb(0x4c7fb8))
         .bg(rgb(0x1c1c1c))
         .text_sm()
-        .text_color(rgb(TEXT))
         .aria_label("Color code")
-        .child(
-            div()
-                .bg(rgb(if selected { 0x2c4f72 } else { 0x1c1c1c }))
-                .child(picker.typed.shown(true, 12)),
-        );
+        .child(field_view(&picker.typed, true, ""));
     let hint = if wrong {
         div()
             .text_color(rgb(WARNING))

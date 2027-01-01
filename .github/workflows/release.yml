@@ -81,8 +81,15 @@ jobs:
           }
           if ($version -ne $cargoVersion) {
             $raw = Get-Content -LiteralPath Cargo.toml -Raw
-            $updated = [regex]::Replace($raw, '(?m)^version = "[^"]+"$', "version = `"$version`"", 1)
+            $updated = [regex]::Replace($raw, '(?m)^version = "[^"]+"(?=\r?$)', "version = `"$version`"", 1)
+            if ($updated -eq $raw) {
+              throw "Failed to update version in Cargo.toml to '$version'."
+            }
             [IO.File]::WriteAllText((Resolve-Path Cargo.toml), $updated)
+            $check = Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"$' | Select-Object -First 1
+            if (-not $check -or $check.Matches[0].Groups[1].Value -ne $version) {
+              throw "Cargo.toml version check failed: expected '$version'."
+            }
             cargo update --workspace
             if ($LASTEXITCODE -ne 0) {
               throw "cargo update --workspace failed with exit code $LASTEXITCODE."
