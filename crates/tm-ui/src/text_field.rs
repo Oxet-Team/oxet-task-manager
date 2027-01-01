@@ -145,8 +145,18 @@ impl TextField {
     }
 }
 
-/// Draws one line of text with a painted caret bar so moving the cursor never
-/// shifts surrounding characters.
+fn snap_px(value: f32, scale: f32) -> f32 {
+    (value * scale).round() / scale
+}
+
+/// Whole physical pixel width (1px at 100%/125%, 2px at 150%–200%) so the
+/// caret never looks wider on some characters than others.
+fn caret_width(scale: f32) -> f32 {
+    scale.round().max(1.0) / scale
+}
+
+/// Draws one line of text with a pixel-snapped caret bar so moving the cursor
+/// never shifts surrounding characters or changes width.
 pub(crate) fn field_view(field: &TextField, focused: bool, hint: &str) -> AnyElement {
     let empty = field.is_empty();
     let selected = focused && field.is_selected();
@@ -162,6 +172,7 @@ pub(crate) fn field_view(field: &TextField, focused: bool, hint: &str) -> AnyEle
     canvas(
         move |_, _, _| {},
         move |bounds, _, window, cx| {
+            let scale = window.scale_factor().max(1.0);
             let style = window.text_style();
             let font_size = style.font_size.to_pixels(window.rem_size());
             let line_height = window.line_height();
@@ -182,7 +193,7 @@ pub(crate) fn field_view(field: &TextField, focused: bool, hint: &str) -> AnyEle
                         .shape_line(shown.clone(), font_size, &[run], None),
                 )
             };
-            let caret_w = 1.5_f32;
+            let caret_w = caret_width(scale);
             let caret_offset = match (&line, empty) {
                 (Some(line), false) => line.x_for_index(caret),
                 _ => px(0.0),
@@ -211,14 +222,25 @@ pub(crate) fn field_view(field: &TextField, focused: bool, hint: &str) -> AnyEle
                     let _ = line.paint(text_origin, line_height, TextAlign::Left, None, window, cx);
                 }
                 if focused && !selected {
-                    let caret_h = (font_size * 1.25).min(bounds.size.height);
-                    let caret_y =
-                        bounds.origin.y + ((bounds.size.height - caret_h) * 0.5).max(px(0.0));
-                    let max_right = (bounds.right() - px(caret_w)).max(bounds.origin.x);
-                    let caret_x =
-                        (text_origin.x + caret_offset - px(0.5)).clamp(bounds.origin.x, max_right);
-                    let caret_bounds =
-                        Bounds::new(point(caret_x, caret_y), size(px(caret_w), caret_h));
+                    let caret_h = snap_px(
+                        (font_size.as_f32() * 1.25).min(bounds.size.height.as_f32()),
+                        scale,
+                    );
+                    let caret_y = snap_px(
+                        bounds.origin.y.as_f32()
+                            + ((bounds.size.height.as_f32() - caret_h) * 0.5).max(0.0),
+                        scale,
+                    );
+                    let max_right =
+                        (bounds.right().as_f32() - caret_w).max(bounds.origin.x.as_f32());
+                    let raw_x = (text_origin.x + caret_offset)
+                        .as_f32()
+                        .clamp(bounds.origin.x.as_f32(), max_right);
+                    let caret_x = snap_px(raw_x, scale);
+                    let caret_bounds = Bounds::new(
+                        point(px(caret_x), px(caret_y)),
+                        size(px(caret_w), px(caret_h)),
+                    );
                     window.paint_quad(fill(caret_bounds, caret_color));
                 }
             });
@@ -275,9 +297,17 @@ mod tests {
 
     #[test]
     fn the_caret_stays_in_view() {
-        assert_eq!(TextField::scroll_offset(40.0, 200.0, 1.5), 0.0);
-        assert_eq!(TextField::scroll_offset(250.0, 200.0, 1.5), 52.5);
-        assert_eq!(TextField::scroll_offset(0.0, 200.0, 1.5), 0.0);
+        assert_eq!(TextField::scroll_offset(40.0, 200.0, 1.0), 0.0);
+        assert_eq!(TextField::scroll_offset(250.0, 200.0, 1.0), 52.0);
+        assert_eq!(TextField::scroll_offset(0.0, 200.0, 1.0), 0.0);
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            let w = caret_width(scale);
+            let phys_w = w * scale;
+            assert!((phys_w - phys_w.round()).abs() < 1e-4, "{scale}");
+            let x = snap_px(43.27, scale);
+            let phys_x = x * scale;
+            assert!((phys_x - phys_x.round()).abs() < 1e-4, "{scale}");
+        }
     }
 
     #[test]
