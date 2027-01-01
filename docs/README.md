@@ -28,6 +28,7 @@ Processes are listed under three headings: **Apps**, **Background processes** an
 | **Power** | Estimated CPU power in watts (marked `~`), apportioned from the measured CPU package energy meter when Windows provides it. Hidden at first. |
 | **Power usage** | Estimated current power draw (`Very low` to `Very high`) from CPU, GPU and disk. Hidden at first. |
 | **Power usage trend** | Estimated power draw over the last 2 minutes (`Very low` to `Very high`). Hidden at first. |
+| **Isolation** | How Windows isolates the process (`AppContainer`, `Untrusted`, `Low`, `Restricted`, `Medium`, `High`, `System`, `Protected`, or `Partially sandboxed` for a `Medium` app group with sandboxed children). `—` when Windows denies access. Hidden at first. |
 | **RAM (full)** | All its memory, including memory shared with others. Hidden at first. |
 | **RAM (private/full)** | Both in one column, such as `250 MiB / 410 MiB`. Sorts by the first. Hidden at first. |
 | **Command line** | The full command that started it. Can contain passwords. Hidden at first. |
@@ -538,6 +539,7 @@ flowchart LR
 | Private working set, disk activity, adapters, GPU, CPU energy meter | Windows performance counters (PDH) |
 | Network per process | Windows event tracing (ETW), through the helper |
 | Efficiency mode | `ProcessPowerThrottling` |
+| Isolation | `GetProcessInformation` (`ProcessProtectionLevelInfo`) and process token (`TokenIsAppContainer`, `TokenIntegrityLevel`, `IsTokenRestricted`) |
 | Priority | `GetPriorityClass` and `SetPriorityClass` |
 | Name and publisher | Version information of the program file |
 

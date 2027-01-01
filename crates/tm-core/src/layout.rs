@@ -1461,6 +1461,7 @@ mod tests {
                 "power",
                 "power_usage",
                 "power_usage_trend",
+                "isolation",
                 "process_name",
                 "command_line",
                 "ram_full",
@@ -1764,11 +1765,16 @@ mod tests {
     #[test]
     fn needs_follow_what_is_shown() {
         let mut full = LayoutContent::built_in(BuiltIn::Full);
-        assert_eq!(full.needs(), DataNeeds::ALL.without(DataNeeds::POWER));
+        assert_eq!(
+            full.needs(),
+            DataNeeds::ALL
+                .without(DataNeeds::POWER)
+                .without(DataNeeds::ISOLATION)
+        );
         full.lists
             .get_mut(&Area::Columns)
             .unwrap()
-            .push("power".to_string());
+            .extend(["power".to_string(), "isolation".to_string()]);
         assert_eq!(full.needs(), DataNeeds::ALL);
 
         let mut simple = LayoutContent::built_in(BuiltIn::Simple);

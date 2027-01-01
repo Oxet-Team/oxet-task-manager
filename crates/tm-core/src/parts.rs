@@ -207,7 +207,8 @@ impl DataNeeds {
     pub const DETAILS: Self = Self(1 << 4);
     pub const COMMAND_LINE: Self = Self(1 << 5);
     pub const POWER: Self = Self(1 << 6);
-    pub const ALL: Self = Self((1 << 7) - 1);
+    pub const ISOLATION: Self = Self(1 << 7);
+    pub const ALL: Self = Self((1 << 8) - 1);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -247,7 +248,7 @@ pub struct PartSpec {
 }
 
 /// Increase this when adding parts, and use the new value as their `since`.
-pub const CATALOG_REVISION: u32 = 6;
+pub const CATALOG_REVISION: u32 = 7;
 
 const FULL: &[BuiltIn] = &[BuiltIn::Full];
 const FULL_GAMING: &[BuiltIn] = &[BuiltIn::Full, BuiltIn::Gaming];
@@ -428,6 +429,15 @@ static CATALOG: &[PartSpec] = &[
         "Estimated power draw over the last 2 minutes.",
         NOWHERE,
         DataNeeds::GPU,
+    ),
+    spec(
+        7,
+        Area::Columns,
+        "isolation",
+        "Isolation",
+        "How Windows isolates the process from the rest of the system.",
+        NOWHERE,
+        DataNeeds::ISOLATION,
     ),
     spec(
         1,
@@ -1810,6 +1820,7 @@ mod tests {
             "power",
             "power_usage",
             "power_usage_trend",
+            "isolation",
             "process_name",
             "command_line",
             "ram_full",

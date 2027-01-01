@@ -5,13 +5,15 @@ use std::slice;
 use std::time::{Duration, Instant};
 
 use tm_core::{
-    CpuTimes, DataNeeds, IntegrationStatus, Priority, ProcessDetails, ProcessKey, ProcessReading,
-    SystemReading, clean_description,
+    CpuTimes, DataNeeds, IntegrationStatus, Priority, ProcessDetails, ProcessIsolation, ProcessKey,
+    ProcessReading, SystemReading, clean_description,
 };
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, UNICODE_STRING};
 use windows::Win32::Security::{
-    GetTokenInformation, LookupAccountSidW, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsTokenRestricted,
+    LookupAccountSidW, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel,
+    TokenIsAppContainer, TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
@@ -27,7 +29,8 @@ use windows::Win32::System::Threading::{
     GetPriorityClass, GetProcessInformation, GetSystemTimes, IsWow64Process2, OpenProcess,
     OpenProcessToken, PROCESS_NAME_WIN32, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
-    PROCESS_QUERY_LIMITED_INFORMATION, ProcessPowerThrottling, QueryFullProcessImageNameW,
+    PROCESS_PROTECTION_LEVEL_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    ProcessPowerThrottling, ProcessProtectionLevelInfo, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowTextLengthW, GetWindowThreadProcessId,
@@ -317,6 +320,10 @@ impl WindowsCollector {
             .as_ref()
             .filter(|_| wants_details)
             .and_then(|handle| query_priority(handle.0));
+        let isolation = opened
+            .as_ref()
+            .filter(|_| collected.contains(DataNeeds::ISOLATION))
+            .and_then(|handle| query_process_isolation(handle.0));
         let private_working_set_bytes = if collected.contains(DataNeeds::PRIVATE_RAM) {
             private_ram(pid, pdh, listed.private_working_set_bytes)
         } else {
@@ -374,6 +381,7 @@ impl WindowsCollector {
                     })
                 })
                 .flatten(),
+            isolation,
             details,
         }
     }
@@ -422,6 +430,129 @@ fn query_architecture(handle: HANDLE) -> (Option<String>, Option<String>) {
         "64-bit"
     };
     (Some(architecture.to_string()), Some(platform.to_string()))
+}
+
+fn query_process_isolation(handle: HANDLE) -> Option<ProcessIsolation> {
+    if is_protected_process(handle) {
+        return Some(ProcessIsolation::Protected);
+    }
+    let mut token = HANDLE::default();
+    // SAFETY: `token` is a valid out-pointer and the process handle has query
+    // rights; the token is closed before returning.
+    unsafe { OpenProcessToken(handle, TOKEN_QUERY, &mut token) }.ok()?;
+    let token = OwnedHandle::new(token);
+
+    if is_app_container(token.0) {
+        return Some(ProcessIsolation::AppContainer);
+    }
+    let rid = token_integrity_rid(token.0)?;
+    // SAFETY: `token.0` is a live token handle opened with TOKEN_QUERY.
+    let restricted = unsafe { IsTokenRestricted(token.0) }.is_ok();
+    Some(classify_isolation(rid, restricted))
+}
+
+fn is_protected_process(handle: HANDLE) -> bool {
+    let mut info = PROCESS_PROTECTION_LEVEL_INFORMATION::default();
+    // SAFETY: `info` is valid writable memory matching ProcessProtectionLevelInfo.
+    let ok = unsafe {
+        GetProcessInformation(
+            handle,
+            ProcessProtectionLevelInfo,
+            &mut info as *mut PROCESS_PROTECTION_LEVEL_INFORMATION as *mut c_void,
+            size_of::<PROCESS_PROTECTION_LEVEL_INFORMATION>() as u32,
+        )
+    }
+    .is_ok();
+    if !ok {
+        return false;
+    }
+    // `PROTECTION_LEVEL_NONE` (0xFFFFFFFE) and `PROTECTION_LEVEL_SAME` (0xFFFFFFFF)
+    // mean not protected. Known PP / PPL protection levels are 0..=8.
+    info.ProtectionLevel.0 <= 8
+}
+
+fn is_app_container(token: HANDLE) -> bool {
+    let mut value = 0u32;
+    let mut needed = 0u32;
+    // SAFETY: `value` is valid writable memory for a 4-byte DWORD flag.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenIsAppContainer,
+            Some(&mut value as *mut u32 as *mut c_void),
+            size_of::<u32>() as u32,
+            &mut needed,
+        )
+    }
+    .is_ok();
+    ok && value != 0
+}
+
+fn token_integrity_rid(token: HANDLE) -> Option<u32> {
+    let mut needed = 0u32;
+    let _ = unsafe { GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut needed) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u8; needed as usize];
+    // SAFETY: `buffer` has `needed` writable bytes for TOKEN_MANDATORY_LABEL.
+    unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            Some(buffer.as_mut_ptr() as *mut c_void),
+            needed,
+            &mut needed,
+        )
+    }
+    .ok()?;
+    if buffer.len() < size_of::<TOKEN_MANDATORY_LABEL>() {
+        return None;
+    }
+    // SAFETY: GetTokenInformation initializes TOKEN_MANDATORY_LABEL at the start
+    // of `buffer` and its SID points within `buffer`.
+    let label =
+        unsafe { std::ptr::read_unaligned(buffer.as_ptr() as *const TOKEN_MANDATORY_LABEL) };
+    if label.Label.Sid.is_invalid() {
+        return None;
+    }
+    // SAFETY: `label.Label.Sid` is a valid SID inside `buffer`.
+    let count_ptr = unsafe { GetSidSubAuthorityCount(label.Label.Sid) };
+    if count_ptr.is_null() {
+        return None;
+    }
+    let count = unsafe { *count_ptr };
+    if count == 0 {
+        return None;
+    }
+    // SAFETY: `count - 1` is strictly less than the sub-authority count.
+    let rid_ptr = unsafe { GetSidSubAuthority(label.Label.Sid, u32::from(count - 1)) };
+    if rid_ptr.is_null() {
+        return None;
+    }
+    Some(unsafe { *rid_ptr })
+}
+
+fn classify_isolation(rid: u32, restricted: bool) -> ProcessIsolation {
+    const LOW_RID: u32 = 0x1000;
+    const MEDIUM_RID: u32 = 0x2000;
+    const HIGH_RID: u32 = 0x3000;
+    const SYSTEM_RID: u32 = 0x4000;
+    if rid < LOW_RID {
+        ProcessIsolation::Untrusted
+    } else if rid < MEDIUM_RID {
+        ProcessIsolation::Low
+    } else if rid < HIGH_RID {
+        if restricted {
+            ProcessIsolation::Restricted
+        } else {
+            ProcessIsolation::Medium
+        }
+    } else if rid < SYSTEM_RID {
+        ProcessIsolation::High
+    } else {
+        ProcessIsolation::System
+    }
 }
 
 fn query_process_user(handle: HANDLE) -> Option<String> {
@@ -1101,6 +1232,7 @@ mod tests {
         let own = own_process(&collection);
         assert_eq!(own.private_working_set_bytes, None);
         assert_eq!(own.gpu_percent, None);
+        assert_eq!(own.isolation, None);
         assert_eq!(own.network_bytes_total, None);
         assert_eq!(own.details.user_name, None);
         assert_eq!(own.details.priority, None);
@@ -1127,6 +1259,23 @@ mod tests {
         assert!(own.details.architecture.is_some());
         assert!(own.details.thread_count > 0);
         assert!(own.private_working_set_bytes.is_some());
+        assert!(own.isolation.is_some());
+    }
+
+    #[test]
+    fn classifies_integrity_rids_and_restricted_tokens() {
+        assert_eq!(
+            classify_isolation(0x0000, true),
+            ProcessIsolation::Untrusted
+        );
+        assert_eq!(classify_isolation(0x1000, true), ProcessIsolation::Low);
+        assert_eq!(
+            classify_isolation(0x2000, true),
+            ProcessIsolation::Restricted
+        );
+        assert_eq!(classify_isolation(0x2000, false), ProcessIsolation::Medium);
+        assert_eq!(classify_isolation(0x3000, false), ProcessIsolation::High);
+        assert_eq!(classify_isolation(0x4000, false), ProcessIsolation::System);
     }
 
     #[test]

@@ -187,6 +187,7 @@ mod tests {
             power_watts: None,
             power_score: 0.0,
             power_trend_score: 0.0,
+            isolation: None,
             details: Default::default(),
             parent_pid: 0,
             executable_path: None,

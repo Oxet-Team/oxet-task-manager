@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use crate::model::ProcessSnapshot;
+use crate::model::{ProcessIsolation, ProcessSnapshot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessSortColumn {
@@ -18,6 +18,7 @@ pub enum ProcessSortColumn {
     Power,
     PowerUsage,
     PowerUsageTrend,
+    Isolation,
     ProcessName,
     Pid,
     CommandLine,
@@ -33,6 +34,7 @@ impl ProcessSortColumn {
             | Self::Status
             | Self::Publisher
             | Self::GpuEngine
+            | Self::Isolation
             | Self::ProcessName
             | Self::Pid
             | Self::CommandLine => SortDirection::Ascending,
@@ -49,7 +51,7 @@ impl ProcessSortColumn {
         }
     }
 
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::Name,
         Self::Status,
         Self::Publisher,
@@ -62,6 +64,7 @@ impl ProcessSortColumn {
         Self::Power,
         Self::PowerUsage,
         Self::PowerUsageTrend,
+        Self::Isolation,
         Self::ProcessName,
         Self::Pid,
         Self::CommandLine,
@@ -84,6 +87,7 @@ impl ProcessSortColumn {
             Self::Power => "power",
             Self::PowerUsage => "power_usage",
             Self::PowerUsageTrend => "power_usage_trend",
+            Self::Isolation => "isolation",
             Self::ProcessName => "process_name",
             Self::Pid => "pid",
             Self::CommandLine => "command_line",
@@ -179,6 +183,7 @@ pub fn sort_processes(processes: &mut [ProcessSnapshot], sort: ProcessSort) {
             ProcessSortColumn::Power => compare_optional_f32(a.power_watts, b.power_watts),
             ProcessSortColumn::PowerUsage => a.power_usage().cmp(&b.power_usage()),
             ProcessSortColumn::PowerUsageTrend => a.power_usage_trend().cmp(&b.power_usage_trend()),
+            ProcessSortColumn::Isolation => compare_optional_isolation(a.isolation, b.isolation),
         };
         let ordered = match sort.direction {
             SortDirection::Ascending => primary,
@@ -237,6 +242,18 @@ fn compare_optional_f32(a: Option<f32>, b: Option<f32>) -> Ordering {
     a.unwrap_or(-1.0).total_cmp(&b.unwrap_or(-1.0))
 }
 
+fn compare_optional_isolation(
+    a: Option<ProcessIsolation>,
+    b: Option<ProcessIsolation>,
+) -> Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,6 +285,7 @@ mod tests {
             power_watts: None,
             power_score: 0.0,
             power_trend_score: 0.0,
+            isolation: None,
             details: Default::default(),
         }
     }
@@ -475,5 +493,31 @@ mod tests {
             .map(|p| p.power_usage_trend().label())
             .collect();
         assert_eq!(trend_labels, ["High", "Low", "Very low"]);
+    }
+
+    #[test]
+    fn isolation_sorts_most_isolated_first_and_missing_last() {
+        let mut processes = sample();
+        processes[0].isolation = None;
+        processes[1].isolation = Some(ProcessIsolation::Medium);
+        processes[2].isolation = Some(ProcessIsolation::AppContainer);
+        processes[3].isolation = Some(ProcessIsolation::Untrusted);
+        sort_processes(
+            &mut processes,
+            ProcessSort {
+                column: ProcessSortColumn::Isolation,
+                direction: SortDirection::Ascending,
+            },
+        );
+        let levels: Vec<Option<ProcessIsolation>> = processes.iter().map(|p| p.isolation).collect();
+        assert_eq!(
+            levels,
+            [
+                Some(ProcessIsolation::AppContainer),
+                Some(ProcessIsolation::Untrusted),
+                Some(ProcessIsolation::Medium),
+                None,
+            ]
+        );
     }
 }

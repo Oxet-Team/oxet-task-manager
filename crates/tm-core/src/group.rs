@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use crate::model::{ProcessKey, ProcessSnapshot};
+use crate::model::{ProcessIsolation, ProcessKey, ProcessSnapshot};
 use crate::query::{ProcessSort, sort_processes};
 use crate::tree::is_child_of;
 
@@ -242,6 +242,15 @@ fn aggregate_group(root: &ProcessSnapshot, members: &[ProcessSnapshot]) -> Proce
     aggregate.power_watts = has_power_watts.then_some(power_watts_total);
     aggregate.power_score = power_score_total;
     aggregate.power_trend_score = power_trend_total;
+    aggregate.isolation = if root.isolation == Some(ProcessIsolation::Medium)
+        && members
+            .iter()
+            .any(|member| member.isolation.is_some_and(ProcessIsolation::is_sandboxed))
+    {
+        Some(ProcessIsolation::PartiallySandboxed)
+    } else {
+        root.isolation
+    };
     aggregate.has_window = members.iter().any(|member| member.has_window);
     // A group row's Efficiency Mode indicator reflects whether any member is
     // currently throttled, which matches what toggling off will affect.
@@ -283,6 +292,7 @@ mod tests {
             power_watts: None,
             power_score: 0.0,
             power_trend_score: 0.0,
+            isolation: None,
             details: Default::default(),
             parent_pid,
             executable_path: None,
@@ -497,6 +507,31 @@ mod tests {
         assert_eq!(
             groups[0].aggregate.power_usage_trend(),
             PowerUsage::VeryHigh
+        );
+    }
+
+    #[test]
+    fn group_marks_medium_app_with_sandboxed_children_as_partially_sandboxed() {
+        let mut root = process(10, 0, "firefox.exe");
+        root.isolation = Some(ProcessIsolation::Medium);
+        let mut child = process(11, 10, "firefox.exe");
+        child.isolation = Some(ProcessIsolation::Untrusted);
+
+        let groups = build_process_groups(&[root, child], sort_by_cpu());
+        assert_eq!(
+            groups[0].aggregate.isolation,
+            Some(ProcessIsolation::PartiallySandboxed)
+        );
+
+        // AppContainer root keeps AppContainer even with sandboxed children.
+        let mut ac_root = process(20, 0, "app.exe");
+        ac_root.isolation = Some(ProcessIsolation::AppContainer);
+        let mut ac_child = process(21, 20, "app.exe");
+        ac_child.isolation = Some(ProcessIsolation::AppContainer);
+        let groups = build_process_groups(&[ac_root, ac_child], sort_by_cpu());
+        assert_eq!(
+            groups[0].aggregate.isolation,
+            Some(ProcessIsolation::AppContainer)
         );
     }
 }

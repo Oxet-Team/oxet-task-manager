@@ -183,6 +183,7 @@ impl RateTracker {
                 power_watts,
                 power_score,
                 power_trend_score: next_trend.unwrap_or(0.0),
+                isolation: reading.isolation,
                 details: reading.details,
             });
         }
@@ -334,6 +335,7 @@ mod tests {
             network_bytes_total: None,
             gpu_percent: None,
             gpu_engine: None,
+            isolation: None,
             details: Default::default(),
         }
     }
