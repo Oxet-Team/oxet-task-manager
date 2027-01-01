@@ -223,6 +223,7 @@ impl RateTracker {
                 power_watts: system_power_watts,
                 devices: system.devices,
                 services: system.services,
+                startup_apps: system.startup_apps,
                 integration: system.integration,
             },
             processes,
@@ -311,6 +312,7 @@ mod tests {
             power_watts: None,
             devices: Default::default(),
             services: Vec::new(),
+            startup_apps: Vec::new(),
             integration: Default::default(),
         }
     }

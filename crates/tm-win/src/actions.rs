@@ -59,6 +59,11 @@ pub fn execute(command: AppCommand) -> ActionResult {
             action,
         } => control_service(&name, &display_name, action),
         AppCommand::OpenServices => open_services(),
+        AppCommand::SetStartupAppEnabled {
+            target,
+            display_name,
+            enabled,
+        } => crate::startup::set_startup_app_enabled(&target, &display_name, enabled),
         AppCommand::SetTaskManagerReplacement { enabled } => run_elevated_helper(
             if enabled {
                 "--set-task-manager-replacement on"

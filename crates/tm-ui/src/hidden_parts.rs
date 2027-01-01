@@ -36,6 +36,7 @@ fn page_name(page: Option<Page>) -> &'static str {
         Some(Page::Performance) => "Performance",
         Some(Page::Details) => "Details",
         Some(Page::Services) => "Services",
+        Some(Page::StartupApps) => "Startup apps",
         None => "Tabs",
     }
 }
@@ -51,10 +52,14 @@ fn area_name(area: Area) -> String {
     match area {
         Area::Tabs => "Tabs".to_string(),
         Area::Bar => "Tab bar".to_string(),
-        Area::Columns | Area::DetailsColumns | Area::ServicesColumns => "Columns".to_string(),
-        Area::Toolbar | Area::DetailsToolbar | Area::ServicesToolbar | Area::PerformanceToolbar => {
-            "Toolbar".to_string()
+        Area::Columns | Area::DetailsColumns | Area::ServicesColumns | Area::StartupColumns => {
+            "Columns".to_string()
         }
+        Area::Toolbar
+        | Area::DetailsToolbar
+        | Area::ServicesToolbar
+        | Area::StartupToolbar
+        | Area::PerformanceToolbar => "Toolbar".to_string(),
         Area::Menu | Area::DetailsMenu => "Menu".to_string(),
         Area::Sections(kind) => format!("{} sections", kind_name(kind)),
         Area::Graphs(kind) => format!("{} graphs", kind_name(kind)),

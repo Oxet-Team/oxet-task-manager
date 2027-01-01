@@ -19,6 +19,7 @@ pub(crate) fn tab_view(id: &str) -> Option<View> {
         "performance" => Some(View::Performance),
         "details" => Some(View::Details),
         "services" => Some(View::Services),
+        "startup_apps" => Some(View::StartupApps),
         _ => None,
     }
 }

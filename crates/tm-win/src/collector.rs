@@ -43,6 +43,7 @@ use crate::network::NetworkMonitor;
 use crate::pdh::{PdhSample, PdhSampler};
 use crate::process_list::{self, ListedProcess};
 use crate::services::ServiceCatalog;
+use crate::startup::StartupCatalog;
 
 #[derive(Debug, Clone, Default)]
 struct StaticProcessDetails {
@@ -53,9 +54,9 @@ struct StaticProcessDetails {
 
 /// Strings from an executable's version resource.
 #[derive(Debug, Clone, Default)]
-struct VersionInfo {
-    publisher: Option<String>,
-    description: Option<String>,
+pub(crate) struct VersionInfo {
+    pub(crate) publisher: Option<String>,
+    pub(crate) description: Option<String>,
 }
 
 /// One complete raw collection from Windows.
@@ -83,6 +84,7 @@ pub struct WindowsCollector {
     pdh: Option<PdhSampler>,
     devices: DeviceCatalog,
     services: ServiceCatalog,
+    startup_apps: StartupCatalog,
     network: Option<NetworkMonitor>,
     network_totals: HashMap<ProcessKey, u64>,
     windows_dir: Option<String>,
@@ -112,6 +114,7 @@ impl WindowsCollector {
             pdh: PdhSampler::new(needs),
             devices: DeviceCatalog::new(),
             services: ServiceCatalog::new(),
+            startup_apps: StartupCatalog::new(),
             network,
             network_totals: HashMap::new(),
             windows_dir: std::env::var("SystemRoot")
@@ -156,6 +159,9 @@ impl WindowsCollector {
         system.devices = self.devices.snapshot(&pdh_sample);
         if needs.contains(DataNeeds::SERVICES) {
             system.services = self.services.snapshot();
+        }
+        if needs.contains(DataNeeds::STARTUP_APPS) {
+            system.startup_apps = self.startup_apps.snapshot();
         }
         let refresh_integration = self
             .integration_refreshed
@@ -856,6 +862,7 @@ fn collect_system(pdh: &PdhSample) -> Result<SystemReading, CollectError> {
         power_watts: pdh.power_watts,
         devices: Default::default(),
         services: Vec::new(),
+        startup_apps: Vec::new(),
         integration: Default::default(),
     })
 }
@@ -910,7 +917,7 @@ fn query_full_image_path(handle: HANDLE) -> Option<String> {
     Some(String::from_utf16_lossy(&buffer[..len]))
 }
 
-fn version_info_for_path(path: &str) -> VersionInfo {
+pub(crate) fn version_info_for_path(path: &str) -> VersionInfo {
     let Some(block) = version_block(path) else {
         return VersionInfo::default();
     };
@@ -1227,6 +1234,7 @@ mod tests {
         let collection = collector.collect(DataNeeds::NONE).unwrap();
         assert_eq!(collection.collected, DataNeeds::NONE);
         assert!(collection.system.services.is_empty());
+        assert!(collection.system.startup_apps.is_empty());
         assert_eq!(collection.system.gpu_percent, None);
         assert_eq!(collection.system.power_watts, None);
         let own = own_process(&collection);

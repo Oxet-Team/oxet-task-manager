@@ -342,6 +342,8 @@ impl LayoutContent {
             Some(LayoutError::LastDetailsIdentityColumn)
         } else if !names_rows(Area::ServicesColumns) {
             Some(LayoutError::ServiceName)
+        } else if !names_rows(Area::StartupColumns) {
+            Some(LayoutError::StartupAppName)
         } else if !present.is_empty() && self.performance.arrange(present).is_empty() {
             Some(LayoutError::LastDevice)
         } else {
@@ -426,7 +428,12 @@ impl LayoutContent {
             self.parts_mut(Area::Tabs)
                 .insert(0, "processes".to_string());
         }
-        for area in [Area::Columns, Area::DetailsColumns, Area::ServicesColumns] {
+        for area in [
+            Area::Columns,
+            Area::DetailsColumns,
+            Area::ServicesColumns,
+            Area::StartupColumns,
+        ] {
             if !self.parts(area).iter().any(|id| is_identity(area, id)) {
                 self.parts_mut(area).insert(0, "name".to_string());
             }
@@ -465,7 +472,7 @@ fn is_identity(area: Area, id: &str) -> bool {
     match area {
         Area::Columns => IDENTITY_COLUMNS.contains(&id),
         Area::DetailsColumns => DETAILS_IDENTITY_COLUMNS.contains(&id),
-        Area::ServicesColumns => id == "name",
+        Area::ServicesColumns | Area::StartupColumns => id == "name",
         _ => false,
     }
 }
@@ -516,6 +523,7 @@ pub enum LayoutError {
     LastIdentityColumn,
     LastDetailsIdentityColumn,
     ServiceName,
+    StartupAppName,
     LastDevice,
     LastLayout,
     EmptyName,
@@ -532,6 +540,7 @@ impl fmt::Display for LayoutError {
             }
             Self::LastDetailsIdentityColumn => "Keep Name or PID, so rows can be told apart.",
             Self::ServiceName => "Keep Name, so services can be told apart.",
+            Self::StartupAppName => "Keep Name, so startup apps can be told apart.",
             Self::LastDevice => "Keep at least one device.",
             Self::LastLayout => "Keep at least one layout.",
             Self::EmptyName => "Enter a name.",
@@ -727,6 +736,7 @@ impl LayoutSet {
             return Err(match area {
                 Area::DetailsColumns => LayoutError::LastDetailsIdentityColumn,
                 Area::ServicesColumns => LayoutError::ServiceName,
+                Area::StartupColumns => LayoutError::StartupAppName,
                 _ => LayoutError::LastIdentityColumn,
             });
         }
@@ -1193,7 +1203,9 @@ mod tests {
                     assert!(
                         matches!(
                             error,
-                            LayoutError::LastIdentityColumn | LayoutError::ServiceName
+                            LayoutError::LastIdentityColumn
+                                | LayoutError::ServiceName
+                                | LayoutError::StartupAppName
                         ),
                         "{:?} {}: {error}",
                         part.area,

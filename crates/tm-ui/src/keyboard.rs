@@ -77,6 +77,7 @@ pub(crate) fn tab_of(action: KeyAction) -> Option<Page> {
         KeyAction::Performance => Some(Page::Performance),
         KeyAction::Details => Some(Page::Details),
         KeyAction::Services => Some(Page::Services),
+        KeyAction::StartupApps => Some(Page::StartupApps),
         _ => None,
     }
 }
@@ -124,7 +125,8 @@ impl SpikeApp {
             KeyAction::Processes
             | KeyAction::Performance
             | KeyAction::Details
-            | KeyAction::Services => {
+            | KeyAction::Services
+            | KeyAction::StartupApps => {
                 let content = &self.layouts.active().content;
                 if let Some(view) = tab_of(action).and_then(|page| shown_tab(page, content)) {
                     self.set_view(view, window, cx);
@@ -563,11 +565,12 @@ mod tests {
         };
         assert_eq!(
             hints(&shortcuts, &set),
-            "Ctrl+1  Processes\nCtrl+2  Performance\nCtrl+3  Details\nCtrl+4  Services\nCtrl+K  Command center"
+            "Ctrl+1  Processes\nCtrl+2  Performance\nCtrl+3  Details\nCtrl+4  Services\nCtrl+5  Startup apps\nCtrl+K  Command center"
         );
         shortcuts.give(KeyAction::Details, Keys::parse("f3").unwrap());
         shortcuts.clear(KeyAction::Performance);
         set.hide(Area::Tabs, "services").unwrap();
+        set.hide(Area::Tabs, "startup_apps").unwrap();
         shortcuts.clear(KeyAction::CommandCenter);
         assert_eq!(hints(&shortcuts, &set), "Ctrl+1  Processes\nF3  Details");
     }
