@@ -39,6 +39,9 @@ pub(crate) fn part_icon(area: Area, id: &str) -> Option<&'static str> {
         (Area::ServicesToolbar, "stop") => "\u{E71A}",
         (Area::ServicesToolbar, "restart") => "\u{E72C}",
         (Area::ServicesToolbar, "open") => "\u{E8A7}",
+        (Area::StartupToolbar, "enable") => "\u{E73E}",
+        (Area::StartupToolbar, "disable") => "\u{E711}",
+        (Area::StartupToolbar, "open_location") => "\u{E838}",
         (Area::PerformanceToolbar, "tab_view") => "\u{E9D2}",
         (Area::PerformanceToolbar, "view_all") => "\u{E80A}",
         (Area::PerformanceToolbar, "all_adapters") => "\u{E839}",
@@ -226,6 +229,7 @@ mod tests {
                 Area::Toolbar
                     | Area::DetailsToolbar
                     | Area::ServicesToolbar
+                    | Area::StartupToolbar
                     | Area::PerformanceToolbar
             )
         }) {

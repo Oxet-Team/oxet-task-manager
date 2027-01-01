@@ -34,6 +34,7 @@ mod share;
 mod shared_file;
 mod shortcuts;
 mod skill;
+mod startup_page;
 mod tab_bar;
 mod text_field;
 mod theme;
@@ -103,6 +104,7 @@ use setup_file::ImportUndo;
 use share::{ShareDialog, share_view};
 #[cfg(windows)]
 pub use shortcuts::create_desktop_shortcut;
+use startup_page::startup_view;
 use tab_bar::{BarShape, bar_menu, render_tab_bar};
 use text_field::{FieldKey, TextField};
 use theme::{ACCENT_LINE, MENU_LIT, ON_ACCENT, rgb, rgba, set_colors, set_light_theme};
@@ -110,10 +112,10 @@ use tm_core::{
     ActionResult, AppCommand, Approval, Area, ColorEntries, Colors, DataNeeds, DiskDeviceSnapshot,
     EndPrompt, GpuDeviceSnapshot, GroupBy, KeyAction, Layout, LayoutSet, NetworkAccess,
     NetworkDeviceSnapshot, Page, ProcessKey, ProcessSnapshot, ProcessTarget, SavedSort,
-    ServiceAction, ServiceSnapshot, Shortcuts, Side, Snapshot, SystemSnapshot, TabBar,
-    TaskManagerIntegration, end_task_prompt, format_bytes, format_disk_rate, format_gpu_percent,
-    format_network_rate, format_percent, format_percent_header, own_command_id, parent_of,
-    process_tree,
+    ServiceAction, ServiceSnapshot, Shortcuts, Side, Snapshot, StartupAppSnapshot, StartupTarget,
+    SystemSnapshot, TabBar, TaskManagerIntegration, end_task_prompt, format_bytes,
+    format_disk_rate, format_gpu_percent, format_network_rate, format_percent,
+    format_percent_header, own_command_id, parent_of, process_tree,
 };
 use toolbar::icons_only;
 use updates::{UpdateMode, UpdateState, channel_from_pref, update_message, update_settings};
@@ -150,6 +152,7 @@ enum View {
     Performance,
     Details,
     Services,
+    StartupApps,
     Settings,
 }
 
@@ -161,6 +164,7 @@ impl View {
             View::Performance => Some(Page::Performance),
             View::Details => Some(Page::Details),
             View::Services => Some(Page::Services),
+            View::StartupApps => Some(Page::StartupApps),
             View::Settings => None,
         }
     }
@@ -172,6 +176,7 @@ impl View {
             View::Details => 2,
             View::Services => 3,
             View::Settings => 4,
+            View::StartupApps => 5,
         }
     }
 
@@ -182,6 +187,7 @@ impl View {
             2 => Some(View::Details),
             3 => Some(View::Services),
             4 => Some(View::Settings),
+            5 => Some(View::StartupApps),
             _ => None,
         }
     }
@@ -1215,9 +1221,11 @@ struct SpikeApp {
     followed: Option<ProcessKey>,
     details_scroll: UniformListScrollHandle,
     services_scroll: UniformListScrollHandle,
+    startup_scroll: UniformListScrollHandle,
     process_h_scroll: ScrollHandle,
     details_h_scroll: ScrollHandle,
     services_h_scroll: ScrollHandle,
+    startup_h_scroll: ScrollHandle,
     part_scrolls: PartScrolls,
     center_reveal: RevealRequest,
     /// The setting that the Command center opened.
@@ -1257,6 +1265,10 @@ struct SpikeApp {
     services_query: TextField,
     services_query_focused: bool,
     services_selected: Option<String>,
+    startup_query: TextField,
+    startup_query_focused: bool,
+    startup_selected: Option<StartupTarget>,
+    startup_sort: (&'static str, bool),
     layouts: LayoutSet,
     layout_store: LayoutStore,
     own_commands: CommandStore,
@@ -1513,9 +1525,11 @@ impl SpikeApp {
             followed: None,
             details_scroll: UniformListScrollHandle::new(),
             services_scroll: UniformListScrollHandle::new(),
+            startup_scroll: UniformListScrollHandle::new(),
             process_h_scroll: ScrollHandle::new(),
             details_h_scroll: ScrollHandle::new(),
             services_h_scroll: ScrollHandle::new(),
+            startup_h_scroll: ScrollHandle::new(),
             part_scrolls: PartScrolls::default(),
             center_reveal: RevealRequest::default(),
             found_setting: None,
@@ -1547,6 +1561,10 @@ impl SpikeApp {
             services_query: TextField::default(),
             services_query_focused: false,
             services_selected: None,
+            startup_query: TextField::default(),
+            startup_query_focused: false,
+            startup_selected: None,
+            startup_sort: ("name", false),
             layouts: loaded.set,
             layout_store,
             own_commands,
@@ -2203,6 +2221,121 @@ impl SpikeApp {
             .collect()
     }
 
+    fn filtered_startup_apps(&self) -> Vec<StartupAppSnapshot> {
+        let Some(snapshot) = &self.snapshot else {
+            return Vec::new();
+        };
+        let query = self.startup_query.text().trim().to_ascii_lowercase();
+        let mut apps: Vec<StartupAppSnapshot> = snapshot
+            .system
+            .startup_apps
+            .iter()
+            .filter(|item| startup_matches(item, &query))
+            .cloned()
+            .collect();
+        let (column, descending) = self.startup_sort;
+        apps.sort_by(|a, b| {
+            let primary = match column {
+                "publisher" => a
+                    .publisher
+                    .to_ascii_lowercase()
+                    .cmp(&b.publisher.to_ascii_lowercase()),
+                "status" => a.status.cmp(&b.status),
+                "source" => a.target.source.label().cmp(b.target.source.label()),
+                "command" => a
+                    .command
+                    .to_ascii_lowercase()
+                    .cmp(&b.command.to_ascii_lowercase()),
+                _ => a
+                    .name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase()),
+            };
+            let ordered = if descending {
+                primary.reverse()
+            } else {
+                primary
+            };
+            ordered
+                .then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                })
+                .then_with(|| a.target.cmp(&b.target))
+        });
+        apps
+    }
+
+    fn toggle_startup_sort(&mut self, column: &'static str, cx: &mut Context<Self>) {
+        if self.startup_sort.0 == column {
+            self.startup_sort.1 = !self.startup_sort.1;
+        } else {
+            self.startup_sort = (column, false);
+        }
+        cx.notify();
+    }
+
+    fn select_startup_row(
+        &mut self,
+        offset: isize,
+        absolute: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let apps = self.filtered_startup_apps();
+        if apps.is_empty() {
+            return;
+        }
+        let current = self
+            .startup_selected
+            .as_ref()
+            .and_then(|target| apps.iter().position(|item| &item.target == target));
+        let next = match absolute {
+            Some(0) => 0,
+            Some(_) => apps.len() - 1,
+            None => match current {
+                Some(position) => {
+                    (position as isize + offset).clamp(0, apps.len() as isize - 1) as usize
+                }
+                None => {
+                    if offset >= 0 {
+                        0
+                    } else {
+                        apps.len() - 1
+                    }
+                }
+            },
+        };
+        self.startup_selected = Some(apps[next].target.clone());
+        self.set_search_focus(SearchField::StartupApps, false);
+        self.startup_scroll
+            .scroll_to_item(next, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    fn selected_startup_app(&self) -> Option<StartupAppSnapshot> {
+        let target = self.startup_selected.as_ref()?;
+        let query = self.startup_query.text().trim().to_ascii_lowercase();
+        let apps = &self.snapshot.as_ref()?.system.startup_apps;
+        listed_startup_app(apps, target, &query).cloned()
+    }
+
+    fn set_startup_app_enabled(
+        &mut self,
+        item: &StartupAppSnapshot,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.send_command(
+            AppCommand::SetStartupAppEnabled {
+                target: item.target.clone(),
+                display_name: item.name.clone(),
+                enabled,
+            },
+            cx,
+        );
+    }
+
     fn select_details_row(
         &mut self,
         offset: isize,
@@ -2661,6 +2794,42 @@ impl SpikeApp {
             }
             return;
         }
+        if self.view == View::StartupApps {
+            match key {
+                "down" => self.select_startup_row(1, None, cx),
+                "up" => self.select_startup_row(-1, None, cx),
+                "home" => self.select_startup_row(0, Some(0), cx),
+                "end" => self.select_startup_row(0, Some(usize::MAX), cx),
+                "pageup" => self.select_startup_row(-10, None, cx),
+                "pagedown" => self.select_startup_row(10, None, cx),
+                "escape" => {
+                    if !self.startup_query.is_empty() {
+                        self.clear_search(SearchField::StartupApps);
+                    }
+                    self.set_search_focus(SearchField::StartupApps, false);
+                    cx.notify();
+                }
+                "backspace" if !control && !alt => {
+                    if !self.startup_query.is_empty()
+                        && self.startup_query.key("backspace", false, false) == FieldKey::Changed
+                    {
+                        self.after_search_change(SearchField::StartupApps, true);
+                        cx.notify();
+                    }
+                }
+                _ => {
+                    if let Some(ch) = typed
+                        && control == alt
+                    {
+                        self.set_search_focus(SearchField::StartupApps, true);
+                        self.startup_query.insert(ch);
+                        self.after_search_change(SearchField::StartupApps, false);
+                        cx.notify();
+                    }
+                }
+            }
+            return;
+        }
         match key {
             "down" => self.select_process_row(1, None, cx),
             "up" => self.select_process_row(-1, None, cx),
@@ -2926,6 +3095,7 @@ impl Render for SpikeApp {
             View::Performance => performance_view(self, compact, cx),
             View::Details => details_view(self, available, cx),
             View::Services => services_view(self, available, cx),
+            View::StartupApps => startup_view(self, available, cx),
             View::Settings => settings_view(self, compact, cx),
         };
 
@@ -4555,6 +4725,31 @@ fn listed_service<'a>(
     services
         .iter()
         .find(|service| service.name == selected && service_matches(service, query))
+}
+
+/// Whether the search on Startup apps shows an app.
+fn startup_matches(item: &StartupAppSnapshot, query: &str) -> bool {
+    query.is_empty()
+        || item.name.to_ascii_lowercase().contains(query)
+        || item.publisher.to_ascii_lowercase().contains(query)
+        || item.status.label().to_ascii_lowercase().contains(query)
+        || item
+            .target
+            .source
+            .label()
+            .to_ascii_lowercase()
+            .contains(query)
+        || item.command.to_ascii_lowercase().contains(query)
+}
+
+/// The selected startup app, unless the search hides it.
+fn listed_startup_app<'a>(
+    apps: &'a [StartupAppSnapshot],
+    selected: &StartupTarget,
+    query: &str,
+) -> Option<&'a StartupAppSnapshot> {
+    apps.iter()
+        .find(|item| &item.target == selected && startup_matches(item, query))
 }
 
 /// `value`, unless the data behind it was not collected.

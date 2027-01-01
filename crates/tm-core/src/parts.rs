@@ -31,14 +31,16 @@ pub enum Page {
     Performance,
     Details,
     Services,
+    StartupApps,
 }
 
 impl Page {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Processes,
         Self::Performance,
         Self::Details,
         Self::Services,
+        Self::StartupApps,
     ];
 
     /// ID of this page's tab.
@@ -48,6 +50,7 @@ impl Page {
             Self::Performance => "performance",
             Self::Details => "details",
             Self::Services => "services",
+            Self::StartupApps => "startup_apps",
         }
     }
 }
@@ -69,6 +72,8 @@ pub enum Area {
     DetailsMenu,
     ServicesColumns,
     ServicesToolbar,
+    StartupColumns,
+    StartupToolbar,
     PerformanceToolbar,
     /// Large blocks of a device page, from top to bottom.
     Sections(DeviceKind),
@@ -79,7 +84,7 @@ pub enum Area {
 }
 
 impl Area {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 26] = [
         Self::Tabs,
         Self::Columns,
         Self::Toolbar,
@@ -90,6 +95,8 @@ impl Area {
         Self::DetailsMenu,
         Self::ServicesColumns,
         Self::ServicesToolbar,
+        Self::StartupColumns,
+        Self::StartupToolbar,
         Self::PerformanceToolbar,
         Self::Sections(DeviceKind::Cpu),
         Self::Sections(DeviceKind::Ram),
@@ -119,6 +126,8 @@ impl Area {
             Self::DetailsMenu => "details_menu",
             Self::ServicesColumns => "services_columns",
             Self::ServicesToolbar => "services_toolbar",
+            Self::StartupColumns => "startup_columns",
+            Self::StartupToolbar => "startup_toolbar",
             Self::PerformanceToolbar => "performance_toolbar",
             Self::Sections(DeviceKind::Cpu) => "cpu_sections",
             Self::Sections(DeviceKind::Ram) => "ram_sections",
@@ -158,6 +167,7 @@ impl Area {
             Self::Columns | Self::Toolbar | Self::Menu => Some(Page::Processes),
             Self::DetailsColumns | Self::DetailsToolbar | Self::DetailsMenu => Some(Page::Details),
             Self::ServicesColumns | Self::ServicesToolbar => Some(Page::Services),
+            Self::StartupColumns | Self::StartupToolbar => Some(Page::StartupApps),
             Self::PerformanceToolbar | Self::Sections(_) | Self::Graphs(_) | Self::Numbers(_) => {
                 Some(Page::Performance)
             }
@@ -208,7 +218,8 @@ impl DataNeeds {
     pub const COMMAND_LINE: Self = Self(1 << 5);
     pub const POWER: Self = Self(1 << 6);
     pub const ISOLATION: Self = Self(1 << 7);
-    pub const ALL: Self = Self((1 << 8) - 1);
+    pub const STARTUP_APPS: Self = Self(1 << 8);
+    pub const ALL: Self = Self((1 << 9) - 1);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -248,7 +259,7 @@ pub struct PartSpec {
 }
 
 /// Increase this when adding parts, and use the new value as their `since`.
-pub const CATALOG_REVISION: u32 = 7;
+pub const CATALOG_REVISION: u32 = 8;
 
 const FULL: &[BuiltIn] = &[BuiltIn::Full];
 const FULL_GAMING: &[BuiltIn] = &[BuiltIn::Full, BuiltIn::Gaming];
@@ -312,6 +323,15 @@ static CATALOG: &[PartSpec] = &[
         "Windows services.",
         FULL,
         DataNeeds::SERVICES,
+    ),
+    spec(
+        8,
+        Area::Tabs,
+        "startup_apps",
+        "Startup apps",
+        "Apps that start with Windows.",
+        FULL,
+        DataNeeds::STARTUP_APPS,
     ),
     spec(
         1,
@@ -1003,6 +1023,87 @@ static CATALOG: &[PartSpec] = &[
         "open",
         "Open Services",
         "Opens the Windows Services app.",
+        EVERY,
+        DataNeeds::NONE,
+    ),
+    spec(
+        8,
+        Area::StartupColumns,
+        "name",
+        "Name",
+        "The startup app's name.",
+        EVERY,
+        DataNeeds::NONE,
+    ),
+    spec(
+        8,
+        Area::StartupColumns,
+        "publisher",
+        "Publisher",
+        "The company named in the program file.",
+        EVERY,
+        DataNeeds::NONE,
+    ),
+    spec(
+        8,
+        Area::StartupColumns,
+        "status",
+        "Status",
+        "Whether it starts with Windows.",
+        EVERY,
+        DataNeeds::NONE,
+    ),
+    spec(
+        8,
+        Area::StartupColumns,
+        "source",
+        "Location",
+        "Where Windows launches it from.",
+        EVERY,
+        DataNeeds::NONE,
+    ),
+    spec(
+        8,
+        Area::StartupColumns,
+        "command",
+        "Command",
+        "The command or file Windows runs at sign-in.",
+        EVERY,
+        DataNeeds::NONE,
+    ),
+    spec(
+        8,
+        Area::StartupToolbar,
+        "search",
+        "Search",
+        "Finds startup apps by name, publisher, status, location or command.",
+        EVERY,
+        DataNeeds::NONE,
+    ),
+    spec(
+        8,
+        Area::StartupToolbar,
+        "enable",
+        "Enable",
+        "Lets the selected app start with Windows.",
+        EVERY,
+        DataNeeds::NONE,
+    ),
+    spec(
+        8,
+        Area::StartupToolbar,
+        "disable",
+        "Disable",
+        "Stops the selected app from starting with Windows.",
+        EVERY,
+        DataNeeds::NONE,
+    ),
+    spec(
+        8,
+        Area::StartupToolbar,
+        "open_location",
+        "Open file location",
+        "Opens the folder of the selected startup app.",
         EVERY,
         DataNeeds::NONE,
     ),

@@ -26,6 +26,8 @@ mod priority_helper;
 mod process_list;
 #[cfg(windows)]
 mod services;
+#[cfg(windows)]
+mod startup;
 
 #[cfg(windows)]
 pub use actions::{execute, wait_for_process_exit};

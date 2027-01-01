@@ -54,6 +54,14 @@ pub(crate) fn column_style(area: Area, id: &str) -> ColumnStyle {
             "group" => plain(90.0, 210.0, false),
             _ => plain(100.0, 220.0, false),
         },
+        Area::StartupColumns => match id {
+            "name" => plain(120.0, 240.0, false),
+            "publisher" => plain(100.0, 190.0, false),
+            "status" => plain(80.0, 120.0, false),
+            "source" => plain(120.0, 210.0, false),
+            "command" => plain(140.0, 420.0, false),
+            _ => plain(100.0, 200.0, false),
+        },
         _ => process_column_style(id),
     }
 }

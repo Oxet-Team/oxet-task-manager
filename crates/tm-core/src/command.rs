@@ -1,6 +1,6 @@
 //! Commands sent from the UI to the native action worker.
 
-use crate::model::ProcessKey;
+use crate::model::{ProcessKey, StartupTarget};
 use crate::own_command::Prepared;
 use crate::priority::Priority;
 
@@ -67,6 +67,11 @@ pub enum AppCommand {
         action: ServiceAction,
     },
     OpenServices,
+    SetStartupAppEnabled {
+        target: StartupTarget,
+        display_name: String,
+        enabled: bool,
+    },
     SetTaskManagerReplacement {
         enabled: bool,
     },

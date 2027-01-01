@@ -22,6 +22,7 @@ use crate::scroll_bar::scroll_bars;
 use crate::search_box::SearchField;
 use crate::services_page::can_run;
 use crate::settings_finder::{RUN_AS_ADMIN, SETTINGS};
+use crate::startup_page::can_set_enabled;
 use crate::tab_bar::tab_look;
 use crate::text_field::{FieldKey, TextField, field_view};
 use crate::theme::{MENU_LIT, rgb};
@@ -42,6 +43,7 @@ enum Does {
     Priority(Priority),
     Service(ServiceAction),
     OpenServices,
+    StartupEnabled(bool),
     Group(GroupBy),
     Own(String),
     Layout(String),
@@ -418,6 +420,15 @@ impl SpikeApp {
             let entry = Entry::new(Kind::Action, "Open Services", Does::OpenServices);
             entries.push(entry.about("The one of Windows").also("windows"));
         }
+        if self.view == View::StartupApps {
+            let item = self.selected_startup_app();
+            for (enabled, name) in [(true, "Enable startup app"), (false, "Disable startup app")] {
+                if let Some(item) = item.as_ref().filter(|s| can_set_enabled(Some(s), enabled)) {
+                    let entry = Entry::new(Kind::Action, name, Does::StartupEnabled(enabled));
+                    entries.push(entry.about(&item.name));
+                }
+            }
+        }
         if self.view == View::Processes {
             for by in GroupBy::ALL.into_iter().filter(|by| *by != self.group_by()) {
                 let name = format!("Group by: {}", by.label());
@@ -656,6 +667,11 @@ impl SpikeApp {
                 }
             }
             Does::OpenServices => self.send_command(AppCommand::OpenServices, cx),
+            Does::StartupEnabled(enabled) => {
+                if let Some(item) = self.selected_startup_app() {
+                    self.set_startup_app_enabled(&item, enabled, cx);
+                }
+            }
             Does::Group(by) => self.set_group_by(by, cx),
             Does::Own(id) => {
                 let target = self.command_target();

@@ -153,6 +153,94 @@ impl ServiceState {
     }
 }
 
+/// Where Windows launches a startup app from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum StartupSource {
+    /// `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+    CurrentUserRun,
+    /// `HKCU\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run`
+    CurrentUserRun32,
+    /// `HKLM\Software\Microsoft\Windows\CurrentVersion\Run`
+    AllUsersRun,
+    /// `HKLM\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run`
+    AllUsersRun32,
+    /// `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`
+    CurrentUserFolder,
+    /// `%ProgramData%\Microsoft\Windows\Start Menu\Programs\Startup`
+    AllUsersFolder,
+    /// MSIX / UWP `StartupTask` under `AppModel\SystemAppData`.
+    PackagedTask,
+}
+
+impl StartupSource {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CurrentUserRun | Self::CurrentUserRun32 => "Registry (Current user)",
+            Self::AllUsersRun | Self::AllUsersRun32 => "Registry (All users)",
+            Self::CurrentUserFolder => "Startup folder (Current user)",
+            Self::AllUsersFolder => "Startup folder (All users)",
+            Self::PackagedTask => "Packaged app",
+        }
+    }
+
+    pub const fn requires_admin(self) -> bool {
+        matches!(
+            self,
+            Self::AllUsersRun | Self::AllUsersRun32 | Self::AllUsersFolder
+        )
+    }
+}
+
+/// Whether a startup app is enabled to run at sign-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub enum StartupStatus {
+    #[default]
+    Enabled,
+    Disabled,
+    EnabledByPolicy,
+    DisabledByPolicy,
+}
+
+impl StartupStatus {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Enabled => "Enabled",
+            Self::Disabled => "Disabled",
+            Self::EnabledByPolicy => "Enabled (policy)",
+            Self::DisabledByPolicy => "Disabled (policy)",
+        }
+    }
+
+    pub const fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled | Self::EnabledByPolicy)
+    }
+
+    pub const fn can_toggle(self) -> bool {
+        matches!(self, Self::Enabled | Self::Disabled)
+    }
+}
+
+/// Stable identifier for a Windows startup entry.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct StartupTarget {
+    pub source: StartupSource,
+    /// Registry value name, Startup folder file name, or `<PackageFamilyName>\<TaskId>`.
+    pub entry: String,
+}
+
+/// One app configured to start with Windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupAppSnapshot {
+    pub target: StartupTarget,
+    pub name: String,
+    pub publisher: String,
+    pub status: StartupStatus,
+    /// Raw command line, shortcut path, or package task identifier.
+    pub command: String,
+    /// Resolved executable or file path when available, for Open file location.
+    pub executable_path: Option<String>,
+}
+
 /// One installed Windows service and its current state.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ServiceSnapshot {
@@ -363,6 +451,8 @@ pub struct SystemReading {
     pub devices: DevicesSnapshot,
     /// Windows service list and state.
     pub services: Vec<ServiceSnapshot>,
+    /// Apps configured to start with Windows.
+    pub startup_apps: Vec<StartupAppSnapshot>,
     /// One-time integration status for Settings.
     pub integration: IntegrationStatus,
 }
@@ -431,6 +521,8 @@ pub struct SystemSnapshot {
     pub devices: DevicesSnapshot,
     /// Windows service list and state.
     pub services: Vec<ServiceSnapshot>,
+    /// Apps configured to start with Windows.
+    pub startup_apps: Vec<StartupAppSnapshot>,
     /// One-time integration status for Settings.
     pub integration: IntegrationStatus,
 }

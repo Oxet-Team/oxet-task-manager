@@ -1466,6 +1466,7 @@ mod tests {
             power_watts: None,
             devices: DevicesSnapshot::default(),
             services: Vec::new(),
+            startup_apps: Vec::new(),
             integration: Default::default(),
         }
     }

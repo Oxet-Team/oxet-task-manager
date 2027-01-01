@@ -110,6 +110,8 @@ const fn about(area: Area) -> &'static str {
         Area::DetailsMenu => "Right-click menu of Details",
         Area::ServicesColumns => "Columns of Services",
         Area::ServicesToolbar => "Toolbar of Services",
+        Area::StartupColumns => "Columns of Startup apps",
+        Area::StartupToolbar => "Toolbar of Startup apps",
         Area::PerformanceToolbar => "Toolbar of Performance",
         Area::Sections(_) => "Large blocks of a device page, from top to bottom",
         Area::Graphs(_) => "Small graphs under the main one",
@@ -201,11 +203,15 @@ pub(crate) fn layout_shape() -> Shape {
         ),
         field(
             "widths",
-            "Column widths of Details and Services",
+            "Column widths of Details, Services and Startup apps",
             Object(
-                [Area::DetailsColumns, Area::ServicesColumns]
-                    .map(|area| field(area.key(), about(area), widths(area)))
-                    .into(),
+                [
+                    Area::DetailsColumns,
+                    Area::ServicesColumns,
+                    Area::StartupColumns,
+                ]
+                .map(|area| field(area.key(), about(area), widths(area)))
+                .into(),
             ),
         ),
         field(

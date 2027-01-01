@@ -154,6 +154,10 @@ fn page_areas(place: &Place) -> Vec<(&'static str, Area)> {
             ("Toolbar", Area::ServicesToolbar),
             ("Columns", Area::ServicesColumns),
         ],
+        Some(Page::StartupApps) => &[
+            ("Toolbar", Area::StartupToolbar),
+            ("Columns", Area::StartupColumns),
+        ],
         Some(Page::Performance) => &[("Toolbar", Area::PerformanceToolbar)],
         None => &[],
     });
@@ -194,9 +198,9 @@ impl Zone {
         match self {
             Self::Devices => "the device list",
             Self::Area(Area::Tabs | Area::Bar) => "the tabs",
-            Self::Area(Area::Columns | Area::DetailsColumns | Area::ServicesColumns) => {
-                "the columns"
-            }
+            Self::Area(
+                Area::Columns | Area::DetailsColumns | Area::ServicesColumns | Area::StartupColumns,
+            ) => "the columns",
             Self::Area(Area::Menu | Area::DetailsMenu) => "the menu",
             Self::Area(Area::Sections(_)) => "this page",
             Self::Area(Area::Graphs(_)) => "the graphs",
@@ -1390,10 +1394,14 @@ impl Flow {
 fn part_label(content: &LayoutContent, spec: &PartSpec, scope: &Scope) -> String {
     let kind = match spec.area {
         Area::Tabs => "tab",
-        Area::Columns | Area::DetailsColumns | Area::ServicesColumns => "column",
-        Area::Toolbar | Area::DetailsToolbar | Area::ServicesToolbar | Area::PerformanceToolbar => {
-            "toolbar item"
+        Area::Columns | Area::DetailsColumns | Area::ServicesColumns | Area::StartupColumns => {
+            "column"
         }
+        Area::Toolbar
+        | Area::DetailsToolbar
+        | Area::ServicesToolbar
+        | Area::StartupToolbar
+        | Area::PerformanceToolbar => "toolbar item",
         Area::Menu | Area::DetailsMenu => "menu item",
         Area::Bar => "tab bar item",
         Area::Sections(_) => "section",
@@ -1429,7 +1437,9 @@ fn scroll_around(app: &SpikeApp, focus: Focus) -> Option<&ScrollHandle> {
         }
         Focus::Device(_) | Focus::AddTo(Zone::Devices) => return Some(&scrolls.devices),
         // The + of the columns stays put over the header.
-        Focus::AddTo(Zone::Area(Area::Columns | Area::DetailsColumns | Area::ServicesColumns)) => {
+        Focus::AddTo(Zone::Area(
+            Area::Columns | Area::DetailsColumns | Area::ServicesColumns | Area::StartupColumns,
+        )) => {
             return None;
         }
         Focus::Part(area, _) | Focus::AddTo(Zone::Area(area)) => area,
@@ -1440,6 +1450,7 @@ fn scroll_around(app: &SpikeApp, focus: Focus) -> Option<&ScrollHandle> {
         Area::Columns => Some(&app.process_h_scroll),
         Area::DetailsColumns => Some(&app.details_h_scroll),
         Area::ServicesColumns => Some(&app.services_h_scroll),
+        Area::StartupColumns => Some(&app.startup_h_scroll),
         Area::Sections(_) | Area::Graphs(_) | Area::Numbers(_) => Some(&scrolls.device_page),
         _ => None,
     }
@@ -2491,7 +2502,7 @@ mod tests {
         let columns = offered(Area::Columns);
         assert_eq!(columns[0].0, "Columns");
         assert!(columns[0].1.iter().all(|choice| choice.label() != "CPU"));
-        assert_eq!(offered(Area::Tabs)[0].1.len(), 2);
+        assert_eq!(offered(Area::Tabs)[0].1.len(), 3);
     }
 
     fn press(key: &str, control: bool, shift: bool, context: KeyContext) -> CustomizeKey {

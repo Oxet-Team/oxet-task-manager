@@ -16,6 +16,7 @@ pub(crate) enum SearchField {
     Processes,
     Details,
     Services,
+    StartupApps,
     /// The list of hidden parts in Settings, which is not a page of its own.
     HiddenParts,
 }
@@ -27,6 +28,7 @@ impl SearchField {
             Self::Processes => Some(Area::Toolbar),
             Self::Details => Some(Area::DetailsToolbar),
             Self::Services => Some(Area::ServicesToolbar),
+            Self::StartupApps => Some(Area::StartupToolbar),
             Self::HiddenParts => None,
         }
     }
@@ -36,6 +38,7 @@ impl SearchField {
             Page::Processes => Some(Self::Processes),
             Page::Details => Some(Self::Details),
             Page::Services => Some(Self::Services),
+            Page::StartupApps => Some(Self::StartupApps),
             Page::Performance => None,
         }
     }
@@ -45,6 +48,7 @@ impl SearchField {
             Self::Processes => ("tm-search", "tm-search-clear"),
             Self::Details => ("details-search", "details-search-clear"),
             Self::Services => ("services-search", "services-search-clear"),
+            Self::StartupApps => ("startup-search", "startup-search-clear"),
             Self::HiddenParts => ("hidden-search", "hidden-search-clear"),
         }
     }
@@ -54,6 +58,7 @@ impl SearchField {
             Self::Processes => "Type a name, publisher, or PID to search",
             Self::Details => "Type a name, PID, user, path, or command line to search",
             Self::Services => "Type a name, PID, description, status, or group to search",
+            Self::StartupApps => "Type a name, publisher, status, location, or command to search",
             Self::HiddenParts => "Type to find a hidden part",
         }
     }
@@ -151,6 +156,7 @@ impl SpikeApp {
             SearchField::Processes => (&self.query, self.query_focused),
             SearchField::Details => (&self.details_query, self.details_query_focused),
             SearchField::Services => (&self.services_query, self.services_query_focused),
+            SearchField::StartupApps => (&self.startup_query, self.startup_query_focused),
             SearchField::HiddenParts => (&self.hidden_query, self.hidden_query_focused),
         }
     }
@@ -164,6 +170,7 @@ impl SpikeApp {
             SearchField::Processes => &mut self.query,
             SearchField::Details => &mut self.details_query,
             SearchField::Services => &mut self.services_query,
+            SearchField::StartupApps => &mut self.startup_query,
             SearchField::HiddenParts => &mut self.hidden_query,
         }
     }
@@ -173,6 +180,7 @@ impl SpikeApp {
             View::Processes => SearchField::Processes,
             View::Details => SearchField::Details,
             View::Services => SearchField::Services,
+            View::StartupApps => SearchField::StartupApps,
             View::Settings => SearchField::HiddenParts,
             View::Performance => return None,
         };
@@ -192,6 +200,7 @@ impl SpikeApp {
             SearchField::Processes => self.query_focused = focused,
             SearchField::Details => self.details_query_focused = focused,
             SearchField::Services => self.services_query_focused = focused,
+            SearchField::StartupApps => self.startup_query_focused = focused,
             SearchField::HiddenParts => self.hidden_query_focused = focused,
         }
     }
@@ -204,7 +213,7 @@ impl SpikeApp {
                 self.hidden_row = 0;
                 self.hidden_reveal.set(true);
             }
-            SearchField::Details | SearchField::Services => {}
+            SearchField::Details | SearchField::Services | SearchField::StartupApps => {}
         }
     }
 
@@ -219,7 +228,7 @@ impl SpikeApp {
                 self.hidden_row = 0;
                 self.hidden_reveal.set(true);
             }
-            SearchField::Details | SearchField::Services => {}
+            SearchField::Details | SearchField::Services | SearchField::StartupApps => {}
         }
     }
 
