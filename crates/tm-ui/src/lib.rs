@@ -5169,6 +5169,9 @@ mod tests {
             network_megabits_per_sec: None,
             gpu_percent: None,
             gpu_engine: None,
+            power_watts: None,
+            power_score: 0.0,
+            power_trend_score: 0.0,
             details: Default::default(),
         };
         let skipped = process_details(&process, DataNeeds::NONE);

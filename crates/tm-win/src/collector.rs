@@ -141,7 +141,9 @@ impl WindowsCollector {
             .unwrap_or_default();
         // Counters need a sample or two before they have values. Without PDH
         // they never will, which counts as unavailable instead of waiting.
-        const PDH_DATA: DataNeeds = DataNeeds::GPU.union(DataNeeds::PRIVATE_RAM);
+        const PDH_DATA: DataNeeds = DataNeeds::GPU
+            .union(DataNeeds::PRIVATE_RAM)
+            .union(DataNeeds::POWER);
         let collected = match &self.pdh {
             Some(pdh) => needs.without(PDH_DATA.without(pdh.ready())),
             None => needs,
@@ -720,6 +722,7 @@ fn collect_system(pdh: &PdhSample) -> Result<SystemReading, CollectError> {
         disk_busy_percent: pdh.disk_busy_percent,
         network_percent: pdh.network_percent,
         gpu_percent: pdh.gpu_percent,
+        power_watts: pdh.power_watts,
         devices: Default::default(),
         services: Vec::new(),
         integration: Default::default(),
@@ -1094,6 +1097,7 @@ mod tests {
         assert_eq!(collection.collected, DataNeeds::NONE);
         assert!(collection.system.services.is_empty());
         assert_eq!(collection.system.gpu_percent, None);
+        assert_eq!(collection.system.power_watts, None);
         let own = own_process(&collection);
         assert_eq!(own.private_working_set_bytes, None);
         assert_eq!(own.gpu_percent, None);
@@ -1131,6 +1135,7 @@ mod tests {
         collector.collect(DataNeeds::NONE).unwrap();
         let first = collector.collect(DataNeeds::ALL).unwrap();
         assert!(!first.collected.contains(DataNeeds::GPU));
+        assert!(!first.collected.contains(DataNeeds::POWER));
         assert!(first.collected.contains(DataNeeds::DETAILS));
         // Turning something off again takes effect at once.
         let off = collector.collect(DataNeeds::DETAILS).unwrap();

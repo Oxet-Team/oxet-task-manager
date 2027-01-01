@@ -24,7 +24,12 @@ struct PreviousProcess {
     cpu_time_100ns: u64,
     disk_bytes_total: u64,
     network_bytes_total: Option<u64>,
+    power_trend_score: Option<f32>,
 }
+
+/// Time constant (seconds) for the 2-minute rolling power usage trend.
+/// After 120 s (~2 tau), ~86% of the weight comes from the last 2 minutes.
+const POWER_TREND_TAU_SECS: f64 = 60.0;
 
 impl RateTracker {
     pub fn new() -> Self {
@@ -52,6 +57,12 @@ impl RateTracker {
                 gpu.shared_memory_used_bytes = None;
             }
         }
+        if !collected.contains(DataNeeds::POWER) {
+            system.power_watts = None;
+        }
+        let system_power_watts = system
+            .power_watts
+            .filter(|watts| watts.is_finite() && *watts >= 0.0);
         self.sequence = self.sequence.wrapping_add(1);
         let elapsed_seconds = if elapsed_seconds.is_finite() && elapsed_seconds > 0.0 {
             elapsed_seconds
@@ -123,12 +134,31 @@ impl RateTracker {
                 _ => None,
             };
 
+            let power_watts = system_power_watts.map(|pkg| pkg * (cpu_percent / 100.0));
+            let power_score =
+                estimate_power_score(cpu_percent, reading.gpu_percent, disk_bytes_per_sec);
+            let next_trend = match previous {
+                Some(previous) if elapsed_seconds > 0.0 => {
+                    let trend = match previous.power_trend_score {
+                        Some(prev_trend) => {
+                            let alpha =
+                                (1.0 - (-elapsed_seconds / POWER_TREND_TAU_SECS).exp()) as f32;
+                            prev_trend + alpha * (power_score - prev_trend)
+                        }
+                        None => power_score,
+                    };
+                    Some(trend)
+                }
+                _ => None,
+            };
+
             next_processes.insert(
                 reading.key,
                 PreviousProcess {
                     cpu_time_100ns: reading.cpu_time_100ns,
                     disk_bytes_total: reading.disk_bytes_total,
                     network_bytes_total: reading.network_bytes_total,
+                    power_trend_score: next_trend,
                 },
             );
             processes.push(ProcessSnapshot {
@@ -150,6 +180,9 @@ impl RateTracker {
                 network_megabits_per_sec,
                 gpu_percent: reading.gpu_percent,
                 gpu_engine: reading.gpu_engine,
+                power_watts,
+                power_score,
+                power_trend_score: next_trend.unwrap_or(0.0),
                 details: reading.details,
             });
         }
@@ -186,6 +219,7 @@ impl RateTracker {
                 disk_busy_percent: clamp_percent(system.disk_busy_percent),
                 network_percent: clamp_percent(system.network_percent),
                 gpu_percent: clamp_percent(system.gpu_percent),
+                power_watts: system_power_watts,
                 devices: system.devices,
                 services: system.services,
                 integration: system.integration,
@@ -203,6 +237,28 @@ fn clamp_percent(value: Option<f32>) -> Option<f32> {
             0.0
         }
     })
+}
+
+/// Estimate an instantaneous power score from CPU, GPU, and disk activity.
+fn estimate_power_score(
+    cpu_percent: f32,
+    gpu_percent: Option<f32>,
+    disk_bytes_per_sec: f64,
+) -> f32 {
+    let cpu = if cpu_percent.is_finite() {
+        cpu_percent.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let gpu = gpu_percent
+        .filter(|value| value.is_finite())
+        .map_or(0.0, |value| value.clamp(0.0, 100.0));
+    let disk_mb = if disk_bytes_per_sec.is_finite() {
+        (disk_bytes_per_sec.max(0.0) / 1_000_000.0) as f32
+    } else {
+        0.0
+    };
+    cpu + 0.8 * gpu + (disk_mb * 0.25).min(15.0)
 }
 
 #[cfg(test)]
@@ -251,6 +307,7 @@ mod tests {
             disk_busy_percent: Some(12.5),
             network_percent: Some(3.0),
             gpu_percent: Some(7.0),
+            power_watts: None,
             devices: Default::default(),
             services: Vec::new(),
             integration: Default::default(),
@@ -517,5 +574,92 @@ mod tests {
         assert_eq!(waiting.system.devices.gpus[0].utilization_percent, None);
         let ready = tracker.ingest(reading(), Vec::new(), 1.0, DataNeeds::GPU);
         assert_eq!(ready.system.gpu_percent, Some(0.0));
+    }
+
+    #[test]
+    fn power_watts_apportions_measured_package_power_and_clears_when_uncollected() {
+        let mut tracker = RateTracker::new();
+        let alpha = key(10, 1);
+
+        let mut s1 = system(0, 0, 0, GIB, GIB);
+        s1.power_watts = Some(40.0);
+        tracker.ingest(
+            s1,
+            vec![process(alpha, "alpha.exe", 1_000, 100)],
+            0.0,
+            DataNeeds::POWER,
+        );
+
+        // Alpha uses 25% of total CPU while package draws 40 W => ~10.0 W.
+        let mut s2 = system(0, 2_000, 2_000, GIB, GIB);
+        s2.power_watts = Some(40.0);
+        let ready = tracker.ingest(
+            s2,
+            vec![process(alpha, "alpha.exe", 2_000, 100)],
+            1.0,
+            DataNeeds::POWER,
+        );
+        assert_eq!(ready.system.power_watts, Some(40.0));
+        assert!((ready.processes[0].power_watts.unwrap() - 10.0).abs() < 1e-4);
+
+        // Without DataNeeds::POWER, system and process watts stay None.
+        let mut s3 = system(0, 4_000, 4_000, GIB, GIB);
+        s3.power_watts = Some(40.0);
+        let off = tracker.ingest(
+            s3,
+            vec![process(alpha, "alpha.exe", 3_000, 100)],
+            1.0,
+            DataNeeds::NONE,
+        );
+        assert_eq!(off.system.power_watts, None);
+        assert_eq!(off.processes[0].power_watts, None);
+    }
+
+    #[test]
+    fn power_usage_and_trend_reflect_instant_and_sustained_load() {
+        use crate::model::PowerUsage;
+
+        let mut tracker = RateTracker::new();
+        let alpha = key(10, 1);
+
+        // Baseline tick.
+        ingest(
+            &mut tracker,
+            system(0, 0, 0, GIB, GIB),
+            vec![process(alpha, "alpha.exe", 0, 100)],
+            0.0,
+        );
+
+        // First real interval: 50% CPU => Very high, seeds trend.
+        let first = ingest(
+            &mut tracker,
+            system(0, 1_000, 1_000, GIB, GIB),
+            vec![process(alpha, "alpha.exe", 1_000, 100)],
+            1.0,
+        );
+        assert_eq!(first.processes[0].power_usage(), PowerUsage::VeryHigh);
+        assert_eq!(first.processes[0].power_usage_trend(), PowerUsage::VeryHigh);
+
+        // Suddenly idle for 1 second: instant drops to Very low, trend stays high!
+        let brief_idle = ingest(
+            &mut tracker,
+            system(0, 2_000, 2_000, GIB, GIB),
+            vec![process(alpha, "alpha.exe", 1_000, 100)],
+            1.0,
+        );
+        assert_eq!(brief_idle.processes[0].power_usage(), PowerUsage::VeryLow);
+        assert_eq!(
+            brief_idle.processes[0].power_usage_trend(),
+            PowerUsage::VeryHigh
+        );
+
+        // Stay idle for 180 seconds: trend decays down to Low/VeryLow.
+        let long_idle = ingest(
+            &mut tracker,
+            system(0, 3_000, 3_000, GIB, GIB),
+            vec![process(alpha, "alpha.exe", 1_000, 100)],
+            180.0,
+        );
+        assert!(long_idle.processes[0].power_usage_trend() <= PowerUsage::Low);
     }
 }

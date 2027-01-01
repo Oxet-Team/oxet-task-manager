@@ -206,7 +206,8 @@ impl DataNeeds {
     pub const PRIVATE_RAM: Self = Self(1 << 3);
     pub const DETAILS: Self = Self(1 << 4);
     pub const COMMAND_LINE: Self = Self(1 << 5);
-    pub const ALL: Self = Self((1 << 6) - 1);
+    pub const POWER: Self = Self(1 << 6);
+    pub const ALL: Self = Self((1 << 7) - 1);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -246,7 +247,7 @@ pub struct PartSpec {
 }
 
 /// Increase this when adding parts, and use the new value as their `since`.
-pub const CATALOG_REVISION: u32 = 5;
+pub const CATALOG_REVISION: u32 = 6;
 
 const FULL: &[BuiltIn] = &[BuiltIn::Full];
 const FULL_GAMING: &[BuiltIn] = &[BuiltIn::Full, BuiltIn::Gaming];
@@ -398,6 +399,33 @@ static CATALOG: &[PartSpec] = &[
         "gpu_engine",
         "GPU engine",
         "Which graphics card and engine it uses, such as GPU 0 - 3D.",
+        NOWHERE,
+        DataNeeds::GPU,
+    ),
+    spec(
+        6,
+        Area::Columns,
+        "power",
+        "Power",
+        "Estimated CPU power in watts (~), from the CPU energy meter when available.",
+        NOWHERE,
+        DataNeeds::POWER,
+    ),
+    spec(
+        6,
+        Area::Columns,
+        "power_usage",
+        "Power usage",
+        "Estimated current power draw from CPU, GPU and disk.",
+        NOWHERE,
+        DataNeeds::GPU,
+    ),
+    spec(
+        6,
+        Area::Columns,
+        "power_usage_trend",
+        "Power usage trend",
+        "Estimated power draw over the last 2 minutes.",
         NOWHERE,
         DataNeeds::GPU,
     ),
@@ -1779,6 +1807,9 @@ mod tests {
     fn process_name_command_line_and_full_ram_are_in_no_built_in() {
         for id in [
             "gpu_engine",
+            "power",
+            "power_usage",
+            "power_usage_trend",
             "process_name",
             "command_line",
             "ram_full",

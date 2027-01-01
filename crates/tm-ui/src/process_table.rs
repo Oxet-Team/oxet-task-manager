@@ -6,9 +6,10 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img, px,
 };
 use tm_core::{
-    Area, DataNeeds, LayoutContent, PartSpec, ProcessSnapshot, ProcessSort, ProcessSortColumn,
-    SavedSort, SortDirection, SystemSnapshot, format_bytes, format_disk_rate, format_gpu_percent,
-    format_network_rate, format_percent, format_percent_header, one_line, part,
+    Area, DataNeeds, LayoutContent, PartSpec, PowerUsage, ProcessSnapshot, ProcessSort,
+    ProcessSortColumn, SavedSort, SortDirection, SystemSnapshot, format_bytes, format_disk_rate,
+    format_estimated_watts, format_gpu_percent, format_network_rate, format_percent,
+    format_percent_header, format_power_watts_header, one_line, part,
 };
 
 use crate::customize::{Flow, Zone, editable, part_spot, with_zone_menu};
@@ -66,6 +67,9 @@ fn process_column_style(id: &str) -> ColumnStyle {
         "ram" | "disk" | "network" => (76.0, 88.0, true),
         "gpu" => (60.0, 66.0, true),
         "gpu_engine" => (110.0, 140.0, false),
+        "power" => (72.0, 86.0, true),
+        "power_usage" => (88.0, 108.0, false),
+        "power_usage_trend" => (120.0, 144.0, false),
         "pid" => (60.0, 72.0, false),
         "command_line" => (120.0, 360.0, false),
         "ram_full" => (84.0, 96.0, true),
@@ -188,6 +192,14 @@ pub(crate) fn cell_value(id: &str, process: &ProcessSnapshot, collected: DataNee
             "—",
         ),
         "gpu_engine" => CellValue::Text(process.gpu_engine.clone().unwrap_or_default()),
+        "power" => CellValue::from_option(
+            process
+                .power_watts
+                .map(|watts| format_estimated_watts(Some(watts))),
+            "—",
+        ),
+        "power_usage" => CellValue::Text(process.power_usage().label().to_string()),
+        "power_usage_trend" => CellValue::Text(process.power_usage_trend().label().to_string()),
         _ => CellValue::Missing("-"),
     }
 }
@@ -212,12 +224,25 @@ fn heat(id: &str, process: &ProcessSnapshot, total_ram: u64) -> f32 {
             .sqrt()
             .clamp(0.0, 1.0) as f32,
         "gpu" => (process.gpu_percent.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
+        "power" => (process.power_watts.unwrap_or(0.0) / 50.0).clamp(0.0, 1.0),
+        "power_usage" => power_usage_heat(process.power_usage()),
+        "power_usage_trend" => power_usage_heat(process.power_usage_trend()),
         _ => 0.0,
     };
     if raw <= 0.0005 {
         0.0
     } else {
         0.18 + 0.82 * raw.sqrt()
+    }
+}
+
+fn power_usage_heat(level: PowerUsage) -> f32 {
+    match level {
+        PowerUsage::VeryLow => 0.0,
+        PowerUsage::Low => 0.12,
+        PowerUsage::Moderate => 0.35,
+        PowerUsage::High => 0.68,
+        PowerUsage::VeryHigh => 1.0,
     }
 }
 
@@ -231,7 +256,10 @@ pub(crate) fn heat_hex(id: &str, process: &ProcessSnapshot, total_ram: u64) -> u
 }
 
 /// System total shown above a metric column's name.
-fn header_percent(id: &str, system: Option<&SystemSnapshot>) -> String {
+fn header_total(id: &str, system: Option<&SystemSnapshot>) -> String {
+    if id == "power" {
+        return format_power_watts_header(system.and_then(|system| system.power_watts));
+    }
     format_percent_header(system.and_then(|system| match id {
         "cpu" => Some(system.cpu_percent),
         "ram" | "ram_full" | "ram_both" => Some(system.memory_used_percent()),
@@ -240,6 +268,21 @@ fn header_percent(id: &str, system: Option<&SystemSnapshot>) -> String {
         "gpu" => system.gpu_percent,
         _ => None,
     }))
+}
+
+fn header_tooltip(id: &str) -> Option<&'static str> {
+    match id {
+        "power" => Some(
+            "Estimated CPU watts per process (~), apportioned from the measured CPU package energy meter shown at the top.",
+        ),
+        "power_usage" => Some(
+            "Estimated current power draw from CPU, GPU and disk activity (not a hardware sensor).",
+        ),
+        "power_usage_trend" => Some(
+            "Estimated power draw over the last 2 minutes from CPU, GPU and disk activity (not a hardware sensor).",
+        ),
+        _ => None,
+    }
 }
 
 pub(crate) fn process_sort(content: &LayoutContent) -> ProcessSort {
@@ -464,11 +507,18 @@ fn sortable_header(
                     .text_sm()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(TEXT))
-                    .child(header_percent(
+                    .child(header_total(
                         id,
                         app.snapshot.as_ref().map(|snapshot| &snapshot.system),
                     )),
             )
+            .child(div().text_xs().text_color(rgb(MUTED)).child(label));
+    } else if matches!(id, "power_usage" | "power_usage_trend") {
+        cell = cell
+            .flex_col()
+            .items_start()
+            .justify_center()
+            .child(div().text_sm().text_color(rgb(DIM)).child("Est."))
             .child(div().text_xs().text_color(rgb(MUTED)).child(label));
     } else {
         cell = cell
@@ -476,6 +526,12 @@ fn sortable_header(
             .text_xs()
             .text_color(rgb(MUTED))
             .child(label);
+    }
+    if let Some(tip) = header_tooltip(id)
+        && app.menu.is_none()
+        && !app.popup_open()
+    {
+        cell = cell.tooltip(text_tooltip(tip));
     }
     cell
 }
@@ -511,6 +567,21 @@ pub(crate) fn render_cell(
                 .into_any_element();
         }
         return cell.into_any_element();
+    }
+    if matches!(id, "power_usage" | "power_usage_trend") {
+        let color = if !known { DIM } else { TEXT };
+        return div()
+            .flex()
+            .justify_start()
+            .items_center()
+            .w(px(width))
+            .flex_shrink_0()
+            .h(px(26.0))
+            .px_2()
+            .bg(theme::exact(heat_hex(id, process, context.total_ram)))
+            .text_color(rgb(color))
+            .child(text)
+            .into_any_element();
     }
 
     let color = match id {
@@ -671,6 +742,9 @@ pub(crate) mod tests {
             network_megabits_per_sec: None,
             gpu_percent: None,
             gpu_engine: None,
+            power_watts: None,
+            power_score: 0.0,
+            power_trend_score: 0.0,
             details: Default::default(),
         }
     }
@@ -773,6 +847,39 @@ pub(crate) mod tests {
         assert_eq!(
             cell_value("gpu_engine", &process, DataNeeds::ALL).into_text(),
             ("GPU 0 - 3D".to_string(), true)
+        );
+    }
+
+    #[test]
+    fn power_columns_mark_estimates_and_wait_for_data() {
+        let mut process = process(1, 0);
+        assert_eq!(
+            cell_value("power", &process, DataNeeds::NONE),
+            CellValue::Waiting
+        );
+        assert_eq!(
+            cell_value("power", &process, DataNeeds::ALL),
+            CellValue::Missing("—")
+        );
+        process.power_watts = Some(3.46);
+        assert_eq!(
+            cell_value("power", &process, DataNeeds::ALL),
+            CellValue::Text("~3.5 W".to_string())
+        );
+
+        assert_eq!(
+            cell_value("power_usage", &process, DataNeeds::NONE),
+            CellValue::Waiting
+        );
+        process.power_score = 22.0;
+        process.power_trend_score = 10.0;
+        assert_eq!(
+            cell_value("power_usage", &process, DataNeeds::ALL),
+            CellValue::Text("High".to_string())
+        );
+        assert_eq!(
+            cell_value("power_usage_trend", &process, DataNeeds::ALL),
+            CellValue::Text("Moderate".to_string())
         );
     }
 

@@ -15,6 +15,9 @@ pub enum ProcessSortColumn {
     Network,
     Gpu,
     GpuEngine,
+    Power,
+    PowerUsage,
+    PowerUsageTrend,
     ProcessName,
     Pid,
     CommandLine,
@@ -39,11 +42,14 @@ impl ProcessSortColumn {
             | Self::RamBoth
             | Self::Disk
             | Self::Network
-            | Self::Gpu => SortDirection::Descending,
+            | Self::Gpu
+            | Self::Power
+            | Self::PowerUsage
+            | Self::PowerUsageTrend => SortDirection::Descending,
         }
     }
 
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 17] = [
         Self::Name,
         Self::Status,
         Self::Publisher,
@@ -53,6 +59,9 @@ impl ProcessSortColumn {
         Self::Network,
         Self::Gpu,
         Self::GpuEngine,
+        Self::Power,
+        Self::PowerUsage,
+        Self::PowerUsageTrend,
         Self::ProcessName,
         Self::Pid,
         Self::CommandLine,
@@ -72,6 +81,9 @@ impl ProcessSortColumn {
             Self::Network => "network",
             Self::Gpu => "gpu",
             Self::GpuEngine => "gpu_engine",
+            Self::Power => "power",
+            Self::PowerUsage => "power_usage",
+            Self::PowerUsageTrend => "power_usage_trend",
             Self::ProcessName => "process_name",
             Self::Pid => "pid",
             Self::CommandLine => "command_line",
@@ -159,11 +171,14 @@ pub fn sort_processes(processes: &mut [ProcessSnapshot], sort: ProcessSort) {
             ProcessSortColumn::Network => {
                 compare_optional_rates(a.network_megabits_per_sec, b.network_megabits_per_sec)
             }
-            ProcessSortColumn::Gpu => compare_optional_percents(a.gpu_percent, b.gpu_percent),
+            ProcessSortColumn::Gpu => compare_optional_f32(a.gpu_percent, b.gpu_percent),
             ProcessSortColumn::GpuEngine => compare_optional_names(
                 a.gpu_engine.as_deref().unwrap_or(""),
                 b.gpu_engine.as_deref().unwrap_or(""),
             ),
+            ProcessSortColumn::Power => compare_optional_f32(a.power_watts, b.power_watts),
+            ProcessSortColumn::PowerUsage => a.power_usage().cmp(&b.power_usage()),
+            ProcessSortColumn::PowerUsageTrend => a.power_usage_trend().cmp(&b.power_usage_trend()),
         };
         let ordered = match sort.direction {
             SortDirection::Ascending => primary,
@@ -218,7 +233,7 @@ fn compare_optional_rates(a: Option<f64>, b: Option<f64>) -> Ordering {
     a.unwrap_or(-1.0).total_cmp(&b.unwrap_or(-1.0))
 }
 
-fn compare_optional_percents(a: Option<f32>, b: Option<f32>) -> Ordering {
+fn compare_optional_f32(a: Option<f32>, b: Option<f32>) -> Ordering {
     a.unwrap_or(-1.0).total_cmp(&b.unwrap_or(-1.0))
 }
 
@@ -250,6 +265,9 @@ mod tests {
             network_megabits_per_sec: None,
             gpu_percent: None,
             gpu_engine: None,
+            power_watts: None,
+            power_score: 0.0,
+            power_trend_score: 0.0,
             details: Default::default(),
         }
     }
@@ -410,5 +428,52 @@ mod tests {
             }
         }
         assert_eq!(ProcessSortColumn::from_part_id("unknown"), None);
+    }
+
+    #[test]
+    fn power_columns_sort_highest_first_and_missing_watts_last() {
+        let mut processes = sample();
+        processes.truncate(3);
+        processes[0].power_watts = None;
+        processes[1].power_watts = Some(0.0);
+        processes[2].power_watts = Some(6.5);
+        sort_processes(
+            &mut processes,
+            ProcessSort {
+                column: ProcessSortColumn::Power,
+                direction: SortDirection::Descending,
+            },
+        );
+        let watts: Vec<Option<f32>> = processes.iter().map(|p| p.power_watts).collect();
+        assert_eq!(watts, [Some(6.5), Some(0.0), None]);
+
+        processes[0].power_score = 4.0; // Low
+        processes[1].power_score = 40.0; // VeryHigh
+        processes[2].power_score = 12.0; // Moderate
+        sort_processes(
+            &mut processes,
+            ProcessSort {
+                column: ProcessSortColumn::PowerUsage,
+                direction: SortDirection::Descending,
+            },
+        );
+        let labels: Vec<&str> = processes.iter().map(|p| p.power_usage().label()).collect();
+        assert_eq!(labels, ["Very high", "Moderate", "Low"]);
+
+        processes[0].power_trend_score = 1.0; // VeryLow
+        processes[1].power_trend_score = 25.0; // High
+        processes[2].power_trend_score = 5.0; // Low
+        sort_processes(
+            &mut processes,
+            ProcessSort {
+                column: ProcessSortColumn::PowerUsageTrend,
+                direction: SortDirection::Descending,
+            },
+        );
+        let trend_labels: Vec<&str> = processes
+            .iter()
+            .map(|p| p.power_usage_trend().label())
+            .collect();
+        assert_eq!(trend_labels, ["High", "Low", "Very low"]);
     }
 }

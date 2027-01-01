@@ -232,6 +232,49 @@ pub struct DevicesSnapshot {
     pub memory_standby_bytes: Option<u64>,
 }
 
+/// Estimated power draw level for a process or process group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum PowerUsage {
+    #[default]
+    VeryLow,
+    Low,
+    Moderate,
+    High,
+    VeryHigh,
+}
+
+impl PowerUsage {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::VeryLow => "Very low",
+            Self::Low => "Low",
+            Self::Moderate => "Moderate",
+            Self::High => "High",
+            Self::VeryHigh => "Very high",
+        }
+    }
+
+    /// Map a continuous estimated power score into a Task Manager-style level.
+    pub fn from_score(score: f32) -> Self {
+        let score = if score.is_finite() {
+            score.max(0.0)
+        } else {
+            0.0
+        };
+        if score >= 35.0 {
+            Self::VeryHigh
+        } else if score >= 18.0 {
+            Self::High
+        } else if score >= 8.0 {
+            Self::Moderate
+        } else if score >= 2.0 {
+            Self::Low
+        } else {
+            Self::VeryLow
+        }
+    }
+}
+
 /// One raw collection of system-wide counters.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SystemReading {
@@ -250,6 +293,8 @@ pub struct SystemReading {
     pub network_percent: Option<f32>,
     /// Overall GPU engine utilization, when available.
     pub gpu_percent: Option<f32>,
+    /// Measured CPU package power in watts from Windows Energy Meter, when available.
+    pub power_watts: Option<f32>,
     /// CPU, per-disk, per-adapter, and per-GPU details.
     pub devices: DevicesSnapshot,
     /// Windows service list and state.
@@ -315,6 +360,8 @@ pub struct SystemSnapshot {
     pub disk_busy_percent: Option<f32>,
     pub network_percent: Option<f32>,
     pub gpu_percent: Option<f32>,
+    /// Measured CPU package power in watts from Windows Energy Meter, when available.
+    pub power_watts: Option<f32>,
     pub devices: DevicesSnapshot,
     /// Windows service list and state.
     pub services: Vec<ServiceSnapshot>,
@@ -364,6 +411,13 @@ pub struct ProcessSnapshot {
     pub gpu_percent: Option<f32>,
     /// Busiest GPU and engine when the process uses a GPU, such as `GPU 0 - 3D`.
     pub gpu_engine: Option<String>,
+    /// Estimated CPU power in watts, apportioned from the CPU energy meter by
+    /// CPU share. `None` when Windows does not expose an energy meter.
+    pub power_watts: Option<f32>,
+    /// Instantaneous estimated power score derived from CPU, GPU, and disk.
+    pub power_score: f32,
+    /// Two-minute rolling estimated power score derived from recent samples.
+    pub power_trend_score: f32,
     /// Detail-view fields; protected processes leave fields empty.
     pub details: ProcessDetails,
 }
@@ -375,6 +429,16 @@ impl ProcessSnapshot {
             Some(description) => Cow::Borrowed(description),
             None => one_line(&self.name),
         }
+    }
+
+    /// Instantaneous estimated power usage level.
+    pub fn power_usage(&self) -> PowerUsage {
+        PowerUsage::from_score(self.power_score)
+    }
+
+    /// Two-minute rolling estimated power usage level.
+    pub fn power_usage_trend(&self) -> PowerUsage {
+        PowerUsage::from_score(self.power_trend_score)
     }
 }
 

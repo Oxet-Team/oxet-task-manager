@@ -25,6 +25,9 @@ Processes are listed under three headings: **Apps**, **Background processes** an
 | **PID** | The number Windows gives the process |
 | **CPU, RAM, Disk, Network, GPU** | What it uses now. The top row shows the whole PC. |
 | **GPU engine** | Which graphics card and engine it uses, such as `GPU 0 - 3D`. Hidden at first. |
+| **Power** | Estimated CPU power in watts (marked `~`), apportioned from the measured CPU package energy meter when Windows provides it. Hidden at first. |
+| **Power usage** | Estimated current power draw (`Very low` to `Very high`) from CPU, GPU and disk. Hidden at first. |
+| **Power usage trend** | Estimated power draw over the last 2 minutes (`Very low` to `Very high`). Hidden at first. |
 | **RAM (full)** | All its memory, including memory shared with others. Hidden at first. |
 | **RAM (private/full)** | Both in one column, such as `250 MiB / 410 MiB`. Sorts by the first. Hidden at first. |
 | **Command line** | The full command that started it. Can contain passwords. Hidden at first. |
@@ -451,6 +454,9 @@ These are our own definitions. They are close to Windows Task Manager, but not a
 | **Disk** | Bytes read and written per second | Share of time the disks are busy, at most 100% |
 | **Network** | Bytes sent and received, without traffic inside the PC, as Mbps | How busy the busiest adapter is |
 | **GPU** | All GPU engines it uses together, at most 100% | The busiest engine |
+| **Power** | Estimate (`~`): measured CPU package watts multiplied by its CPU share (`—` if Windows has no energy meter). Idle package power is not assigned to processes. | Measured CPU package power in watts (`\Energy Meter`) |
+| **Power usage** | Estimate (`Very low` to `Very high`) from its current CPU, GPU and disk activity | `Est.` (no hardware per-process sensor) |
+| **Power usage trend** | Estimate (`Very low` to `Very high`) smoothed over the last 2 minutes | `Est.` (no hardware per-process sensor) |
 
 - `—` means that Windows gave no value.
 - CPU, RAM, disk, threads and handles are also right for protected processes and those of other users. Only their command line, user name, priority and architecture can be missing.
@@ -529,7 +535,7 @@ flowchart LR
 | Data | Source |
 |---|---|
 | CPU, memory, disk, threads, handles | One list for all processes (`NtQuerySystemInformation`) |
-| Private working set, disk activity, adapters, GPU | Windows performance counters (PDH) |
+| Private working set, disk activity, adapters, GPU, CPU energy meter | Windows performance counters (PDH) |
 | Network per process | Windows event tracing (ETW), through the helper |
 | Efficiency mode | `ProcessPowerThrottling` |
 | Priority | `GetPriorityClass` and `SetPriorityClass` |

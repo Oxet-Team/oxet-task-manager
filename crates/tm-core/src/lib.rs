@@ -31,8 +31,8 @@ pub use devices::{
 pub use end_prompt::{EndPrompt, end_task_prompt};
 pub use find::match_rank;
 pub use format::{
-    format_bytes, format_disk_rate, format_gpu_percent, format_network_rate, format_percent,
-    format_percent_header,
+    format_bytes, format_disk_rate, format_estimated_watts, format_gpu_percent,
+    format_network_rate, format_percent, format_percent_header, format_power_watts_header,
 };
 pub use group::{ProcessCategory, ProcessGroup, build_process_groups};
 pub use keys::{KeyAction, Keys, ShortcutMistake, Shortcuts};
@@ -42,9 +42,9 @@ pub use layout::{
 };
 pub use model::{
     CpuDeviceSnapshot, CpuTimes, DevicesSnapshot, DiskDeviceSnapshot, GpuDeviceSnapshot,
-    IntegrationStatus, NetworkAccess, NetworkDeviceSnapshot, ProcessDetails, ProcessKey,
-    ProcessReading, ProcessSnapshot, ServiceSnapshot, ServiceState, Snapshot, SystemReading,
-    SystemSnapshot, TaskManagerIntegration, clean_description, one_line, reveal,
+    IntegrationStatus, NetworkAccess, NetworkDeviceSnapshot, PowerUsage, ProcessDetails,
+    ProcessKey, ProcessReading, ProcessSnapshot, ServiceSnapshot, ServiceState, Snapshot,
+    SystemReading, SystemSnapshot, TaskManagerIntegration, clean_description, one_line, reveal,
 };
 pub use outside::{Touched, device_aliases};
 pub use own_command::{

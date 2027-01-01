@@ -198,6 +198,10 @@ fn aggregate_group(root: &ProcessSnapshot, members: &[ProcessSnapshot]) -> Proce
     let mut gpu_total = 0.0_f32;
     let mut has_gpu = false;
     let mut busiest_engine: Option<(f32, &str)> = None;
+    let mut power_watts_total = 0.0_f32;
+    let mut has_power_watts = false;
+    let mut power_score_total = 0.0_f32;
+    let mut power_trend_total = 0.0_f32;
 
     for member in members {
         aggregate.cpu_percent += member.cpu_percent;
@@ -223,12 +227,21 @@ fn aggregate_group(root: &ProcessSnapshot, members: &[ProcessSnapshot]) -> Proce
                 busiest_engine = Some((busy, engine));
             }
         }
+        if let Some(watts) = member.power_watts {
+            has_power_watts = true;
+            power_watts_total += watts;
+        }
+        power_score_total += member.power_score;
+        power_trend_total += member.power_trend_score;
     }
 
     aggregate.cpu_percent = aggregate.cpu_percent.clamp(0.0, 100.0);
     aggregate.network_megabits_per_sec = has_network.then_some(network_total);
     aggregate.gpu_percent = has_gpu.then_some(gpu_total.clamp(0.0, 100.0));
     aggregate.gpu_engine = busiest_engine.map(|(_, engine)| engine.to_string());
+    aggregate.power_watts = has_power_watts.then_some(power_watts_total);
+    aggregate.power_score = power_score_total;
+    aggregate.power_trend_score = power_trend_total;
     aggregate.has_window = members.iter().any(|member| member.has_window);
     // A group row's Efficiency Mode indicator reflects whether any member is
     // currently throttled, which matches what toggling off will affect.
@@ -267,6 +280,9 @@ mod tests {
             network_megabits_per_sec: None,
             gpu_percent: None,
             gpu_engine: None,
+            power_watts: None,
+            power_score: 0.0,
+            power_trend_score: 0.0,
             details: Default::default(),
             parent_pid,
             executable_path: None,
@@ -459,5 +475,28 @@ mod tests {
         };
         assert_eq!(category(1), ProcessCategory::Background);
         assert_eq!(category(2), ProcessCategory::Windows);
+    }
+
+    #[test]
+    fn group_sums_power_watts_usage_and_trend() {
+        use crate::model::PowerUsage;
+
+        let mut root = process(10, 0, "browser.exe");
+        root.power_watts = Some(1.5);
+        root.power_score = 5.0; // Low
+        root.power_trend_score = 10.0; // Moderate
+        let mut child = process(11, 10, "browser.exe");
+        child.power_watts = Some(2.5);
+        child.power_score = 15.0; // Moderate; combined 20.0 => High
+        child.power_trend_score = 26.0; // High; combined 36.0 => VeryHigh
+
+        let groups = build_process_groups(&[root, child], sort_by_cpu());
+        assert_eq!(groups.len(), 1);
+        assert!((groups[0].aggregate.power_watts.unwrap() - 4.0).abs() < 1e-4);
+        assert_eq!(groups[0].aggregate.power_usage(), PowerUsage::High);
+        assert_eq!(
+            groups[0].aggregate.power_usage_trend(),
+            PowerUsage::VeryHigh
+        );
     }
 }

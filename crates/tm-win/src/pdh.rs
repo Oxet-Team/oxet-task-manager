@@ -33,6 +33,7 @@ const MEM_STANDBY_RESERVE_PATH: &str = r"\Memory\Standby Cache Reserve Bytes";
 const MEM_STANDBY_CORE_PATH: &str = r"\Memory\Standby Cache Core Bytes";
 const PROCESS_PRIVATE_WS_PATH: &str = r"\Process(*)\Working Set - Private";
 const PROCESS_ID_PATH: &str = r"\Process(*)\ID Process";
+const ENERGY_POWER_PATH: &str = r"\Energy Meter(*)\Power";
 
 #[derive(Debug, Clone, Default)]
 pub struct DiskPdh {
@@ -73,6 +74,8 @@ pub struct PdhSample {
     pub gpu_percent: Option<f32>,
     pub gpu_percent_by_pid: HashMap<u32, f32>,
     pub gpu_engine_by_pid: HashMap<u32, ProcessGpuEngine>,
+    /// Measured CPU package power in watts from `\Energy Meter(*)\Power`.
+    pub power_watts: Option<f32>,
     pub private_working_set_by_pid: HashMap<u32, u64>,
     pub disk_instances: HashMap<u32, DiskPdh>,
     pub network_instances: HashMap<String, NetworkPdh>,
@@ -109,10 +112,12 @@ pub struct PdhSampler {
     mem_standby_core: Option<PDH_HCOUNTER>,
     process_private_ws: Option<PDH_HCOUNTER>,
     process_id: Option<PDH_HCOUNTER>,
+    energy_power: Option<PDH_HCOUNTER>,
     needs: DataNeeds,
     /// Query collections since each group of counters was added.
     gpu_collections: u32,
     private_ram_collections: u32,
+    power_collections: u32,
 }
 
 impl PdhSampler {
@@ -147,9 +152,11 @@ impl PdhSampler {
             mem_standby_core: add_counter(query, MEM_STANDBY_CORE_PATH),
             process_private_ws: None,
             process_id: None,
+            energy_power: None,
             needs: DataNeeds::NONE,
             gpu_collections: 0,
             private_ram_collections: 0,
+            power_collections: 0,
         };
         sampler.set_needs(needs);
 
@@ -164,8 +171,11 @@ impl PdhSampler {
     /// counters that are part of the query.
     pub fn set_needs(&mut self, needs: DataNeeds) {
         let changed = |need: DataNeeds| needs.contains(need) != self.needs.contains(need);
-        let (gpu_changed, private_ram_changed) =
-            (changed(DataNeeds::GPU), changed(DataNeeds::PRIVATE_RAM));
+        let (gpu_changed, private_ram_changed, power_changed) = (
+            changed(DataNeeds::GPU),
+            changed(DataNeeds::PRIVATE_RAM),
+            changed(DataNeeds::POWER),
+        );
         if gpu_changed {
             let wanted = needs.contains(DataNeeds::GPU);
             for (counter, path) in [
@@ -187,16 +197,27 @@ impl PdhSampler {
             }
             self.private_ram_collections = 0;
         }
+        if power_changed {
+            let wanted = needs.contains(DataNeeds::POWER);
+            switch_counter(
+                self.query,
+                &mut self.energy_power,
+                ENERGY_POWER_PATH,
+                wanted,
+            );
+            self.power_collections = 0;
+        }
         self.needs = needs;
     }
 
     fn count_collection(&mut self) {
         self.gpu_collections = self.gpu_collections.saturating_add(1);
         self.private_ram_collections = self.private_ram_collections.saturating_add(1);
+        self.power_collections = self.power_collections.saturating_add(1);
     }
 
-    /// Optional data the last sample has real values for. GPU use is a rate
-    /// and needs two collections.
+    /// Optional data the last sample has real values for. GPU use and energy
+    /// meter power are rates and need two collections.
     pub fn ready(&self) -> DataNeeds {
         let mut ready = DataNeeds::NONE;
         if self.needs.contains(DataNeeds::GPU) && self.gpu_collections >= 2 {
@@ -204,6 +225,9 @@ impl PdhSampler {
         }
         if self.needs.contains(DataNeeds::PRIVATE_RAM) && self.private_ram_collections >= 1 {
             ready = ready.union(DataNeeds::PRIVATE_RAM);
+        }
+        if self.needs.contains(DataNeeds::POWER) && self.power_collections >= 2 {
+            ready = ready.union(DataNeeds::POWER);
         }
         ready
     }
@@ -262,6 +286,9 @@ impl PdhSampler {
 
         let private_working_set_by_pid =
             process_private_working_set(self.process_private_ws, self.process_id);
+        let power_watts = self
+            .energy_power
+            .and_then(|counter| aggregate_energy_power_watts(read_array(counter)));
 
         let memory_cached_bytes = self.mem_cache.and_then(read_scalar).map(bytes_from_f64);
         let memory_modified_bytes = self.mem_modified.and_then(read_scalar).map(bytes_from_f64);
@@ -285,6 +312,7 @@ impl PdhSampler {
             gpu_percent,
             gpu_percent_by_pid,
             gpu_engine_by_pid,
+            power_watts,
             private_working_set_by_pid,
             disk_instances,
             network_instances,
@@ -793,6 +821,53 @@ fn process_private_working_set(
     result
 }
 
+/// Convert `\Energy Meter(*)\Power` samples (in milliwatts) to total CPU
+/// package watts. Prefers `*_pkg` package domains so per-core sub-domains are
+/// not double-counted, falling back to `*_core`/`*_pp0`, `_total`, or all
+/// non-total positive instances when package domains are absent.
+fn aggregate_energy_power_watts(samples: impl IntoIterator<Item = (String, f64)>) -> Option<f32> {
+    let mut pkg_mw = 0.0_f64;
+    let mut has_pkg = false;
+    let mut core_mw = 0.0_f64;
+    let mut has_core = false;
+    let mut total_mw = None;
+    let mut other_mw = 0.0_f64;
+    let mut has_other = false;
+
+    for (name, value) in samples {
+        if !value.is_finite() || value <= 0.0 {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if lower == "_total" {
+            total_mw = Some(value);
+        } else if lower.ends_with("_pkg") || lower.contains("_pkg_") {
+            pkg_mw += value;
+            has_pkg = true;
+        } else if lower.ends_with("_core") || lower.ends_with("_pp0") {
+            core_mw += value;
+            has_core = true;
+        } else {
+            other_mw += value;
+            has_other = true;
+        }
+    }
+
+    let milliwatts = if has_pkg {
+        Some(pkg_mw)
+    } else if has_core {
+        Some(core_mw)
+    } else if let Some(total) = total_mw {
+        Some(total)
+    } else if has_other {
+        Some(other_mw)
+    } else {
+        None
+    };
+
+    milliwatts.map(|mw| (mw / 1000.0) as f32)
+}
+
 fn wide_string(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -885,6 +960,36 @@ mod tests {
         assert_eq!(index, 1);
         assert_eq!(letters, vec!["C:".to_string(), "E:".to_string()]);
         assert!(parse_disk_instance("_Total").is_none());
+    }
+
+    #[test]
+    fn aggregates_energy_meter_package_watts_without_double_counting_cores() {
+        let samples = vec![
+            ("rapl_package0_core0_core".to_string(), 5_000.0),
+            ("rapl_package0_core1_core".to_string(), 4_500.0),
+            ("rapl_package0_pkg".to_string(), 28_500.0),
+            ("_total".to_string(), 0.0),
+        ];
+        let watts = aggregate_energy_power_watts(samples).expect("package power");
+        assert!((watts - 28.5).abs() < 1e-4);
+
+        // Multi-socket systems sum both packages.
+        let dual = vec![
+            ("rapl_package0_pkg".to_string(), 30_000.0),
+            ("rapl_package1_pkg".to_string(), 25_000.0),
+        ];
+        assert!((aggregate_energy_power_watts(dual).unwrap() - 55.0).abs() < 1e-4);
+
+        // Fallback to _total when only _total is positive.
+        assert_eq!(
+            aggregate_energy_power_watts(vec![("_total".to_string(), 12_000.0)]),
+            Some(12.0)
+        );
+        // All zero or empty => None.
+        assert_eq!(
+            aggregate_energy_power_watts(vec![("_total".to_string(), 0.0)]),
+            None
+        );
     }
 
     #[test]
