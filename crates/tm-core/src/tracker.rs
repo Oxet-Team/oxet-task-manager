@@ -149,6 +149,7 @@ impl RateTracker {
                 disk_bytes_per_sec,
                 network_megabits_per_sec,
                 gpu_percent: reading.gpu_percent,
+                gpu_engine: reading.gpu_engine,
                 details: reading.details,
             });
         }
@@ -275,6 +276,7 @@ mod tests {
             disk_bytes_total: 0,
             network_bytes_total: None,
             gpu_percent: None,
+            gpu_engine: None,
             details: Default::default(),
         }
     }

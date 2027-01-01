@@ -197,6 +197,7 @@ fn aggregate_group(root: &ProcessSnapshot, members: &[ProcessSnapshot]) -> Proce
     let mut has_network = false;
     let mut gpu_total = 0.0_f32;
     let mut has_gpu = false;
+    let mut busiest_engine: Option<(f32, &str)> = None;
 
     for member in members {
         aggregate.cpu_percent += member.cpu_percent;
@@ -216,11 +217,18 @@ fn aggregate_group(root: &ProcessSnapshot, members: &[ProcessSnapshot]) -> Proce
             has_gpu = true;
             gpu_total += gpu;
         }
+        if let Some(engine) = member.gpu_engine.as_deref() {
+            let busy = member.gpu_percent.unwrap_or(0.0);
+            if busiest_engine.is_none_or(|(best, _)| busy > best) {
+                busiest_engine = Some((busy, engine));
+            }
+        }
     }
 
     aggregate.cpu_percent = aggregate.cpu_percent.clamp(0.0, 100.0);
     aggregate.network_megabits_per_sec = has_network.then_some(network_total);
     aggregate.gpu_percent = has_gpu.then_some(gpu_total.clamp(0.0, 100.0));
+    aggregate.gpu_engine = busiest_engine.map(|(_, engine)| engine.to_string());
     aggregate.has_window = members.iter().any(|member| member.has_window);
     // A group row's Efficiency Mode indicator reflects whether any member is
     // currently throttled, which matches what toggling off will affect.
@@ -258,6 +266,7 @@ mod tests {
             disk_bytes_per_sec: 0.0,
             network_megabits_per_sec: None,
             gpu_percent: None,
+            gpu_engine: None,
             details: Default::default(),
             parent_pid,
             executable_path: None,
@@ -299,6 +308,7 @@ mod tests {
         firefox_child.cpu_percent = 2.0;
         firefox_child.working_set_bytes = Some(500);
         firefox_child.gpu_percent = Some(3.0);
+        firefox_child.gpu_engine = Some("GPU 0 - 3D".to_string());
         let mut helper_child = process(202, 200, "plugin-container.exe");
         helper_child.cpu_percent = 1.0;
         // Independently launched from Explorer: must stay its own group.
@@ -322,6 +332,7 @@ mod tests {
         assert!((firefox.aggregate.cpu_percent - 6.0).abs() < 1e-4);
         assert_eq!(firefox.aggregate.working_set_bytes, Some(500));
         assert_eq!(firefox.aggregate.gpu_percent, Some(3.0));
+        assert_eq!(firefox.aggregate.gpu_engine.as_deref(), Some("GPU 0 - 3D"));
 
         // DiscordSystemHelper/Discord_clips-style helper launched by an app but
         // with a different executable name must stay a Background process.

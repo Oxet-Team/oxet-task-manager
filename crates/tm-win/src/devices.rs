@@ -119,6 +119,14 @@ impl DeviceCatalog {
         self.refresh();
     }
 
+    /// Display index (`GPU 0`, `GPU 1`, ...) for a normalized adapter LUID key.
+    pub fn gpu_index(&self, luid_key: &str) -> Option<u32> {
+        self.gpus
+            .iter()
+            .find(|gpu| gpu.key == luid_key)
+            .map(|gpu| gpu.index)
+    }
+
     fn refresh(&mut self) {
         let cpu_key = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0";
         self.cpu_name = registry_string(cpu_key, "ProcessorNameString")
