@@ -1463,6 +1463,7 @@ mod tests {
             disk_busy_percent: None,
             network_percent: None,
             gpu_percent: None,
+            power_watts: None,
             devices: DevicesSnapshot::default(),
             services: Vec::new(),
             integration: Default::default(),

@@ -75,6 +75,35 @@ pub fn format_gpu_percent(value: Option<f32>) -> String {
     }
 }
 
+/// Format measured CPU package power for a column header, such as `29 W`.
+pub fn format_power_watts_header(value: Option<f32>) -> String {
+    match value {
+        Some(value) if value.is_finite() && value >= 0.0 => {
+            if value < 10.0 {
+                format!("{value:.1} W")
+            } else {
+                format!("{value:.0} W")
+            }
+        }
+        _ => "—".to_string(),
+    }
+}
+
+/// Format estimated per-process CPU power, always prefixed with `~` to mark it
+/// as an estimate.
+pub fn format_estimated_watts(value: Option<f32>) -> String {
+    match value {
+        Some(value) if value.is_finite() && value >= 0.0 => {
+            if value >= 100.0 {
+                format!("~{value:.0} W")
+            } else {
+                format!("~{value:.1} W")
+            }
+        }
+        _ => "—".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,5 +149,16 @@ mod tests {
         assert_eq!(format_network_rate(None), "—");
         assert_eq!(format_gpu_percent(Some(6.5)), "6.5%");
         assert_eq!(format_gpu_percent(None), "—");
+
+        assert_eq!(format_power_watts_header(Some(28.7)), "29 W");
+        assert_eq!(format_power_watts_header(Some(4.26)), "4.3 W");
+        assert_eq!(format_power_watts_header(None), "—");
+        assert_eq!(format_power_watts_header(Some(-1.0)), "—");
+
+        assert_eq!(format_estimated_watts(Some(0.0)), "~0.0 W");
+        assert_eq!(format_estimated_watts(Some(2.44)), "~2.4 W");
+        assert_eq!(format_estimated_watts(Some(125.3)), "~125 W");
+        assert_eq!(format_estimated_watts(None), "—");
+        assert_eq!(format_estimated_watts(Some(f32::NAN)), "—");
     }
 }

@@ -1458,6 +1458,9 @@ mod tests {
             new,
             [
                 "gpu_engine",
+                "power",
+                "power_usage",
+                "power_usage_trend",
                 "process_name",
                 "command_line",
                 "ram_full",
@@ -1760,13 +1763,23 @@ mod tests {
 
     #[test]
     fn needs_follow_what_is_shown() {
-        assert_eq!(
-            LayoutContent::built_in(BuiltIn::Full).needs(),
-            DataNeeds::ALL
-        );
+        let mut full = LayoutContent::built_in(BuiltIn::Full);
+        assert_eq!(full.needs(), DataNeeds::ALL.without(DataNeeds::POWER));
+        full.lists
+            .get_mut(&Area::Columns)
+            .unwrap()
+            .push("power".to_string());
+        assert_eq!(full.needs(), DataNeeds::ALL);
+
         let mut simple = LayoutContent::built_in(BuiltIn::Simple);
         set_list(&mut simple, Area::Tabs, &["processes"]);
         assert_eq!(simple.needs(), DataNeeds::PRIVATE_RAM);
+        simple
+            .lists
+            .get_mut(&Area::Columns)
+            .unwrap()
+            .push("power_usage".to_string());
+        assert_eq!(simple.needs(), DataNeeds::PRIVATE_RAM.union(DataNeeds::GPU));
         // Columns are not on screen without their tab.
         set_list(&mut simple, Area::Tabs, &["services"]);
         assert_eq!(simple.needs(), DataNeeds::SERVICES);
