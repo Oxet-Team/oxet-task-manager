@@ -34,6 +34,7 @@ pub(crate) fn part_icon(area: Area, id: &str) -> Option<&'static str> {
         (Area::Toolbar, "end") => "\u{E733}",
         (Area::Toolbar, "efficiency") => "\u{F1E8}",
         (Area::Toolbar, "network_activate") => "\u{E774}",
+        (Area::Toolbar, "preview") => "\u{E8A0}",
         (Area::Toolbar | Area::PerformanceToolbar, "pause") => "\u{E769}",
         (Area::ServicesToolbar, "start") => "\u{E768}",
         (Area::ServicesToolbar, "stop") => "\u{E71A}",

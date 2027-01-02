@@ -184,6 +184,14 @@ fn toolbar_part(app: &SpikeApp, id: &'static str, cx: &mut Context<SpikeApp>) ->
                 cx.notify();
             }),
         ),
+        "preview" => tool_button(
+            app,
+            ToolButton {
+                look: ButtonLook::Toggle(app.preview_open),
+                ..plain("tm-preview", "Preview pane", true)
+            },
+            cx.listener(|this, _, _, cx| this.toggle_preview_pane(cx)),
+        ),
         "network_activate" => {
             let failed = matches!(app.network_switch(), NetworkSwitch::Failed(_));
             let label = if failed {

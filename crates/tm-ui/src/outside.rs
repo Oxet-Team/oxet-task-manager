@@ -603,6 +603,7 @@ impl SpikeApp {
             || self.key_edit.is_some()
             || self.color_edit.is_some()
             || self.resizing.is_some()
+            || self.preview_resizing.is_some()
     }
 
     pub(crate) fn undo_outside(&mut self, cx: &mut Context<Self>) {

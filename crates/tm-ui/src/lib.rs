@@ -18,6 +18,7 @@ mod network_switch;
 mod outside;
 mod own_commands;
 mod performance_page;
+mod preview_pane;
 mod priority;
 mod process_groups;
 mod process_menu;
@@ -87,6 +88,10 @@ use own_commands::{
     ReadyCommand, command_labels_width, commands_settings, delete_dialog, run_dialog,
 };
 use performance_page::{DeviceMenu, device_menu, performance_view};
+use preview_pane::{
+    DEFAULT_PREVIEW_WIDTH, PREVIEW_SPLITTER_WIDTH, PreviewResizeDrag, clamp_preview_width,
+    preview_pane, preview_splitter,
+};
 use priority::{PriorityChange, PriorityMenu, priority_dialog, priority_menu, priority_settings};
 use process_groups::{GroupMenu, group_menu, render_heading};
 use process_menu::{Submenu, process_menu};
@@ -956,6 +961,12 @@ struct UiPrefs {
     /// Closed headings in Details (`"processes"`, `"system"`).
     #[serde(default)]
     details_closed_headings: BTreeSet<String>,
+    /// Whether the Processes preview side pane is open.
+    #[serde(default)]
+    preview_open: bool,
+    /// Saved width of the Processes preview side pane.
+    #[serde(default = "default_preview_width")]
+    preview_width: f32,
     /// Chosen colors, also in `settings.json`.
     #[serde(default)]
     colors: ColorEntries,
@@ -990,6 +1001,10 @@ fn default_refresh_ms() -> u64 {
 
 fn default_history_minutes() -> u32 {
     DEFAULT_HISTORY_MINUTES
+}
+
+fn default_preview_width() -> f32 {
+    DEFAULT_PREVIEW_WIDTH
 }
 
 fn default_perf_resource() -> String {
@@ -1040,6 +1055,8 @@ impl Default for UiPrefs {
             switcher: default_switcher(),
             closed_headings: BTreeMap::new(),
             details_closed_headings: BTreeSet::new(),
+            preview_open: false,
+            preview_width: default_preview_width(),
             colors: ColorEntries::new(),
             shortcuts: BTreeMap::new(),
         }
@@ -1076,6 +1093,7 @@ impl UiPrefs {
             self.refresh_ms = default_refresh_ms();
         }
         self.history_minutes = sanitize_history_minutes(self.history_minutes);
+        self.preview_width = clamp_preview_width(self.preview_width);
         if self.details_sort_column >= DetailsColumn::ALL.len() {
             self.details_sort_column = 0;
         }
@@ -1263,6 +1281,9 @@ struct SpikeApp {
     /// Toolbar buttons show only their icon.
     icon_toolbar: bool,
     resizing: Option<ResizeDrag>,
+    preview_open: bool,
+    preview_width: f32,
+    preview_resizing: Option<PreviewResizeDrag>,
     icons: HashMap<Option<String>, Option<Arc<RenderImage>>>,
     preferences: UiPrefs,
     prefs_seq: u64,
@@ -1425,6 +1446,8 @@ impl SpikeApp {
         let network_use = preferences.network_use;
         let refresh_ms = preferences.refresh_ms;
         let history_minutes = sanitize_history_minutes(preferences.history_minutes);
+        let preview_open = preferences.preview_open;
+        let preview_width = clamp_preview_width(preferences.preview_width);
         refresh_interval.store(refresh_ms, Ordering::Relaxed);
         let (mut outside, changes) = OutsideChanges::new();
         cx.spawn(async move |this, cx| {
@@ -1577,6 +1600,9 @@ impl SpikeApp {
             logo: None,
             icon_toolbar: false,
             resizing: None,
+            preview_open,
+            preview_width,
+            preview_resizing: None,
             icons: HashMap::new(),
             preferences,
             prefs_seq: 0,
@@ -1683,6 +1709,8 @@ impl SpikeApp {
         preferences.restore_last_page = self.restore_last_page;
         preferences.refresh_ms = self.refresh_ms;
         preferences.history_minutes = self.history_minutes;
+        preferences.preview_open = self.preview_open;
+        preferences.preview_width = self.preview_width;
         preferences.network_use = self.network_use;
         preferences.load_outside = self.load_outside;
         preferences.backup = self.backup.clone();
@@ -1850,7 +1878,13 @@ impl SpikeApp {
 
     /// Tell the sampler what to collect from now on.
     fn request_data(&self) {
-        let needs = self.layouts.active().content.needs();
+        let mut needs = self.layouts.active().content.needs();
+        if self.preview_open {
+            needs = needs.union(DataNeeds::DETAILS).union(DataNeeds::GPU);
+            if self.network_tracking() {
+                needs = needs.union(DataNeeds::PROCESS_NETWORK);
+            }
+        }
         let needs = wanted_data(needs, self.network_tracking());
         self.data_needs.store(needs.bits(), Ordering::Relaxed);
     }
@@ -2034,7 +2068,7 @@ impl SpikeApp {
     /// Per-process history is only recorded while a feature (such as the
     /// preview pane or history export) actively needs it.
     fn process_history_needed(&self) -> bool {
-        false
+        self.preview_open
     }
 
     fn set_refresh_ms(&mut self, refresh_ms: u64, cx: &mut Context<Self>) {
@@ -2103,6 +2137,9 @@ impl SpikeApp {
         self.restore_last_page = true;
         self.refresh_ms = 1000;
         self.history_minutes = DEFAULT_HISTORY_MINUTES;
+        self.preview_open = false;
+        self.preview_width = DEFAULT_PREVIEW_WIDTH;
+        self.preview_resizing = None;
         self.process_history.clear();
         self.network_use = None;
         self.set_load_outside(false, cx);
@@ -3444,10 +3481,22 @@ impl Render for SpikeApp {
         );
         self.spots.borrow_mut().clear();
         let available = (page_width - 32.0).max(320.0);
+        let preview_room = if self.preview_open {
+            self.preview_width + PREVIEW_SPLITTER_WIDTH
+        } else {
+            0.0
+        };
+        let table_available = (available - preview_room).max(260.0);
         let chip_room = self.add_chip_room(Zone::Area(Area::Columns));
-        let widths = column_widths(&self.layouts.active().content, available - chip_room);
+        let mut widths = column_widths(&self.layouts.active().content, table_available - chip_room);
+        if self.preview_open
+            && self.layouts.active().content.name_auto_grow
+            && let Some((_, width)) = widths.iter_mut().find(|(id, _)| *id == "name")
+        {
+            *width = width.max(200.0);
+        }
         let columns_width: f32 = widths.iter().map(|(_, width)| width).sum();
-        let table_width = table_width(columns_width + chip_room, available);
+        let table_width = table_width(columns_width + chip_room, table_available);
         let lead = lead_column(&self.layouts.active().content);
         let collected = self.collected();
 
@@ -3604,23 +3653,30 @@ impl Render for SpikeApp {
 
         let tab_bar = render_tab_bar(self, shape, cx);
         let main_panel: AnyElement = match self.view {
-            View::Processes => div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w(px(0.0))
-                .min_h(px(0.0))
-                .child(toolbar)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h(px(0.0))
-                        .p_2()
-                        .child(table_card),
-                )
-                .into_any_element(),
+            View::Processes => {
+                let mut content_row = div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .p_2()
+                    .child(table_card);
+                if self.preview_open {
+                    content_row = content_row
+                        .child(preview_splitter(self, cx))
+                        .child(preview_pane(self, cx));
+                }
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .min_h(px(0.0))
+                    .child(toolbar)
+                    .child(content_row)
+                    .into_any_element()
+            }
             View::Performance => performance_view(self, compact, cx),
             View::Details => details_view(self, available, cx),
             View::Services => services_view(self, available, cx),
@@ -3644,9 +3700,11 @@ impl Render for SpikeApp {
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, cx| {
                 this.apply_resize_drag(event, cx);
+                this.apply_preview_resize(event, cx);
             }))
             .capture_any_mouse_up(cx.listener(|this, _, _, cx| {
                 this.finish_resize(cx);
+                this.finish_preview_resize(cx);
             }))
             .capture_any_mouse_down(cx.listener(|this, _, _, _| this.followed = None))
             .on_scroll(cx.listener(|this, _, _, _| this.followed = None));
@@ -4684,6 +4742,23 @@ fn line_graph(
     let scale = match unit {
         GraphUnit::Percent => 100.0,
         _ => nice_ceiling(max_value.max(floor_max)),
+    };
+    scaled_line_graph(series, accent, height, grid, labels, unit, scale)
+}
+
+fn scaled_line_graph(
+    series: &[f64],
+    accent: u32,
+    height: f32,
+    grid: bool,
+    labels: bool,
+    unit: GraphUnit,
+    scale: f64,
+) -> AnyElement {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
     };
     let values: Vec<f32> = series
         .iter()
