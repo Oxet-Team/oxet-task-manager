@@ -336,7 +336,8 @@ pub(crate) fn interactive_scaled_line_graph(
             );
     }
 
-    if let (Some(direct), Some(idx)) = (direct_hover, hovered_index) {
+    if let (Some(active), Some(idx)) = (active_crosshair, hovered_index) {
+        let is_direct = direct_hover.is_some();
         let value_text = format_hover_value(unit, series[idx]);
         let time_text = hover
             .timestamps
@@ -344,7 +345,7 @@ pub(crate) fn interactive_scaled_line_graph(
             .copied()
             .map(format_clock_time)
             .unwrap_or_else(|| "—".to_string());
-        let snapped_x = direct.width * idx as f32 / (count - 1) as f32;
+        let snapped_x = active.width * idx as f32 / (count - 1) as f32;
         let mut tooltip = div()
             .absolute()
             .top(px(4.0))
@@ -366,12 +367,15 @@ pub(crate) fn interactive_scaled_line_graph(
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(rgb(TEXT))
                     .child(value_text),
-            )
-            .child(div().text_color(rgb(DIM)).child("·"))
-            .child(div().text_color(rgb(DIM)).child(time_text));
+            );
+        if is_direct {
+            tooltip = tooltip
+                .child(div().text_color(rgb(DIM)).child("·"))
+                .child(div().text_color(rgb(DIM)).child(time_text));
+        }
 
-        if tooltip_on_left(snapped_x, direct.width) {
-            let right_offset = (direct.width - snapped_x + 8.0).max(4.0);
+        if tooltip_on_left(snapped_x, active.width) {
+            let right_offset = (active.width - snapped_x + 8.0).max(4.0);
             tooltip = tooltip.right(px(right_offset));
         } else {
             let left_offset = (snapped_x + 8.0).max(4.0);
