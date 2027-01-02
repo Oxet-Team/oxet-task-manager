@@ -420,14 +420,17 @@ mod tests {
             ("layout_switcher.rs", include_str!("layout_switcher.rs")),
             ("lib.rs", include_str!("lib.rs")),
             ("performance_page.rs", include_str!("performance_page.rs")),
+            ("preview_pane.rs", include_str!("preview_pane.rs")),
             ("process_groups.rs", include_str!("process_groups.rs")),
             ("process_parts.rs", include_str!("process_parts.rs")),
             ("process_table.rs", include_str!("process_table.rs")),
             ("scroll_bar.rs", include_str!("scroll_bar.rs")),
             ("search_box.rs", include_str!("search_box.rs")),
             ("services_page.rs", include_str!("services_page.rs")),
+            ("startup_page.rs", include_str!("startup_page.rs")),
             ("tab_bar.rs", include_str!("tab_bar.rs")),
             ("toolbar.rs", include_str!("toolbar.rs")),
+            ("users_page.rs", include_str!("users_page.rs")),
         ] {
             let source = source.split("#[cfg(test)]").next().unwrap();
             for rest in source.split("0x").skip(1) {

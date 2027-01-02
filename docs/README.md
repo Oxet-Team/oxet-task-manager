@@ -45,6 +45,7 @@ Click a column header to sort. Drag its edge to change the width.
 | **Efficiency mode** | Tells Windows to save power on it |
 | **Priority** | Gives it more or less processor time than others |
 | **Pause** | Stops the updates so you can read |
+| **Preview pane** | Opens a resizable side pane with live CPU, RAM, disk, network, and GPU graphs plus Priority and quick actions for the selected process |
 | **Details**, **Open in Details** | Shows more about the process |
 | **Select parent** | Goes to the process that started it, if that is still running |
 | **Open file location** | Opens the folder of the program |
