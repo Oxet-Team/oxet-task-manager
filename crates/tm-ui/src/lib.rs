@@ -962,7 +962,7 @@ struct UiPrefs {
     #[serde(default)]
     details_closed_headings: BTreeSet<String>,
     /// Whether the Processes preview side pane is open.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     preview_open: bool,
     /// Saved width of the Processes preview side pane.
     #[serde(default = "default_preview_width")]
@@ -1055,7 +1055,7 @@ impl Default for UiPrefs {
             switcher: default_switcher(),
             closed_headings: BTreeMap::new(),
             details_closed_headings: BTreeSet::new(),
-            preview_open: false,
+            preview_open: true,
             preview_width: default_preview_width(),
             colors: ColorEntries::new(),
             shortcuts: BTreeMap::new(),
@@ -2137,7 +2137,7 @@ impl SpikeApp {
         self.restore_last_page = true;
         self.refresh_ms = 1000;
         self.history_minutes = DEFAULT_HISTORY_MINUTES;
-        self.preview_open = false;
+        self.preview_open = true;
         self.preview_width = DEFAULT_PREVIEW_WIDTH;
         self.preview_resizing = None;
         self.process_history.clear();

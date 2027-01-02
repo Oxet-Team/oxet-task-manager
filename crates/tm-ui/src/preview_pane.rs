@@ -219,7 +219,7 @@ pub(crate) fn preview_splitter(app: &SpikeApp, cx: &mut Context<SpikeApp>) -> An
                 .w(px(2.0))
                 .h(px(48.0))
                 .rounded_full()
-                .bg(rgb(if dragging { ACCENT_LINE } else { 0x3b3b3b })),
+                .bg(rgb(if dragging { ACCENT_LINE } else { 0x3a3a3a })),
         )
         .hover(|style| style.bg(rgb(0x26282b)))
         .into_any_element()
@@ -309,7 +309,7 @@ fn preview_header(selected: Option<&FlatProcess>, cx: &mut Context<SpikeApp>) ->
         .px_3()
         .py_2()
         .border_b_1()
-        .border_color(rgb(0x2d2d2d))
+        .border_color(rgb(0x2a2a2a))
         .bg(rgb(0x242424))
         .child(icon_el)
         .child(
@@ -345,7 +345,7 @@ fn preview_header(selected: Option<&FlatProcess>, cx: &mut Context<SpikeApp>) ->
                 .rounded_sm()
                 .text_color(rgb(MUTED))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(0x323539)).text_color(rgb(TEXT)))
+                .hover(|s| s.bg(rgb(0x262b31)).text_color(rgb(TEXT)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| this.toggle_preview_pane(cx)),
@@ -513,8 +513,8 @@ fn preview_body(app: &SpikeApp, data: &FlatProcess, cx: &mut Context<SpikeApp>) 
         .p_2()
         .rounded_md()
         .border_1()
-        .border_color(rgb(0x2d2d2d))
-        .bg(rgb(0x1e1e1e))
+        .border_color(rgb(0x2a2a2a))
+        .bg(rgb(0x181818))
         .child(
             div()
                 .flex()
@@ -586,8 +586,8 @@ fn preview_body(app: &SpikeApp, data: &FlatProcess, cx: &mut Context<SpikeApp>) 
         .p_2()
         .rounded_md()
         .border_1()
-        .border_color(rgb(0x2d2d2d))
-        .bg(rgb(0x1e1e1e))
+        .border_color(rgb(0x2a2a2a))
+        .bg(rgb(0x181818))
         .child(
             div()
                 .text_xs()
@@ -657,8 +657,8 @@ fn graph_card(
         .p_2()
         .rounded_md()
         .border_1()
-        .border_color(rgb(0x2d2d2d))
-        .bg(rgb(0x1e1e1e))
+        .border_color(rgb(0x2a2a2a))
+        .bg(rgb(0x181818))
         .child(
             div()
                 .flex()
