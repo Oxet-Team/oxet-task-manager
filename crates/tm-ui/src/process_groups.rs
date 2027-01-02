@@ -132,6 +132,7 @@ fn add_section(rows: &mut Vec<FlatRow>, section: Section, source: &RowSource) {
         return;
     }
     let searching = source.found.is_some();
+    let has_heading = section.title.is_some();
     if let Some(title) = section.title {
         let closed = source
             .closed_headings
@@ -148,6 +149,7 @@ fn add_section(rows: &mut Vec<FlatRow>, section: Section, source: &RowSource) {
             return;
         }
     }
+    let base_depth = usize::from(has_heading);
     for group in groups {
         let has_children = group.members.len() > 1;
         let expanded = has_children && (searching || source.open_groups.contains(&group.root));
@@ -157,7 +159,7 @@ fn add_section(rows: &mut Vec<FlatRow>, section: Section, source: &RowSource) {
                 group_root: group.root,
                 group_size: group.members.len(),
                 is_root,
-                depth: usize::from(!is_root),
+                depth: base_depth + usize::from(!is_root),
                 parent: (!is_root).then_some(group.root),
                 has_children: is_root && has_children,
                 expanded: is_root && expanded,
@@ -730,16 +732,16 @@ mod tests {
         let mut setup = Setup::default();
         assert_eq!(
             setup.shape(),
-            ["Apps (1)", "0:1", "Background processes (1)", "0:4"]
+            ["Apps (1)", "1:1", "Background processes (1)", "1:4"]
         );
         setup.closed_headings.insert("type:apps".to_string());
         assert_eq!(
             setup.shape(),
-            ["Apps (1)", "Background processes (1)", "0:4"]
+            ["Apps (1)", "Background processes (1)", "1:4"]
         );
         // Closed headings of one grouping do nothing in another.
         setup.by = GroupBy::Name;
-        assert_eq!(setup.shape(), ["H (1)", "0:4", "W (1)", "0:1"]);
+        assert_eq!(setup.shape(), ["H (1)", "1:4", "W (1)", "1:1"]);
     }
 
     #[test]
@@ -747,7 +749,7 @@ mod tests {
         let mut setup = Setup::default();
         setup.closed_headings.insert("type:apps".to_string());
         setup.found = Some(vec![3]);
-        assert_eq!(setup.shape(), ["Apps (1)", "0:1", "1:2", "1:3"]);
+        assert_eq!(setup.shape(), ["Apps (1)", "1:1", "2:2", "2:3"]);
         setup.found = Some(Vec::new());
         assert!(setup.shape().is_empty());
         setup.found = None;
@@ -782,7 +784,21 @@ mod tests {
 
     #[test]
     fn one_list_has_no_headings() {
-        assert_eq!(Setup::by(GroupBy::Nothing).shape(), ["0:1", "0:4"]);
+        let mut setup = Setup::by(GroupBy::Nothing);
+        assert_eq!(setup.shape(), ["0:1", "0:4"]);
+        setup.open_groups.insert(key(1));
+        assert_eq!(setup.shape(), ["0:1", "1:2", "1:3", "0:4"]);
+    }
+
+    #[test]
+    fn publisher_headings_indent_rows_and_children() {
+        let mut setup = Setup::by(GroupBy::Publisher);
+        assert_eq!(setup.shape(), ["Unknown publisher (2)", "1:1", "1:4"]);
+        setup.open_groups.insert(key(1));
+        assert_eq!(
+            setup.shape(),
+            ["Unknown publisher (2)", "1:1", "2:2", "2:3", "1:4"]
+        );
     }
 
     /// The browser's own row stands for all of its processes, but the same row
@@ -812,7 +828,7 @@ mod tests {
         assert_eq!(setup.shape(), ["0:1"]);
         let mut setup = Setup::default();
         setup.open_groups.insert(key(1));
-        assert_eq!(setup.shape()[..4], ["Apps (1)", "0:1", "1:2", "1:3"]);
+        assert_eq!(setup.shape()[..4], ["Apps (1)", "1:1", "2:2", "2:3"]);
     }
 
     #[test]
