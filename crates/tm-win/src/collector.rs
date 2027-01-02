@@ -1157,7 +1157,7 @@ mod tests {
         let mut collector = WindowsCollector::new(DataNeeds::NONE);
         let processes = collector.collect(DataNeeds::NONE).unwrap().processes;
         let idle = processes.iter().find(|p| p.key.pid == 0).unwrap();
-        assert_eq!(idle.name, "[System Process]");
+        assert_eq!(idle.name, "System Idle Process");
         assert_eq!(idle.cpu_time_100ns, 0);
         assert_eq!(idle.working_set_bytes, None);
     }
