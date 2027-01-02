@@ -32,16 +32,18 @@ pub(crate) enum Setting {
     ScrollBars,
     Switcher,
     Refresh,
+    History,
     ConfirmEnd,
     RestorePage,
 }
 
 impl Setting {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Theme,
         Self::ScrollBars,
         Self::Switcher,
         Self::Refresh,
+        Self::History,
         Self::ConfirmEnd,
         Self::RestorePage,
     ];
@@ -52,6 +54,7 @@ impl Setting {
             Self::ScrollBars => "scroll_bars",
             Self::Switcher => "layout_switcher",
             Self::Refresh => "refresh",
+            Self::History => "process_history",
             Self::ConfirmEnd => "confirm_end_task",
             Self::RestorePage => "restore_last_page",
         }
@@ -64,6 +67,7 @@ impl Setting {
             Self::ScrollBars => "Scroll bars",
             Self::Switcher => "Switcher position",
             Self::Refresh => "Refresh interval",
+            Self::History => "Process history",
             Self::ConfirmEnd => "Confirm before ending tasks",
             Self::RestorePage => "Restore last page and window",
         }
@@ -75,6 +79,7 @@ impl Setting {
             Self::ScrollBars => &["automatic", "wide", "hidden"],
             Self::Switcher => &["sidebar", "title", "tabs"],
             Self::Refresh => &["1s", "2s", "5s"],
+            Self::History => &["1m", "2m", "5m", "10m"],
             Self::ConfirmEnd | Self::RestorePage => &["on", "off"],
         }
     }
@@ -96,6 +101,12 @@ impl Setting {
                 "2s" => "2s",
                 "5s" => "5s",
                 _ => "1s",
+            },
+            Self::History => match value {
+                "1m" => "1m",
+                "2m" => "2m",
+                "10m" => "10m",
+                _ => "5m",
             },
             Self::ConfirmEnd | Self::RestorePage if value == "off" => "Off",
             Self::ConfirmEnd | Self::RestorePage => "On",
@@ -788,7 +799,7 @@ mod tests {
         assert_eq!(one(Pick::Layout(1)).summary(), "1 layout");
         assert_eq!(
             all.summary(),
-            "3 layouts, 2 colors, 1 shortcut, 1 command and 6 settings"
+            "3 layouts, 2 colors, 1 shortcut, 1 command and 7 settings"
         );
         assert_eq!(Setup::default().summary(), "");
     }

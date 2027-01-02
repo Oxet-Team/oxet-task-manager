@@ -570,5 +570,6 @@ flowchart LR
 | [0005: Files and AI tools](adr/0005-files-and-ai-tools.md) | [Customize everything](measurements/customize-everything.md) |
 | [0006: Priority helper](adr/0006-priority-helper.md) | About 2 MB of RAM and 0.2% of one core, only while a program has a permanent Realtime |
 | [0007: Updates](adr/0007-updates.md) | – |
+| Per-process history (`#20`) | [Process history](measurements/process-history.md) |
 
 Please read [CONTRIBUTING](../CONTRIBUTING.md) before you open a pull request.

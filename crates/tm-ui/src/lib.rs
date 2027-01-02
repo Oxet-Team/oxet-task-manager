@@ -110,13 +110,14 @@ use tab_bar::{BarShape, bar_menu, render_tab_bar};
 use text_field::{FieldKey, TextField};
 use theme::{ACCENT_LINE, MENU_LIT, ON_ACCENT, rgb, rgba, set_colors, set_light_theme};
 use tm_core::{
-    ActionResult, AppCommand, Approval, Area, ColorEntries, Colors, DataNeeds, DiskDeviceSnapshot,
-    EndPrompt, GpuDeviceSnapshot, GroupBy, KeyAction, Layout, LayoutSet, NetworkAccess,
-    NetworkDeviceSnapshot, Page, ProcessKey, ProcessSnapshot, ProcessTarget, SavedSort,
-    ServiceAction, ServiceSnapshot, Shortcuts, Side, Snapshot, StartupAppSnapshot, StartupTarget,
-    SystemSnapshot, TabBar, TaskManagerIntegration, UserSessionAction, UserSessionSnapshot,
-    end_task_prompt, format_bytes, format_disk_rate, format_gpu_percent, format_network_rate,
-    format_percent, format_percent_header, own_command_id, parent_of, process_tree,
+    ActionResult, AppCommand, Approval, Area, ColorEntries, Colors, DEFAULT_HISTORY_MINUTES,
+    DataNeeds, DiskDeviceSnapshot, EndPrompt, GpuDeviceSnapshot, GroupBy, KeyAction, Layout,
+    LayoutSet, NetworkAccess, NetworkDeviceSnapshot, Page, ProcessHistory, ProcessKey,
+    ProcessSnapshot, ProcessTarget, SavedSort, ServiceAction, ServiceSnapshot, Shortcuts, Side,
+    Snapshot, StartupAppSnapshot, StartupTarget, SystemSnapshot, TabBar, TaskManagerIntegration,
+    UserSessionAction, UserSessionSnapshot, end_task_prompt, format_bytes, format_disk_rate,
+    format_gpu_percent, format_network_rate, format_percent, format_percent_header, own_command_id,
+    parent_of, process_tree, sanitize_history_minutes,
 };
 use toolbar::icons_only;
 use updates::{UpdateMode, UpdateState, channel_from_pref, update_message, update_settings};
@@ -914,6 +915,8 @@ struct UiPrefs {
     restore_last_page: bool,
     #[serde(default = "default_refresh_ms")]
     refresh_ms: u64,
+    #[serde(default = "default_history_minutes")]
+    history_minutes: u32,
     /// Network use per app, once someone switched it on or off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     network_use: Option<bool>,
@@ -985,6 +988,10 @@ fn default_refresh_ms() -> u64 {
     1000
 }
 
+fn default_history_minutes() -> u32 {
+    DEFAULT_HISTORY_MINUTES
+}
+
 fn default_perf_resource() -> String {
     "cpu".to_string()
 }
@@ -1018,6 +1025,7 @@ impl Default for UiPrefs {
             confirm_end_task: true,
             restore_last_page: true,
             refresh_ms: default_refresh_ms(),
+            history_minutes: default_history_minutes(),
             network_use: None,
             updates: default_updates(),
             update_channel: String::new(),
@@ -1067,6 +1075,7 @@ impl UiPrefs {
         if !matches!(self.refresh_ms, 1000 | 2000 | 5000) {
             self.refresh_ms = default_refresh_ms();
         }
+        self.history_minutes = sanitize_history_minutes(self.history_minutes);
         if self.details_sort_column >= DetailsColumn::ALL.len() {
             self.details_sort_column = 0;
         }
@@ -1223,6 +1232,7 @@ struct SpikeApp {
     hidden_row: usize,
     hidden_reveal: RevealRequest,
     history: ResourceHistories,
+    process_history: ProcessHistory,
     notice: Option<(bool, String)>,
     notice_seq: u64,
     window_handle: Option<AnyWindowHandle>,
@@ -1269,6 +1279,7 @@ struct SpikeApp {
     confirm_end_task: bool,
     restore_last_page: bool,
     refresh_ms: u64,
+    history_minutes: u32,
     /// Network use per app, once someone switched it on or off.
     network_use: Option<bool>,
     /// What Windows allowed when Oxet started. Kept, so the switch does not
@@ -1413,6 +1424,7 @@ impl SpikeApp {
         let restore_last_page = preferences.restore_last_page;
         let network_use = preferences.network_use;
         let refresh_ms = preferences.refresh_ms;
+        let history_minutes = sanitize_history_minutes(preferences.history_minutes);
         refresh_interval.store(refresh_ms, Ordering::Relaxed);
         let (mut outside, changes) = OutsideChanges::new();
         cx.spawn(async move |this, cx| {
@@ -1538,6 +1550,7 @@ impl SpikeApp {
             hidden_row: 0,
             hidden_reveal: RevealRequest::default(),
             history: ResourceHistories::new(),
+            process_history: ProcessHistory::new(),
             notice: None,
             notice_seq: 0,
             window_handle: None,
@@ -1578,6 +1591,7 @@ impl SpikeApp {
             confirm_end_task,
             restore_last_page,
             refresh_ms,
+            history_minutes,
             network_use,
             network_at_start: NetworkAccess::NeedsSetup,
             refresh_interval,
@@ -1668,6 +1682,7 @@ impl SpikeApp {
         preferences.confirm_end_task = self.confirm_end_task;
         preferences.restore_last_page = self.restore_last_page;
         preferences.refresh_ms = self.refresh_ms;
+        preferences.history_minutes = self.history_minutes;
         preferences.network_use = self.network_use;
         preferences.load_outside = self.load_outside;
         preferences.backup = self.backup.clone();
@@ -1928,6 +1943,16 @@ impl SpikeApp {
             self.request_data();
         }
         self.history.record(&snapshot.system, snapshot.collected);
+        if self.process_history_needed() {
+            self.process_history.record(
+                &snapshot.processes,
+                snapshot.collected,
+                self.history_minutes,
+                self.refresh_ms,
+            );
+        } else {
+            self.process_history.clear();
+        }
         self.processes.clear();
         self.processes.extend(snapshot.processes.iter().cloned());
         self.snapshot = Some(snapshot);
@@ -2006,12 +2031,32 @@ impl SpikeApp {
         }
     }
 
+    /// Per-process history is only recorded while a feature (such as the
+    /// preview pane or history export) actively needs it.
+    fn process_history_needed(&self) -> bool {
+        false
+    }
+
     fn set_refresh_ms(&mut self, refresh_ms: u64, cx: &mut Context<Self>) {
         if !matches!(refresh_ms, 1000 | 2000 | 5000) || self.refresh_ms == refresh_ms {
             return;
         }
         self.refresh_ms = refresh_ms;
         self.refresh_interval.store(refresh_ms, Ordering::Relaxed);
+        self.process_history
+            .configure(self.history_minutes, self.refresh_ms);
+        self.persist_preferences(cx);
+        cx.notify();
+    }
+
+    fn set_history_minutes(&mut self, minutes: u32, cx: &mut Context<Self>) {
+        let minutes = sanitize_history_minutes(minutes);
+        if self.history_minutes == minutes {
+            return;
+        }
+        self.history_minutes = minutes;
+        self.process_history
+            .configure(self.history_minutes, self.refresh_ms);
         self.persist_preferences(cx);
         cx.notify();
     }
@@ -2057,6 +2102,8 @@ impl SpikeApp {
         self.confirm_end_task = true;
         self.restore_last_page = true;
         self.refresh_ms = 1000;
+        self.history_minutes = DEFAULT_HISTORY_MINUTES;
+        self.process_history.clear();
         self.network_use = None;
         self.set_load_outside(false, cx);
         self.refresh_interval.store(1000, Ordering::Relaxed);
@@ -5001,11 +5048,40 @@ fn settings_view(app: &SpikeApp, compact: bool, cx: &mut Context<SpikeApp>) -> A
         )
     };
 
+    let mut history_buttons = div().flex().flex_row().gap_1();
+    for (label, minutes, id) in [
+        ("1m", 1u32, "settings-history-1"),
+        ("2m", 2u32, "settings-history-2"),
+        ("5m", 5u32, "settings-history-5"),
+        ("10m", 10u32, "settings-history-10"),
+    ] {
+        history_buttons = history_buttons.child(flat_button(
+            id,
+            label,
+            app.history_minutes == minutes,
+            cx.listener(move |this, _, _, cx| this.set_history_minutes(minutes, cx)),
+        ));
+    }
+    let history_description = if app.process_history_needed() && !app.process_history.is_empty() {
+        format!(
+            "How many minutes of RAM, CPU, disk, network, and GPU history to keep per process for graphs and export. Recording {} processes ({}).",
+            app.process_history.process_count(),
+            format_bytes(app.process_history.memory_bytes() as u64)
+        )
+    } else {
+        "How many minutes of RAM, CPU, disk, network, and GPU history to keep per process for graphs and export. Nothing is recorded when no feature needs it (0 B used).".to_string()
+    };
+
     let behavior = vec![
         settings_row(
             "Refresh interval",
             "How often Oxet samples processes, services, and devices.",
             refresh_buttons.into_any_element(),
+        ),
+        settings_row(
+            "Process history",
+            &history_description,
+            history_buttons.into_any_element(),
         ),
         settings_row(
             "Confirm before ending tasks",
