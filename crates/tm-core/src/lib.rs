@@ -8,6 +8,7 @@ mod end_prompt;
 mod find;
 mod format;
 mod group;
+mod history;
 mod keys;
 mod layout;
 mod model;
@@ -35,6 +36,10 @@ pub use format::{
     format_network_rate, format_percent, format_percent_header, format_power_watts_header,
 };
 pub use group::{ProcessCategory, ProcessGroup, build_process_groups};
+pub use history::{
+    DEFAULT_HISTORY_MINUTES, HISTORY_MINUTES_CHOICES, MAX_HISTORY_BYTES, MAX_SAMPLES_PER_PROCESS,
+    ProcessHistory, ProcessSample, history_capacity, sanitize_history_minutes,
+};
 pub use keys::{KeyAction, Keys, ShortcutMistake, Shortcuts};
 pub use layout::{
     EditHistory, HiddenPart, Layout, LayoutContent, LayoutError, LayoutSet, SavedSort, Side,

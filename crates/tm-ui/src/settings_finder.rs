@@ -12,7 +12,7 @@ pub(crate) const FOUND_BG: u32 = 0x31363d;
 
 /// Titles of sections and rows, in the order of the page, with other words to
 /// find them by.
-pub(crate) const SETTINGS: [(&str, &str); 32] = [
+pub(crate) const SETTINGS: [(&str, &str); 33] = [
     ("Theme", "appearance dark light system color mode"),
     ("Scroll bars", "appearance automatic wide hidden"),
     (
@@ -48,6 +48,10 @@ pub(crate) const SETTINGS: [(&str, &str); 32] = [
         "taskmgr ctrl+shift+esc integration",
     ),
     ("Refresh interval", "update speed seconds behavior"),
+    (
+        "Process history",
+        "minutes memory graphs preview export behavior",
+    ),
     ("Confirm before ending tasks", "ask end task behavior"),
     ("Restore last page and window", "start remember behavior"),
     ("Updates", "new version upgrade github internet"),

@@ -339,12 +339,14 @@ impl SpikeApp {
     fn mine(&self) -> Mine {
         let on = |on: bool| if on { "on" } else { "off" };
         let refresh = format!("{}s", self.refresh_ms / 1000);
+        let history = format!("{}m", self.history_minutes);
         let settings = Setting::ALL.map(|setting| {
             let value = match setting {
                 Setting::Theme => self.theme_mode.pref_value(),
                 Setting::ScrollBars => self.scroll_bars.pref_value(),
                 Setting::Switcher => self.switcher.pref_value(),
                 Setting::Refresh => &refresh,
+                Setting::History => &history,
                 Setting::ConfirmEnd => on(self.confirm_end_task),
                 Setting::RestorePage => on(self.restore_last_page),
             };
@@ -377,6 +379,18 @@ impl SpikeApp {
                     };
                     self.refresh_interval
                         .store(self.refresh_ms, Ordering::Relaxed);
+                    self.process_history
+                        .configure(self.history_minutes, self.refresh_ms);
+                }
+                Setting::History => {
+                    self.history_minutes = match value.as_str() {
+                        "1m" => 1,
+                        "2m" => 2,
+                        "10m" => 10,
+                        _ => 5,
+                    };
+                    self.process_history
+                        .configure(self.history_minutes, self.refresh_ms);
                 }
                 Setting::ConfirmEnd => self.confirm_end_task = value == "on",
                 Setting::RestorePage => self.restore_last_page = value == "on",
@@ -1066,7 +1080,7 @@ mod tests {
         assert!(dialog.all_picked());
         assert_eq!(
             dialog.chosen().unwrap().summary(),
-            "3 layouts, 2 colors and 6 settings"
+            "3 layouts, 2 colors and 7 settings"
         );
         dialog.toggle_all();
         assert!(dialog.picked.is_empty());
