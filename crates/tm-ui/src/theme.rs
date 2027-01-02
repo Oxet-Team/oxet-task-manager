@@ -415,6 +415,7 @@ mod tests {
             ("customize.rs", include_str!("customize.rs")),
             ("data_table.rs", include_str!("data_table.rs")),
             ("details_page.rs", include_str!("details_page.rs")),
+            ("graph_hover.rs", include_str!("graph_hover.rs")),
             ("hidden_parts.rs", include_str!("hidden_parts.rs")),
             ("keyboard.rs", include_str!("keyboard.rs")),
             ("layout_switcher.rs", include_str!("layout_switcher.rs")),

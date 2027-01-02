@@ -9,6 +9,7 @@ mod customize;
 mod data_table;
 mod details_page;
 mod format;
+mod graph_hover;
 mod hidden_parts;
 mod keyboard;
 mod layout_store;
@@ -73,6 +74,7 @@ use gpui::{
     WindowOptions, canvas, div, point, px, size, uniform_list,
 };
 use gpui_platform::application;
+use graph_hover::{GraphHover, local_seconds_of_day};
 use hidden_parts::hidden_parts_settings;
 use keyboard::{KeyEdit, keyboard_settings};
 use layout_store::{
@@ -482,10 +484,17 @@ struct ResourceHistories {
     disks: HashMap<u32, DiskHistory>,
     networks: HashMap<String, NetworkHistory>,
     gpus: HashMap<String, GpuHistory>,
+    /// Local clock time (seconds since midnight) for each recorded sample.
+    timestamps: VecDeque<u32>,
 }
 
 impl ResourceHistories {
     fn new() -> Self {
+        let now = local_seconds_of_day();
+        let mut timestamps = VecDeque::with_capacity(HISTORY_LEN);
+        for step in (0..HISTORY_LEN as u32).rev() {
+            timestamps.push_back((now + 86_400 - (step % 86_400)) % 86_400);
+        }
         Self {
             cpu: zero_series(),
             cpu_cores: Vec::new(),
@@ -493,6 +502,7 @@ impl ResourceHistories {
             disks: HashMap::new(),
             networks: HashMap::new(),
             gpus: HashMap::new(),
+            timestamps,
         }
     }
 
@@ -503,7 +513,35 @@ impl ResourceHistories {
         series.push_back(value);
     }
 
-    fn record(&mut self, system: &SystemSnapshot, collected: DataNeeds) {
+    fn timestamps_for(&self, len: usize, refresh_ms: u64) -> Vec<u32> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let step = (refresh_ms / 1000).max(1) as u32;
+        if self.timestamps.len() >= len {
+            return self
+                .timestamps
+                .iter()
+                .skip(self.timestamps.len() - len)
+                .copied()
+                .collect();
+        }
+        let latest = self
+            .timestamps
+            .back()
+            .copied()
+            .unwrap_or_else(local_seconds_of_day);
+        (0..len as u32)
+            .rev()
+            .map(|offset| (latest + 86_400 - ((offset * step) % 86_400)) % 86_400)
+            .collect()
+    }
+
+    fn record(&mut self, system: &SystemSnapshot, collected: DataNeeds, clock_secs: u32) {
+        if self.timestamps.len() >= HISTORY_LEN {
+            self.timestamps.pop_front();
+        }
+        self.timestamps.push_back(clock_secs % 86_400);
         Self::push(&mut self.cpu, system.cpu_percent as f64);
         Self::push(&mut self.memory, system.memory_used_percent() as f64);
         let devices = &system.devices;
@@ -1284,6 +1322,7 @@ struct SpikeApp {
     preview_open: bool,
     preview_width: f32,
     preview_resizing: Option<PreviewResizeDrag>,
+    graph_hover: Option<GraphHover>,
     icons: HashMap<Option<String>, Option<Arc<RenderImage>>>,
     preferences: UiPrefs,
     prefs_seq: u64,
@@ -1603,6 +1642,7 @@ impl SpikeApp {
             preview_open,
             preview_width,
             preview_resizing: None,
+            graph_hover: None,
             icons: HashMap::new(),
             preferences,
             prefs_seq: 0,
@@ -1737,6 +1777,7 @@ impl SpikeApp {
             self.view = view;
             self.menu = None;
             self.followed = None;
+            self.graph_hover = None;
             self.modal = ModalState::None;
             for field in [
                 SearchField::Processes,
@@ -1976,13 +2017,16 @@ impl SpikeApp {
             self.network_at_start = snapshot.system.integration.network_access;
             self.request_data();
         }
-        self.history.record(&snapshot.system, snapshot.collected);
+        let clock = local_seconds_of_day();
+        self.history
+            .record(&snapshot.system, snapshot.collected, clock);
         if self.process_history_needed() {
-            self.process_history.record(
+            self.process_history.record_at(
                 &snapshot.processes,
                 snapshot.collected,
                 self.history_minutes,
                 self.refresh_ms,
+                clock,
             );
         } else {
             self.process_history.clear();

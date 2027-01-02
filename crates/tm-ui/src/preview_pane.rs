@@ -3,14 +3,18 @@
 
 use gpui::{
     AnyElement, Axis, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ObjectFit, ParentElement, Pixels, StatefulInteractiveElement, Styled,
-    StyledImage, div, img, px,
+    MouseMoveEvent, ObjectFit, ParentElement, Pixels, SharedString, StatefulInteractiveElement,
+    Styled, StyledImage, div, img, px,
 };
 use tm_core::{
-    DataNeeds, Page, Priority, ProcessKey, ProcessSample, format_bytes, format_disk_rate,
-    format_gpu_percent, format_network_rate, format_percent, one_line,
+    DataNeeds, Page, Priority, ProcessHistory, ProcessKey, ProcessSample, format_bytes,
+    format_disk_rate, format_gpu_percent, format_network_rate, format_percent, one_line,
 };
 
+use crate::graph_hover::{
+    GraphHoverConfig, PREVIEW_SYNC_GROUP, format_clock_time, graph_id_hash, hover_index,
+    interactive_scaled_line_graph, local_seconds_of_day,
+};
 use crate::network_switch::NetworkSwitch;
 use crate::process_parts::shown_tab;
 use crate::scroll_bar::scroll_area;
@@ -18,7 +22,6 @@ use crate::theme::{ACCENT_LINE, rgb};
 use crate::{
     CPU_COLOR, DIM, DISK_COLOR, FlatProcess, GPU_COLOR, GraphUnit, MEMORY_COLOR, MUTED,
     NETWORK_COLOR, SpikeApp, TABLE_BG, TEXT, flat_action_button, flat_button, nice_ceiling,
-    scaled_line_graph,
 };
 
 pub(crate) const PREVIEW_MIN_WIDTH: f32 = 240.0;
@@ -59,6 +62,7 @@ struct PreviewSeries {
     disk: Vec<f64>,
     network_bytes: Vec<f64>,
     gpu: Vec<f64>,
+    timestamps: Vec<u32>,
     has_network: bool,
     has_gpu: bool,
 }
@@ -66,6 +70,7 @@ struct PreviewSeries {
 impl PreviewSeries {
     fn from_samples(
         samples: &[ProcessSample],
+        history: &ProcessHistory,
         fallback: &FlatProcess,
         collected: DataNeeds,
     ) -> Self {
@@ -74,8 +79,10 @@ impl PreviewSeries {
         let mut disk = Vec::with_capacity(samples.len().max(2));
         let mut network_bytes = Vec::with_capacity(samples.len().max(2));
         let mut gpu = Vec::with_capacity(samples.len().max(2));
+        let mut timestamps = Vec::with_capacity(samples.len().max(2));
         let mut has_network = false;
         let mut has_gpu = false;
+        let now = local_seconds_of_day();
 
         for sample in samples {
             cpu.push(f64::from(sample.cpu_percent));
@@ -93,6 +100,7 @@ impl PreviewSeries {
             } else {
                 gpu.push(0.0);
             }
+            timestamps.push(history.timestamp_for(sample.seq).unwrap_or(now));
         }
 
         if samples.is_empty() {
@@ -116,6 +124,7 @@ impl PreviewSeries {
             } else {
                 gpu.push(0.0);
             }
+            timestamps.push(now);
         }
 
         // A single point needs a duplicate so the sparkline renders a clean baseline right away.
@@ -124,6 +133,9 @@ impl PreviewSeries {
                 series.push(series[0]);
             }
         }
+        if timestamps.len() == 1 {
+            timestamps.push(timestamps[0]);
+        }
 
         Self {
             cpu,
@@ -131,6 +143,7 @@ impl PreviewSeries {
             disk,
             network_bytes,
             gpu,
+            timestamps,
             has_network,
             has_gpu,
         }
@@ -142,16 +155,23 @@ impl SpikeApp {
         self.preview_open = !self.preview_open;
         if self.preview_open {
             if let Some(snapshot) = &self.snapshot {
-                self.process_history.record(
+                self.process_history.record_at(
                     &snapshot.processes,
                     snapshot.collected,
                     self.history_minutes,
                     self.refresh_ms,
+                    local_seconds_of_day(),
                 );
             }
         } else {
             self.process_history.clear();
             self.preview_resizing = None;
+            if self
+                .graph_hover
+                .is_some_and(|h| h.sync_group == Some(PREVIEW_SYNC_GROUP))
+            {
+                self.graph_hover = None;
+            }
         }
         self.request_data();
         self.persist_preferences(cx);
@@ -359,22 +379,49 @@ fn preview_body(app: &SpikeApp, data: &FlatProcess, cx: &mut Context<SpikeApp>) 
     let collected = app.collected();
     let keys: Vec<ProcessKey> = data.targets.iter().map(|target| target.key).collect();
     let samples = app.process_history.combined_series(&keys);
-    let series = PreviewSeries::from_samples(&samples, data, collected);
+    let series = PreviewSeries::from_samples(&samples, &app.process_history, data, collected);
     let process = &data.process;
 
-    let window_note = format!(
-        "Past {} min · {}s refresh",
-        app.history_minutes,
-        app.refresh_ms / 1000
-    );
+    let synced_idx = app
+        .graph_hover
+        .filter(|h| h.sync_group == Some(PREVIEW_SYNC_GROUP))
+        .and_then(|h| hover_index(h.fraction, series.cpu.len()));
+
+    let window_note = if let Some(idx) = synced_idx {
+        let clock = series
+            .timestamps
+            .get(idx)
+            .copied()
+            .map(format_clock_time)
+            .unwrap_or_else(|| "—".to_string());
+        format!("At {clock} · Past {} min", app.history_minutes)
+    } else {
+        format!(
+            "Past {} min · {}s refresh",
+            app.history_minutes,
+            app.refresh_ms / 1000
+        )
+    };
+
+    let hover_cfg = |id: &'static str| GraphHoverConfig {
+        graph_id: graph_id_hash(id),
+        element_id: SharedString::from(id),
+        sync_group: Some(PREVIEW_SYNC_GROUP),
+        timestamps: &series.timestamps,
+        active_hover: app.graph_hover,
+    };
 
     let cpu_peak = peak(&series.cpu);
     let cpu_scale = nice_ceiling(cpu_peak.max(10.0)).min(100.0);
+    let cpu_now = match synced_idx {
+        Some(idx) => format!("{}%", format_percent(series.cpu[idx] as f32)),
+        None => format!("{}%", format_percent(process.cpu_percent)),
+    };
     let cpu_card = graph_card(
         "CPU",
-        format!("{}%", format_percent(process.cpu_percent)),
+        cpu_now,
         format!("Peak {}%", format_percent(cpu_peak as f32)),
-        scaled_line_graph(
+        interactive_scaled_line_graph(
             &series.cpu,
             CPU_COLOR,
             48.0,
@@ -382,20 +429,25 @@ fn preview_body(app: &SpikeApp, data: &FlatProcess, cx: &mut Context<SpikeApp>) 
             false,
             GraphUnit::Percent,
             cpu_scale,
+            hover_cfg("preview-graph-cpu"),
+            cx,
         ),
     );
 
-    let ram_now = process
-        .private_working_set_bytes
-        .map(format_bytes)
-        .unwrap_or_else(|| "—".to_string());
+    let ram_now = match synced_idx {
+        Some(idx) => format_bytes(series.ram[idx].max(0.0) as u64),
+        None => process
+            .private_working_set_bytes
+            .map(format_bytes)
+            .unwrap_or_else(|| "—".to_string()),
+    };
     let ram_peak = peak(&series.ram);
     let ram_scale = nice_ceiling(ram_peak.max(16.0 * 1024.0 * 1024.0));
     let ram_card = graph_card(
         "RAM",
         ram_now,
         format!("Peak {}", format_bytes(ram_peak as u64)),
-        scaled_line_graph(
+        interactive_scaled_line_graph(
             &series.ram,
             MEMORY_COLOR,
             48.0,
@@ -403,16 +455,22 @@ fn preview_body(app: &SpikeApp, data: &FlatProcess, cx: &mut Context<SpikeApp>) 
             false,
             GraphUnit::Bytes,
             ram_scale,
+            hover_cfg("preview-graph-ram"),
+            cx,
         ),
     );
 
     let disk_peak = peak(&series.disk);
     let disk_scale = nice_ceiling(disk_peak.max(1024.0 * 1024.0));
+    let disk_now = match synced_idx {
+        Some(idx) => format_disk_rate(series.disk[idx]),
+        None => format_disk_rate(process.disk_bytes_per_sec),
+    };
     let disk_card = graph_card(
         "Disk",
-        format_disk_rate(process.disk_bytes_per_sec),
+        disk_now,
         format!("Peak {}", format_disk_rate(disk_peak)),
-        scaled_line_graph(
+        interactive_scaled_line_graph(
             &series.disk,
             DISK_COLOR,
             48.0,
@@ -420,6 +478,8 @@ fn preview_body(app: &SpikeApp, data: &FlatProcess, cx: &mut Context<SpikeApp>) 
             false,
             GraphUnit::BytesPerSecond,
             disk_scale,
+            hover_cfg("preview-graph-disk"),
+            cx,
         ),
     );
 
@@ -429,6 +489,12 @@ fn preview_body(app: &SpikeApp, data: &FlatProcess, cx: &mut Context<SpikeApp>) 
     );
     let net_now = if net_off {
         "Off".to_string()
+    } else if let Some(idx) = synced_idx {
+        if series.has_network {
+            format_network_rate(Some(series.network_bytes[idx] / 125_000.0))
+        } else {
+            "—".to_string()
+        }
     } else if collected.contains(DataNeeds::PROCESS_NETWORK) {
         format_network_rate(process.network_megabits_per_sec)
     } else {
@@ -449,7 +515,7 @@ fn preview_body(app: &SpikeApp, data: &FlatProcess, cx: &mut Context<SpikeApp>) 
         "Network",
         net_now,
         net_sub,
-        scaled_line_graph(
+        interactive_scaled_line_graph(
             &series.network_bytes,
             NETWORK_COLOR,
             48.0,
@@ -457,10 +523,18 @@ fn preview_body(app: &SpikeApp, data: &FlatProcess, cx: &mut Context<SpikeApp>) 
             false,
             GraphUnit::BitsPerSecond,
             net_scale,
+            hover_cfg("preview-graph-network"),
+            cx,
         ),
     );
 
-    let gpu_now = if collected.contains(DataNeeds::GPU) {
+    let gpu_now = if let Some(idx) = synced_idx {
+        if series.has_gpu {
+            format_gpu_percent(Some(series.gpu[idx] as f32))
+        } else {
+            "—".to_string()
+        }
+    } else if collected.contains(DataNeeds::GPU) {
         format_gpu_percent(process.gpu_percent)
     } else {
         "…".to_string()
@@ -478,7 +552,7 @@ fn preview_body(app: &SpikeApp, data: &FlatProcess, cx: &mut Context<SpikeApp>) 
         "GPU",
         gpu_now,
         gpu_sub,
-        scaled_line_graph(
+        interactive_scaled_line_graph(
             &series.gpu,
             GPU_COLOR,
             48.0,
@@ -486,6 +560,8 @@ fn preview_body(app: &SpikeApp, data: &FlatProcess, cx: &mut Context<SpikeApp>) 
             false,
             GraphUnit::Percent,
             gpu_scale,
+            hover_cfg("preview-graph-gpu"),
+            cx,
         ),
     );
 
@@ -772,7 +848,7 @@ mod tests {
             icon: None,
         };
         let combined = history.combined_series(&[p1.key, p2.key]);
-        let series = PreviewSeries::from_samples(&combined, &group_row, DataNeeds::ALL);
+        let series = PreviewSeries::from_samples(&combined, &history, &group_row, DataNeeds::ALL);
         assert_eq!(series.cpu, [20.0, 20.0]);
         assert_eq!(
             series.ram,

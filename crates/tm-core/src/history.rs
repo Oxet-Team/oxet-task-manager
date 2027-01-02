@@ -145,6 +145,8 @@ pub fn history_capacity(minutes: u32, refresh_ms: u64) -> usize {
 #[derive(Debug, Clone)]
 pub struct ProcessHistory {
     entries: HashMap<ProcessKey, VecDeque<ProcessSample>>,
+    /// Shared `(seq, local_seconds_of_day)` timeline across all live processes.
+    timestamps: VecDeque<(u32, u32)>,
     capacity: usize,
     max_bytes: usize,
     seq: u32,
@@ -164,6 +166,7 @@ impl ProcessHistory {
     pub fn with_max_bytes(max_bytes: usize) -> Self {
         Self {
             entries: HashMap::new(),
+            timestamps: VecDeque::new(),
             capacity: history_capacity(DEFAULT_HISTORY_MINUTES, 1000),
             max_bytes,
             seq: 0,
@@ -175,6 +178,10 @@ impl ProcessHistory {
         if !self.entries.is_empty() || self.entries.capacity() > 0 {
             self.entries.clear();
             self.entries.shrink_to_fit();
+        }
+        if !self.timestamps.is_empty() || self.timestamps.capacity() > 0 {
+            self.timestamps.clear();
+            self.timestamps.shrink_to_fit();
         }
     }
 
@@ -202,7 +209,8 @@ impl ProcessHistory {
             .values()
             .map(|ring| ring.capacity() * size_of::<ProcessSample>())
             .sum();
-        map_bytes + ring_bytes
+        let time_bytes = self.timestamps.capacity() * size_of::<(u32, u32)>();
+        map_bytes + ring_bytes + time_bytes
     }
 
     /// Update the retention window and trim existing rings if the cap shrank.
@@ -220,6 +228,12 @@ impl ProcessHistory {
                 ring.shrink_to_fit();
             }
         }
+        while self.timestamps.len() > next {
+            self.timestamps.pop_front();
+        }
+        if self.timestamps.capacity() > next * 2 {
+            self.timestamps.shrink_to_fit();
+        }
     }
 
     /// Record one snapshot for all live processes, pruning exited ones and
@@ -231,6 +245,18 @@ impl ProcessHistory {
         minutes: u32,
         refresh_ms: u64,
     ) {
+        self.record_at(processes, collected, minutes, refresh_ms, 0);
+    }
+
+    /// Record one snapshot stamped with the local clock time (seconds since midnight).
+    pub fn record_at(
+        &mut self,
+        processes: &[ProcessSnapshot],
+        collected: DataNeeds,
+        minutes: u32,
+        refresh_ms: u64,
+        clock_secs: u32,
+    ) {
         self.configure(minutes, refresh_ms);
         if processes.is_empty() {
             self.clear();
@@ -239,10 +265,15 @@ impl ProcessHistory {
         self.seq = self.seq.wrapping_add(1);
         let seq = self.seq;
 
+        let cap = self.capacity;
+        if self.timestamps.len() >= cap {
+            self.timestamps.pop_front();
+        }
+        self.timestamps.push_back((seq, clock_secs % 86_400));
+
         let live: HashSet<ProcessKey> = processes.iter().map(|p| p.key).collect();
         self.entries.retain(|key, _| live.contains(key));
 
-        let cap = self.capacity;
         for process in processes {
             let sample = ProcessSample::from_snapshot(process, collected, seq);
             let ring = self.entries.entry(process.key).or_default();
@@ -253,6 +284,14 @@ impl ProcessHistory {
         }
 
         self.enforce_budget();
+    }
+
+    /// Local clock time (seconds since midnight) recorded for a sample sequence.
+    pub fn timestamp_for(&self, seq: u32) -> Option<u32> {
+        self.timestamps
+            .iter()
+            .rev()
+            .find_map(|&(s, secs)| (s == seq).then_some(secs))
     }
 
     /// Samples recorded for a single process, oldest first.
@@ -413,12 +452,14 @@ mod tests {
         assert_eq!(history.memory_bytes(), 0);
 
         let procs = [snapshot(1, 5.0, 100, 1024.0, Some(1.5), Some(10.0))];
-        history.record(&procs, DataNeeds::ALL, 5, 1000);
+        history.record_at(&procs, DataNeeds::ALL, 5, 1000, 34_938);
         assert!(history.memory_bytes() > 0);
+        assert_eq!(history.timestamp_for(1), Some(34_938));
 
         history.clear();
         assert!(history.is_empty());
         assert_eq!(history.memory_bytes(), 0);
+        assert_eq!(history.timestamp_for(1), None);
     }
 
     #[test]

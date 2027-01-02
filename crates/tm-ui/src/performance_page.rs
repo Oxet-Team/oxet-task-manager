@@ -13,6 +13,7 @@ use crate::customize::{
     Flow, Zone, add_chip, add_here, customize_row, device_spot, editable, editable_device,
     keep_block_in_view, popup, popup_row, with_part_menu, with_zone_menu,
 };
+use crate::graph_hover::{GraphHoverConfig, graph_id_hash, interactive_line_graph};
 use crate::layout_switcher::{page_title, title_switcher};
 use crate::scroll_bar::scroll_bars;
 use crate::theme::rgb;
@@ -673,7 +674,10 @@ fn resource_stats(
     stats
 }
 
+#[allow(clippy::too_many_arguments)]
 fn small_graph_panel(
+    app: &SpikeApp,
+    graph_key: &str,
     label: &str,
     current: &str,
     series: &[f64],
@@ -681,7 +685,16 @@ fn small_graph_panel(
     unit: GraphUnit,
     floor_max: f64,
     height: f32,
+    cx: &mut Context<SpikeApp>,
 ) -> AnyElement {
+    let timestamps = app.history.timestamps_for(series.len(), app.refresh_ms);
+    let hover = GraphHoverConfig {
+        graph_id: graph_id_hash(graph_key),
+        element_id: SharedString::from(graph_key.to_string()),
+        sync_group: None,
+        timestamps: &timestamps,
+        active_hover: app.graph_hover,
+    };
     div()
         .flex()
         .flex_col()
@@ -712,13 +725,14 @@ fn small_graph_panel(
                         .child(current.to_string()),
                 ),
         )
-        .child(line_graph(
-            series, accent, height, true, false, unit, floor_max,
+        .child(interactive_line_graph(
+            series, accent, height, true, false, unit, floor_max, hover, cx,
         ))
         .into_any_element()
 }
 
 fn performance_tile(
+    app: &SpikeApp,
     item: &ResourceItem,
     histories: &ResourceHistories,
     active: bool,
@@ -799,15 +813,28 @@ fn performance_tile(
                 .w_full()
                 .border_1()
                 .border_color(rgb(0x242424))
-                .child(line_graph(
-                    &series,
-                    item.accent,
-                    if compact { 92.0 } else { 116.0 },
-                    true,
-                    true,
-                    unit,
-                    floor,
-                )),
+                .child({
+                    let graph_key = format!("perf-tile-graph-{}", item.key.pref_value());
+                    let timestamps = histories.timestamps_for(series.len(), app.refresh_ms);
+                    let hover = GraphHoverConfig {
+                        graph_id: graph_id_hash(&graph_key),
+                        element_id: SharedString::from(graph_key),
+                        sync_group: None,
+                        timestamps: &timestamps,
+                        active_hover: app.graph_hover,
+                    };
+                    interactive_line_graph(
+                        &series,
+                        item.accent,
+                        if compact { 92.0 } else { 116.0 },
+                        true,
+                        true,
+                        unit,
+                        floor,
+                        hover,
+                        cx,
+                    )
+                }),
         )
         .child(
             div()
@@ -921,11 +948,13 @@ fn heading(item: &ResourceItem) -> AnyElement {
 }
 
 fn core_graphs(
+    app: &SpikeApp,
     system: &SystemSnapshot,
     histories: &ResourceHistories,
     item: &ResourceItem,
     per_row: usize,
     height: f32,
+    cx: &mut Context<SpikeApp>,
 ) -> AnyElement {
     let cores = &system.devices.cpu.per_core_percent;
     let mut grid = div().flex().flex_col().gap_2().w_full();
@@ -939,6 +968,8 @@ fn core_graphs(
                 .map(|series| series.iter().copied().collect())
                 .unwrap_or_default();
             row = row.child(small_graph_panel(
+                app,
+                &format!("perf-core-graph-{core}"),
                 &format!("CPU {core}"),
                 &format!("{}%", format_percent(*current)),
                 &series,
@@ -946,6 +977,7 @@ fn core_graphs(
                 GraphUnit::Percent,
                 100.0,
                 height,
+                cx,
             ));
         }
         for _ in chunk.len()..per_row {
@@ -957,12 +989,15 @@ fn core_graphs(
 }
 
 /// One of the small graphs of a disk, adapter or GPU.
+#[allow(clippy::too_many_arguments)]
 fn small_graph(
+    app: &SpikeApp,
     id: &str,
     label: &str,
     histories: &ResourceHistories,
     item: &ResourceItem,
     height: f32,
+    cx: &mut Context<SpikeApp>,
 ) -> Option<AnyElement> {
     let bytes = |value: Option<u64>| value.map_or_else(|| "—".to_string(), format_bytes);
     let (series, current, unit, floor) = match &item.kind {
@@ -997,6 +1032,8 @@ fn small_graph(
     };
     let series: Vec<f64> = series.iter().copied().collect();
     Some(small_graph_panel(
+        app,
+        &format!("perf-sub-graph-{}-{id}", item.key.pref_value()),
         label,
         &current,
         &series,
@@ -1004,6 +1041,7 @@ fn small_graph(
         unit,
         floor,
         height,
+        cx,
     ))
 }
 
@@ -1121,34 +1159,50 @@ fn device_page(
             "heading" => heading(item),
             "main_graph" => {
                 let (unit, floor) = unit_for_item(item);
+                let series = histories.main_series(&item.key);
+                let graph_key = format!("perf-main-graph-{}", item.key.pref_value());
+                let timestamps = histories.timestamps_for(series.len(), app.refresh_ms);
+                let hover = GraphHoverConfig {
+                    graph_id: graph_id_hash(&graph_key),
+                    element_id: SharedString::from(graph_key),
+                    sync_group: None,
+                    timestamps: &timestamps,
+                    active_hover: app.graph_hover,
+                };
                 div()
                     .w_full()
                     .border_1()
                     .border_color(rgb(0x343434))
-                    .child(line_graph(
-                        &histories.main_series(&item.key),
+                    .child(interactive_line_graph(
+                        &series,
                         item.accent,
                         graph_height(if small { 166.0 } else { 226.0 }, size),
                         true,
                         true,
                         unit,
                         floor,
+                        hover,
+                        cx,
                     ))
                     .into_any_element()
             }
             "cores" => core_graphs(
+                app,
                 system,
                 histories,
                 item,
                 if small { 2 } else { 4 },
                 graph_height(44.0, size),
+                cx,
             ),
             "usage_bar" => memory_composition_bar(system),
             "extra_graphs" => {
                 let mut row = div().flex().flex_row().gap_3().w_full();
                 for spec in content.visible_for(Area::Graphs(kind), &scope) {
                     let height = graph_height(74.0, size);
-                    if let Some(graph) = small_graph(spec.id, spec.label, histories, item, height) {
+                    if let Some(graph) =
+                        small_graph(app, spec.id, spec.label, histories, item, height, cx)
+                    {
                         row = row.child(block(app, spec, Flow::Row, graph, cx).flex_1());
                     }
                 }
@@ -1313,7 +1367,7 @@ fn tiles(
         let mut row = div().flex().flex_row().w_full().gap_4().items_stretch();
         for (offset, device) in chunk.iter().enumerate() {
             let active = device.item.key == app.selected_resource;
-            let tile = performance_tile(&device.item, &app.history, active, small, cx);
+            let tile = performance_tile(app, &device.item, &app.history, active, small, cx);
             let index = row_index * per_row + offset;
             row = row.child(
                 device_entry(app, index, device, Flow::Row, tile, cx)
