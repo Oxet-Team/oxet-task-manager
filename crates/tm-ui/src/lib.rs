@@ -61,7 +61,7 @@ use customize::{
     customize_popups, header_add_chip,
 };
 use data_table::{table_scroll, table_width};
-use details_page::details_view;
+use details_page::{DetailsRow, details_rows_grouped, details_section_id, details_view};
 use flume::{Receiver, Sender};
 use gpui::{
     AnyElement, AnyWindowHandle, App, AppContext, Axis, Bounds, ClipboardItem, Context,
@@ -950,6 +950,9 @@ struct UiPrefs {
     /// which people share: a heading can be a publisher on this PC.
     #[serde(default)]
     closed_headings: BTreeMap<String, BTreeSet<String>>,
+    /// Closed headings in Details (`"processes"`, `"system"`).
+    #[serde(default)]
+    details_closed_headings: BTreeSet<String>,
     /// Chosen colors, also in `settings.json`.
     #[serde(default)]
     colors: ColorEntries,
@@ -1028,6 +1031,7 @@ impl Default for UiPrefs {
             layout_order: Vec::new(),
             switcher: default_switcher(),
             closed_headings: BTreeMap::new(),
+            details_closed_headings: BTreeSet::new(),
             colors: ColorEntries::new(),
             shortcuts: BTreeMap::new(),
         }
@@ -1276,6 +1280,7 @@ struct SpikeApp {
     details_query: TextField,
     details_query_focused: bool,
     details_selected: Option<ProcessKey>,
+    details_selected_heading: Option<&'static str>,
     services_query: TextField,
     services_query_focused: bool,
     services_selected: Option<String>,
@@ -1580,6 +1585,7 @@ impl SpikeApp {
             details_query: TextField::default(),
             details_query_focused: false,
             details_selected: None,
+            details_selected_heading: None,
             services_query: TextField::default(),
             services_query_focused: false,
             services_selected: None,
@@ -1755,9 +1761,22 @@ impl SpikeApp {
         self.details_query.clear();
         self.set_view(View::Details, window, cx);
         self.details_selected = Some(key);
+        self.details_selected_heading = None;
         self.followed = Some(key);
-        let rows = self.filtered_details();
-        if let Some(index) = rows.iter().position(|process| process.key == key) {
+        if let Some(section) = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.processes.iter().find(|p| p.key == key))
+            .map(details_section_id)
+            && self.preferences.details_closed_headings.remove(section)
+        {
+            self.persist_preferences(cx);
+        }
+        let (rows, _) = self.details_rows();
+        if let Some(index) = rows
+            .iter()
+            .position(|row| row.process().is_some_and(|process| process.key == key))
+        {
             self.details_scroll
                 .scroll_to_item(index, ScrollStrategy::Center);
         }
@@ -1932,9 +1951,10 @@ impl SpikeApp {
             ),
             View::Details => (
                 self.details_selected,
-                self.filtered_details()
+                self.details_rows()
+                    .0
                     .iter()
-                    .position(|process| process.key == key),
+                    .position(|row| row.process().is_some_and(|process| process.key == key)),
                 &self.details_scroll,
             ),
             _ => return,
@@ -2632,40 +2652,116 @@ impl SpikeApp {
         cx.notify();
     }
 
+    fn details_rows(&self) -> (Vec<DetailsRow>, usize) {
+        let processes = self.filtered_details();
+        let count = processes.len();
+        let searching = !self.details_query.text().trim().is_empty();
+        let rows = details_rows_grouped(
+            &processes,
+            &self.preferences.details_closed_headings,
+            searching,
+        );
+        (rows, count)
+    }
+
+    pub(crate) fn toggle_details_heading(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        if !self.preferences.details_closed_headings.remove(id) {
+            self.preferences
+                .details_closed_headings
+                .insert(id.to_string());
+        }
+        self.persist_preferences(cx);
+        cx.notify();
+    }
+
+    fn details_selected_index(&self, rows: &[DetailsRow]) -> Option<usize> {
+        rows.iter().position(|row| match self.details_selected {
+            Some(key) => row.process().is_some_and(|process| process.key == key),
+            None => row.heading().is_some() && row.heading() == self.details_selected_heading,
+        })
+    }
+
+    fn select_details_index(&mut self, rows: &[DetailsRow], index: usize, cx: &mut Context<Self>) {
+        match rows.get(index) {
+            Some(DetailsRow::Process(process)) => {
+                self.details_selected = Some(process.key);
+                self.details_selected_heading = None;
+            }
+            Some(DetailsRow::Section { id, .. }) => {
+                self.details_selected = None;
+                self.details_selected_heading = Some(*id);
+            }
+            None => return,
+        }
+        self.set_search_focus(SearchField::Details, false);
+        self.details_scroll
+            .scroll_to_item(index, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
     fn select_details_row(
         &mut self,
         offset: isize,
         absolute: Option<usize>,
         cx: &mut Context<Self>,
     ) {
-        let rows = self.filtered_details();
+        let (rows, _) = self.details_rows();
         if rows.is_empty() {
             return;
         }
-        let current = self
-            .details_selected
-            .and_then(|key| rows.iter().position(|process| process.key == key));
-        let next = match absolute {
-            Some(0) => 0,
-            Some(_) => rows.len() - 1,
-            None => match current {
-                Some(position) => {
-                    (position as isize + offset).clamp(0, rows.len() as isize - 1) as usize
-                }
-                None => {
-                    if offset >= 0 {
-                        0
-                    } else {
-                        rows.len() - 1
-                    }
-                }
-            },
+        let current = self.details_selected_index(&rows);
+        let next = match (absolute, current) {
+            (Some(0), _) => 0,
+            (Some(_), _) => rows.len() - 1,
+            (None, Some(position)) => {
+                (position as isize + offset).clamp(0, rows.len() as isize - 1) as usize
+            }
+            (None, None) if offset < 0 => rows.len() - 1,
+            (None, None) => rows
+                .iter()
+                .position(|row| row.process().is_some())
+                .unwrap_or(0),
         };
-        self.details_selected = Some(rows[next].key);
-        self.set_search_focus(SearchField::Details, false);
-        self.details_scroll
-            .scroll_to_item(next, ScrollStrategy::Nearest);
-        cx.notify();
+        self.select_details_index(&rows, next, cx);
+    }
+
+    fn toggle_selected_details_heading(&mut self, cx: &mut Context<Self>) {
+        if !self.details_query.text().trim().is_empty() {
+            return;
+        }
+        if let Some(id) = self.details_selected_heading {
+            self.toggle_details_heading(id, cx);
+        }
+    }
+
+    fn step_details_row(&mut self, inward: bool, cx: &mut Context<Self>) {
+        let (rows, _) = self.details_rows();
+        let Some(index) = self.details_selected_index(&rows) else {
+            return;
+        };
+        let searching = !self.details_query.text().trim().is_empty();
+        match &rows[index] {
+            DetailsRow::Section { id, open, .. } => {
+                if inward {
+                    if !*open {
+                        self.toggle_details_heading(id, cx);
+                    } else if index + 1 < rows.len() {
+                        self.select_details_index(&rows, index + 1, cx);
+                    }
+                } else if *open && !searching {
+                    self.toggle_details_heading(id, cx);
+                }
+            }
+            DetailsRow::Process(_) if !inward => {
+                if let Some(heading_index) = rows[..index]
+                    .iter()
+                    .rposition(|row| row.heading().is_some())
+                {
+                    self.select_details_index(&rows, heading_index, cx);
+                }
+            }
+            DetailsRow::Process(_) => {}
+        }
     }
 
     fn select_service_row(
@@ -3048,6 +3144,9 @@ impl SpikeApp {
                 "end" => self.select_details_row(0, Some(usize::MAX), cx),
                 "pageup" => self.select_details_row(-10, None, cx),
                 "pagedown" => self.select_details_row(10, None, cx),
+                "enter" => self.toggle_selected_details_heading(cx),
+                "left" => self.step_details_row(false, cx),
+                "right" => self.step_details_row(true, cx),
                 "escape" => {
                     if !self.details_query.is_empty() {
                         self.clear_search(SearchField::Details);
@@ -4719,13 +4818,24 @@ fn flat_action_button(
 }
 
 fn detail_cell(text: String, width: f32, align_right: bool, color: u32) -> AnyElement {
+    detail_cell_indented(text, width, align_right, color, 8.0)
+}
+
+fn detail_cell_indented(
+    text: String,
+    width: f32,
+    align_right: bool,
+    color: u32,
+    left_pad: f32,
+) -> AnyElement {
     let mut cell = div()
         .flex()
         .items_center()
         .w(px(width))
         .flex_shrink_0()
         .h_full()
-        .px_2()
+        .pl(px(left_pad))
+        .pr_2()
         .truncate()
         .text_color(rgb(color))
         .child(text);

@@ -1,5 +1,6 @@
 //! Details: every process with technical columns, as the layout shows them.
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 use gpui::{
@@ -15,13 +16,96 @@ use crate::data_table::{
     HEADER_HEIGHT, page_columns, page_header, page_toolbar, table_card, table_width,
 };
 use crate::own_commands::command_button;
+use crate::process_groups::arrow;
 use crate::process_table::{heat_hex, metric_cell};
 use crate::search_box::SearchField;
 use crate::theme::rgb;
 use crate::{
     DIM, DetailsColumn, MUTED, RestrictUniformListScroll, SELECTED_BG, SpikeApp, TABLE_BG, TEXT,
-    detail_cell, format_cpu_time, format_ram, format_started_time,
+    detail_cell, detail_cell_indented, format_cpu_time, format_ram, format_started_time,
 };
+
+/// Left indent for process rows under a Details section heading.
+/// Matches the visual content start of indented rows under group headings in Processes (`12 + 16 + 16`).
+const DETAILS_ROW_INDENT: f32 = 44.0;
+
+#[derive(Clone)]
+pub(crate) enum DetailsRow {
+    Section {
+        id: &'static str,
+        title: String,
+        open: bool,
+    },
+    Process(Box<ProcessSnapshot>),
+}
+
+impl DetailsRow {
+    pub(crate) fn process(&self) -> Option<&ProcessSnapshot> {
+        match self {
+            Self::Process(process) => Some(process),
+            Self::Section { .. } => None,
+        }
+    }
+
+    pub(crate) fn heading(&self) -> Option<&'static str> {
+        match self {
+            Self::Section { id, .. } => Some(id),
+            Self::Process(_) => None,
+        }
+    }
+}
+
+/// System/Windows processes without a visible window match Processes' "Windows processes" group.
+pub(crate) fn is_system_detail(process: &ProcessSnapshot) -> bool {
+    process.is_windows_image && !process.has_window
+}
+
+pub(crate) fn details_section_id(process: &ProcessSnapshot) -> &'static str {
+    if is_system_detail(process) {
+        "system"
+    } else {
+        "processes"
+    }
+}
+
+/// Group sorted Details processes into collapsible sections matching Processes' headings.
+pub(crate) fn details_rows_grouped(
+    processes: &[ProcessSnapshot],
+    closed_headings: &BTreeSet<String>,
+    searching: bool,
+) -> Vec<DetailsRow> {
+    let mut normal = Vec::new();
+    let mut system = Vec::new();
+    for process in processes {
+        if is_system_detail(process) {
+            system.push(process);
+        } else {
+            normal.push(process);
+        }
+    }
+
+    let mut rows = Vec::with_capacity(processes.len() + 2);
+    for (id, label, items) in [
+        ("processes", "Processes", normal),
+        ("system", "System processes", system),
+    ] {
+        if items.is_empty() {
+            continue;
+        }
+        let open = searching || !closed_headings.contains(id);
+        rows.push(DetailsRow::Section {
+            id,
+            title: format!("{label} ({})", items.len()),
+            open,
+        });
+        if open {
+            for process in items {
+                rows.push(DetailsRow::Process(Box::new(process.clone())));
+            }
+        }
+    }
+    rows
+}
 
 /// Text of a cell. Data that was only just switched on shows "…" rather than
 /// a zero that looks like a measurement.
@@ -96,8 +180,8 @@ pub(crate) fn details_view(
     cx: &mut Context<SpikeApp>,
 ) -> AnyElement {
     let area = Area::DetailsColumns;
-    let rows = app.filtered_details();
-    let count = rows.len();
+    let (rows, process_count) = app.details_rows();
+    let row_count = rows.len();
     let toolbar = page_toolbar(
         app,
         "Details",
@@ -109,7 +193,7 @@ pub(crate) fn details_view(
             div()
                 .text_xs()
                 .text_color(rgb(DIM))
-                .child(format!("{count} processes"))
+                .child(format!("{process_count} processes"))
                 .into_any_element()
         },
         cx,
@@ -145,6 +229,8 @@ pub(crate) fn details_view(
             .into_any_element()
     } else {
         let selected = app.details_selected;
+        let selected_heading = app.details_selected_heading;
+        let customizing = app.customizing();
         let collected = app.collected();
         let total_ram = app
             .snapshot
@@ -152,24 +238,36 @@ pub(crate) fn details_view(
             .map_or(0, |snapshot| snapshot.system.physical_total_bytes);
         uniform_list(
             "details-rows",
-            count,
+            row_count,
             cx.processor(move |_this, range: Range<usize>, _window, cx| {
                 rows.get(range.clone())
                     .unwrap_or_default()
                     .iter()
                     .zip(range)
-                    .map(|(process, index)| {
-                        let is_selected = selected == Some(process.key);
-                        details_row(
-                            process,
+                    .map(|(row, index)| match row {
+                        DetailsRow::Section { id, title, open } => details_heading(
                             index,
-                            &columns,
+                            id,
+                            title.clone(),
+                            *open,
                             table_width,
-                            is_selected,
-                            collected,
-                            total_ram,
+                            selected.is_none() && selected_heading == Some(*id),
+                            customizing,
                             cx,
-                        )
+                        ),
+                        DetailsRow::Process(process) => {
+                            let is_selected = selected == Some(process.key);
+                            details_row(
+                                process,
+                                index,
+                                &columns,
+                                table_width,
+                                is_selected,
+                                collected,
+                                total_ram,
+                                cx,
+                            )
+                        }
                     })
                     .collect::<Vec<_>>()
             }),
@@ -191,12 +289,65 @@ pub(crate) fn details_view(
             "details-scroll",
             table_width,
             &app.details_h_scroll,
-            (count > 0).then_some(&app.details_scroll),
+            (row_count > 0).then_some(&app.details_scroll),
             header,
             body,
             header_add_chip(app, area, HEADER_HEIGHT, cx),
         ))
         .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn details_heading(
+    index: usize,
+    id: &'static str,
+    title: String,
+    open: bool,
+    table_width: f32,
+    selected: bool,
+    customizing: bool,
+    cx: &mut Context<SpikeApp>,
+) -> AnyElement {
+    let mut heading = div()
+        .id(("details-sec", index))
+        .flex()
+        .items_center()
+        .w(px(table_width))
+        .flex_shrink_0()
+        .h(px(32.0))
+        .px_3()
+        .bg(rgb(if selected { SELECTED_BG } else { TABLE_BG }))
+        .text_color(rgb(TEXT))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                if this.customizing() {
+                    return;
+                }
+                this.details_selected = None;
+                this.details_selected_heading = Some(id);
+                this.set_search_focus(SearchField::Details, false);
+                if this.details_query.text().trim().is_empty() {
+                    this.toggle_details_heading(id, cx);
+                } else {
+                    cx.notify();
+                }
+            }),
+        )
+        .child(arrow(open))
+        .child(
+            div()
+                .ml(px(6.0))
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .child(title),
+        );
+    if !selected && !customizing {
+        heading = heading.hover(|style| style.bg(rgb(0x26282b)));
+    }
+    heading.into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -228,6 +379,7 @@ fn details_row(
                     return;
                 }
                 this.details_selected = Some(key);
+                this.details_selected_heading = None;
                 this.set_search_focus(SearchField::Details, false);
                 cx.notify();
             }),
@@ -240,27 +392,32 @@ fn details_row(
                     return;
                 }
                 let at = event.position;
+                this.details_selected_heading = None;
                 this.open_details_menu(menu_process.clone(), at.x, at.y, cx);
             }),
         );
     if !selected {
         row = row.hover(|style| style.bg(rgb(0x26282b)));
     }
-    for (column, width) in columns {
+    for (col_index, (column, width)) in columns.iter().enumerate() {
         let text = details_value(column, process, collected);
         row = row.child(match column.id {
             "cpu" | "ram" => metric_cell(text, *width, heat_hex(column.id, process, total_ram))
                 .into_any_element(),
-            id => detail_cell(
-                text,
-                *width,
-                DetailsColumn::from_part_id(id).is_some_and(DetailsColumn::is_numeric),
-                if selected || id == "name" {
+            id => {
+                let is_numeric =
+                    DetailsColumn::from_part_id(id).is_some_and(DetailsColumn::is_numeric);
+                let color = if selected || id == "name" {
                     TEXT
                 } else {
                     MUTED
-                },
-            ),
+                };
+                if col_index == 0 && !is_numeric {
+                    detail_cell_indented(text, *width, false, color, DETAILS_ROW_INDENT)
+                } else {
+                    detail_cell(text, *width, is_numeric, color)
+                }
+            }
         });
     }
     row.into_any_element()
@@ -270,6 +427,17 @@ fn details_row(
 mod tests {
     use super::*;
     use tm_core::catalog;
+
+    fn shape(rows: &[DetailsRow]) -> Vec<String> {
+        rows.iter()
+            .map(|row| match row {
+                DetailsRow::Section { title, open, .. } => {
+                    format!("{}{title}", if *open { "-" } else { "+" })
+                }
+                DetailsRow::Process(process) => format!("pid:{}", process.key.pid),
+            })
+            .collect()
+    }
 
     #[test]
     fn data_that_was_not_collected_is_never_a_number() {
@@ -286,5 +454,70 @@ mod tests {
                 column.id
             );
         }
+    }
+
+    #[test]
+    fn groups_normal_and_system_processes_with_collapsible_sections() {
+        let mut app = crate::process_table::tests::process(10, 0);
+        app.is_windows_image = false;
+        let mut explorer = crate::process_table::tests::process(20, 0);
+        explorer.is_windows_image = true;
+        explorer.has_window = true;
+        let mut idle = crate::process_table::tests::process(0, 0);
+        idle.name = "System Idle Process".to_string();
+        idle.is_windows_image = true;
+        idle.has_window = false;
+        let mut svchost = crate::process_table::tests::process(40, 0);
+        svchost.is_windows_image = true;
+        svchost.has_window = false;
+
+        let list = [app, explorer, idle, svchost];
+        let mut closed = BTreeSet::new();
+        assert_eq!(
+            shape(&details_rows_grouped(&list, &closed, false)),
+            [
+                "-Processes (2)",
+                "pid:10",
+                "pid:20",
+                "-System processes (2)",
+                "pid:0",
+                "pid:40",
+            ]
+        );
+
+        closed.insert("system".to_string());
+        assert_eq!(
+            shape(&details_rows_grouped(&list, &closed, false)),
+            [
+                "-Processes (2)",
+                "pid:10",
+                "pid:20",
+                "+System processes (2)"
+            ]
+        );
+
+        // Searching expands collapsed sections automatically.
+        assert_eq!(
+            shape(&details_rows_grouped(&list, &closed, true)),
+            [
+                "-Processes (2)",
+                "pid:10",
+                "pid:20",
+                "-System processes (2)",
+                "pid:0",
+                "pid:40",
+            ]
+        );
+    }
+
+    #[test]
+    fn omits_empty_sections() {
+        let mut idle = crate::process_table::tests::process(0, 0);
+        idle.is_windows_image = true;
+        idle.has_window = false;
+        assert_eq!(
+            shape(&details_rows_grouped(&[idle], &BTreeSet::new(), false)),
+            ["-System processes (1)", "pid:0"]
+        );
     }
 }

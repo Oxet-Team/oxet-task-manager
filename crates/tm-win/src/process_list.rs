@@ -207,7 +207,7 @@ fn listed(raw: &RawProcess, name: String) -> ListedProcess {
     if pid == 0 {
         // Windows counts the unused CPU time as the work of this one.
         return ListedProcess {
-            name: "[System Process]".to_string(),
+            name: "System Idle Process".to_string(),
             thread_count: raw.thread_count,
             ..Default::default()
         };
