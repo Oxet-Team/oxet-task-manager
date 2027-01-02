@@ -8,9 +8,9 @@ use gpui::{
     RenderImage, StatefulInteractiveElement, Styled, StyledImage, div, img, px, uniform_list,
 };
 use tm_core::{
-    Area, DataNeeds, PartSpec, ProcessKey, ProcessSnapshot, SessionState, UserSessionAction,
-    UserSessionSnapshot, format_bytes, format_disk_rate, format_gpu_percent, format_network_rate,
-    format_percent, one_line,
+    Area, DataNeeds, PartSpec, ProcessKey, ProcessSnapshot, ProcessTarget, SessionState,
+    UserSessionAction, UserSessionSnapshot, format_bytes, format_disk_rate, format_gpu_percent,
+    format_network_rate, format_percent, one_line,
 };
 
 use crate::customize::{Zone, header_add_chip, with_zone_menu};
@@ -24,7 +24,7 @@ use crate::theme::{self, rgb};
 use crate::toolbar::{ButtonLook, ToolButton, part_icon, tool_button};
 use crate::{
     DIM, GREEN, HEAT_BASE, HEAT_TOP, MUTED, RestrictUniformListScroll, SELECTED_BG, SpikeApp,
-    TABLE_BG, TEXT, blend_hex, detail_cell, process_targets,
+    TABLE_BG, TEXT, blend_hex, detail_cell,
 };
 
 /// Which row is selected on the Users tab.
@@ -35,7 +35,7 @@ pub(crate) enum UserSelection {
 }
 
 /// One row in the flattened Users table: either a signed-in user session with
-/// summed totals, or one of that session's running processes.
+/// summed totals, or an app group / child process running in that session.
 #[derive(Debug, Clone)]
 pub(crate) enum UserRow {
     Session {
@@ -50,7 +50,12 @@ pub(crate) enum UserRow {
     },
     Process {
         process: Box<ProcessSnapshot>,
+        targets: Vec<ProcessTarget>,
         icon: Option<Arc<RenderImage>>,
+        is_root: bool,
+        has_children: bool,
+        expanded: bool,
+        depth: usize,
     },
 }
 
@@ -127,8 +132,7 @@ fn users_button(app: &SpikeApp, id: &'static str, cx: &mut Context<SpikeApp>) ->
             app,
             button("users-end-task", "End task", process.is_some()),
             cx.listener(|this, _, window, cx| {
-                if let Some(process) = this.selected_user_process() {
-                    let targets = process_targets(&[&process]);
+                if let Some((process, targets)) = this.selected_user_process() {
                     this.open_end_dialog(&process, targets, false, window, cx);
                 }
             }),
@@ -244,6 +248,15 @@ fn render_user_row(
     cx: &mut Context<SpikeApp>,
 ) -> AnyElement {
     let selection = item.selection();
+    let toggle_action = match item {
+        UserRow::Session { session, .. } => Some(UserToggle::Session(session.session_id)),
+        UserRow::Process {
+            process,
+            has_children: true,
+            ..
+        } => Some(UserToggle::Group(process.key)),
+        UserRow::Process { .. } => None,
+    };
     let mut row = div()
         .id(("user-row", index))
         .flex()
@@ -261,6 +274,21 @@ fn render_user_row(
                 }
                 this.users_selected = Some(selection);
                 this.set_search_focus(SearchField::Users, false);
+                // Match Processes: clicking anywhere on a user heading or
+                // multi-process app row selects and toggles it.
+                if this.users_query.text().trim().is_empty() {
+                    match toggle_action {
+                        Some(UserToggle::Session(sid)) => {
+                            this.toggle_user_session_expanded(sid, cx);
+                            return;
+                        }
+                        Some(UserToggle::Group(key)) => {
+                            this.toggle_user_group_expanded(key, cx);
+                            return;
+                        }
+                        None => {}
+                    }
+                }
                 cx.notify();
             }),
         );
@@ -289,20 +317,6 @@ fn render_user_row(
             for (column, width) in columns {
                 let id = column.id;
                 if id == "name" {
-                    let toggle = div()
-                        .id(("user-toggle", sid as usize))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                if this.customizing() {
-                                    return;
-                                }
-                                this.toggle_user_session_expanded(sid, cx);
-                            }),
-                        )
-                        .child(arrow(*expanded));
                     let label = format!("{} ({process_count})", session.user_name);
                     let mut tip = format!("{} (Session {})", session.qualified_name(), sid);
                     if session.is_current {
@@ -318,18 +332,10 @@ fn render_user_row(
                         .h_full()
                         .pl(px(12.0))
                         .pr(px(6.0))
-                        .child(toggle)
+                        .child(arrow(*expanded))
                         .child(
                             div()
-                                .font_family("Segoe Fluent Icons")
-                                .w(px(16.0))
-                                .flex_shrink_0()
-                                .text_color(rgb(TEXT))
-                                .child("\u{E77B}"),
-                        )
-                        .child(
-                            div()
-                                .ml(px(8.0))
+                                .ml(px(6.0))
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .truncate()
@@ -374,10 +380,24 @@ fn render_user_row(
                 }
             }
         }
-        UserRow::Process { process, icon } => {
+        UserRow::Process {
+            process,
+            icon,
+            is_root,
+            has_children,
+            expanded,
+            depth,
+            ..
+        } => {
             for (column, width) in columns {
                 let id = column.id;
                 if id == "name" {
+                    let indent = 24.0 + 16.0 * (*depth as f32);
+                    let arrow_el: AnyElement = if *has_children {
+                        arrow(*expanded).into_any_element()
+                    } else {
+                        div().w(px(16.0)).flex_shrink_0().into_any_element()
+                    };
                     let icon_el: AnyElement = match icon.clone() {
                         Some(icon) => img(icon)
                             .w(px(16.0))
@@ -393,6 +413,7 @@ fn render_user_row(
                             .bg(rgb(0x343a40))
                             .into_any_element(),
                     };
+                    let text_color = if *is_root || selected { TEXT } else { MUTED };
                     let mut cell = div()
                         .id(("user-proc-cell", process.key.pid as usize))
                         .flex()
@@ -401,8 +422,9 @@ fn render_user_row(
                         .w(px(*width))
                         .flex_shrink_0()
                         .h_full()
-                        .pl(px(40.0))
+                        .pl(px(indent))
                         .pr(px(6.0))
+                        .child(arrow_el)
                         .child(icon_el)
                         .child(
                             div()
@@ -410,7 +432,7 @@ fn render_user_row(
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .truncate()
-                                .text_color(rgb(if selected { TEXT } else { MUTED }))
+                                .text_color(rgb(text_color))
                                 .child(process.display_name().to_string()),
                         );
                     if !menu_open {
@@ -464,6 +486,12 @@ fn render_user_row(
         }
     }
     row.into_any_element()
+}
+
+#[derive(Clone, Copy)]
+enum UserToggle {
+    Session(u32),
+    Group(ProcessKey),
 }
 
 fn is_metric_col(id: &str) -> bool {

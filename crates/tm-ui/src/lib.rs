@@ -1287,6 +1287,7 @@ struct SpikeApp {
     users_query_focused: bool,
     users_selected: Option<UserSelection>,
     users_collapsed: HashSet<u32>,
+    users_expanded_groups: HashSet<ProcessKey>,
     users_sort: (&'static str, bool),
     layouts: LayoutSet,
     layout_store: LayoutStore,
@@ -1590,6 +1591,7 @@ impl SpikeApp {
             users_query_focused: false,
             users_selected: None,
             users_collapsed: HashSet::new(),
+            users_expanded_groups: HashSet::new(),
             users_sort: ("cpu", true),
             layouts: loaded.set,
             layout_store,
@@ -2368,6 +2370,22 @@ impl SpikeApp {
         };
         let query = self.users_query.text().trim().to_ascii_lowercase();
         let (column, descending) = self.users_sort;
+        let group_sort = tm_core::ProcessSort {
+            column: match column {
+                "cpu" => tm_core::ProcessSortColumn::CpuPercent,
+                "ram" => tm_core::ProcessSortColumn::Ram,
+                "disk" => tm_core::ProcessSortColumn::Disk,
+                "network" => tm_core::ProcessSortColumn::Network,
+                "gpu" => tm_core::ProcessSortColumn::Gpu,
+                "status" => tm_core::ProcessSortColumn::Status,
+                _ => tm_core::ProcessSortColumn::Name,
+            },
+            direction: if descending {
+                tm_core::SortDirection::Descending
+            } else {
+                tm_core::SortDirection::Ascending
+            },
+        };
 
         let mut sessions_with_data = Vec::with_capacity(snapshot.system.users.len());
         for session in &snapshot.system.users {
@@ -2409,41 +2427,7 @@ impl SpikeApp {
                 }
             }
 
-            procs.sort_by(|a, b| {
-                let primary = match column {
-                    "cpu" => a.cpu_percent.total_cmp(&b.cpu_percent),
-                    "ram" => a
-                        .private_working_set_bytes
-                        .cmp(&b.private_working_set_bytes),
-                    "disk" => a.disk_bytes_per_sec.total_cmp(&b.disk_bytes_per_sec),
-                    "network" => a
-                        .network_megabits_per_sec
-                        .unwrap_or(-1.0)
-                        .total_cmp(&b.network_megabits_per_sec.unwrap_or(-1.0)),
-                    "gpu" => a
-                        .gpu_percent
-                        .unwrap_or(-1.0)
-                        .total_cmp(&b.gpu_percent.unwrap_or(-1.0)),
-                    "status" => a.efficiency_mode.cmp(&b.efficiency_mode),
-                    _ => a
-                        .display_name()
-                        .to_ascii_lowercase()
-                        .cmp(&b.display_name().to_ascii_lowercase()),
-                };
-                let ordered = if descending {
-                    primary.reverse()
-                } else {
-                    primary
-                };
-                ordered
-                    .then_with(|| {
-                        a.name
-                            .to_ascii_lowercase()
-                            .cmp(&b.name.to_ascii_lowercase())
-                    })
-                    .then_with(|| a.key.pid.cmp(&b.key.pid))
-            });
-
+            let groups = tm_core::build_process_groups(&procs, group_sort);
             sessions_with_data.push((
                 session.clone(),
                 total_count,
@@ -2452,7 +2436,7 @@ impl SpikeApp {
                 disk,
                 has_net.then_some(net_total),
                 has_gpu.then_some(gpu_total.clamp(0.0, 100.0)),
-                procs,
+                groups,
             ));
         }
 
@@ -2493,7 +2477,7 @@ impl SpikeApp {
             disk_bytes_per_sec,
             network_mbps,
             gpu_percent,
-            procs,
+            groups,
         ) in sessions_with_data
         {
             let expanded = !query.is_empty() || !self.users_collapsed.contains(&session.session_id);
@@ -2508,12 +2492,41 @@ impl SpikeApp {
                 expanded,
             });
             if expanded {
-                for process in procs {
-                    let icon = self.icons.get(&process.executable_path).cloned().flatten();
+                for group in groups {
+                    let has_children = group.members.len() > 1;
+                    let group_open = has_children
+                        && (!query.is_empty() || self.users_expanded_groups.contains(&group.root));
+                    let member_refs: Vec<&ProcessSnapshot> = group.members.iter().collect();
+                    let group_targets = process_targets(&member_refs);
+                    let icon = self
+                        .icons
+                        .get(&group.aggregate.executable_path)
+                        .cloned()
+                        .flatten();
                     rows.push(UserRow::Process {
-                        process: Box::new(process),
+                        process: Box::new(group.aggregate),
+                        targets: group_targets,
                         icon,
+                        is_root: true,
+                        has_children,
+                        expanded: group_open,
+                        depth: 0,
                     });
+                    if group_open {
+                        for member in group.members {
+                            let targets = process_targets(&[&member]);
+                            let icon = self.icons.get(&member.executable_path).cloned().flatten();
+                            rows.push(UserRow::Process {
+                                process: Box::new(member),
+                                targets,
+                                icon,
+                                is_root: false,
+                                has_children: false,
+                                expanded: false,
+                                depth: 1,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -2533,6 +2546,13 @@ impl SpikeApp {
     fn toggle_user_session_expanded(&mut self, session_id: u32, cx: &mut Context<Self>) {
         if !self.users_collapsed.remove(&session_id) {
             self.users_collapsed.insert(session_id);
+        }
+        cx.notify();
+    }
+
+    fn toggle_user_group_expanded(&mut self, root: ProcessKey, cx: &mut Context<Self>) {
+        if !self.users_expanded_groups.remove(&root) {
+            self.users_expanded_groups.insert(root);
         }
         cx.notify();
     }
@@ -2581,13 +2601,18 @@ impl SpikeApp {
             .cloned()
     }
 
-    fn selected_user_process(&self) -> Option<ProcessSnapshot> {
+    fn selected_user_process(&self) -> Option<(ProcessSnapshot, Vec<ProcessTarget>)> {
         let UserSelection::Process(key) = self.users_selected? else {
             return None;
         };
-        let query = self.users_query.text().trim().to_ascii_lowercase();
-        let processes = &self.snapshot.as_ref()?.processes;
-        listed_process(processes, key, &query).cloned()
+        self.filtered_user_rows()
+            .into_iter()
+            .find_map(|row| match row {
+                UserRow::Process {
+                    process, targets, ..
+                } if process.key == key => Some((*process, targets)),
+                _ => None,
+            })
     }
 
     fn request_user_session_action(
@@ -3131,25 +3156,35 @@ impl SpikeApp {
                 "end" => self.select_user_row(0, Some(usize::MAX), cx),
                 "pageup" => self.select_user_row(-10, None, cx),
                 "pagedown" => self.select_user_row(10, None, cx),
-                "enter" => {
-                    if let Some(UserSelection::Session(sid)) = self.users_selected {
+                "enter" => match self.users_selected {
+                    Some(UserSelection::Session(sid)) => {
                         self.toggle_user_session_expanded(sid, cx);
                     }
-                }
-                "right" => {
-                    if let Some(UserSelection::Session(sid)) = self.users_selected
-                        && self.users_collapsed.remove(&sid)
+                    Some(UserSelection::Process(key)) => {
+                        self.toggle_user_group_expanded(key, cx);
+                    }
+                    None => {}
+                },
+                "right" => match self.users_selected {
+                    Some(UserSelection::Session(sid)) if self.users_collapsed.remove(&sid) => {
+                        cx.notify();
+                    }
+                    Some(UserSelection::Process(key)) if self.users_expanded_groups.insert(key) => {
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+                "left" => match self.users_selected {
+                    Some(UserSelection::Session(sid)) if self.users_collapsed.insert(sid) => {
+                        cx.notify();
+                    }
+                    Some(UserSelection::Process(key))
+                        if self.users_expanded_groups.remove(&key) =>
                     {
                         cx.notify();
                     }
-                }
-                "left" => {
-                    if let Some(UserSelection::Session(sid)) = self.users_selected
-                        && self.users_collapsed.insert(sid)
-                    {
-                        cx.notify();
-                    }
-                }
+                    _ => {}
+                },
                 "escape" => {
                     if !self.users_query.is_empty() {
                         self.clear_search(SearchField::Users);
