@@ -166,6 +166,7 @@ impl RateTracker {
                 name: reading.name,
                 description: reading.description,
                 parent_pid: reading.parent_pid,
+                session_id: reading.session_id,
                 executable_path: reading.executable_path,
                 is_windows_image: reading.is_windows_image,
                 has_window: reading.has_window,
@@ -224,6 +225,7 @@ impl RateTracker {
                 devices: system.devices,
                 services: system.services,
                 startup_apps: system.startup_apps,
+                users: system.users,
                 integration: system.integration,
             },
             processes,
@@ -313,6 +315,7 @@ mod tests {
             devices: Default::default(),
             services: Vec::new(),
             startup_apps: Vec::new(),
+            users: Vec::new(),
             integration: Default::default(),
         }
     }
@@ -323,6 +326,7 @@ mod tests {
             name: name.to_string(),
             description: None,
             parent_pid: 0,
+            session_id: 1,
             executable_path: None,
             is_windows_image: false,
             has_window: false,

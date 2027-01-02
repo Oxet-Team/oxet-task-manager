@@ -44,6 +44,7 @@ use crate::pdh::{PdhSample, PdhSampler};
 use crate::process_list::{self, ListedProcess};
 use crate::services::ServiceCatalog;
 use crate::startup::StartupCatalog;
+use crate::users::UserCatalog;
 
 #[derive(Debug, Clone, Default)]
 struct StaticProcessDetails {
@@ -85,6 +86,7 @@ pub struct WindowsCollector {
     devices: DeviceCatalog,
     services: ServiceCatalog,
     startup_apps: StartupCatalog,
+    users: UserCatalog,
     network: Option<NetworkMonitor>,
     network_totals: HashMap<ProcessKey, u64>,
     windows_dir: Option<String>,
@@ -115,6 +117,7 @@ impl WindowsCollector {
             devices: DeviceCatalog::new(),
             services: ServiceCatalog::new(),
             startup_apps: StartupCatalog::new(),
+            users: UserCatalog::new(),
             network,
             network_totals: HashMap::new(),
             windows_dir: std::env::var("SystemRoot")
@@ -162,6 +165,9 @@ impl WindowsCollector {
         }
         if needs.contains(DataNeeds::STARTUP_APPS) {
             system.startup_apps = self.startup_apps.snapshot();
+        }
+        if needs.contains(DataNeeds::USERS) {
+            system.users = self.users.snapshot();
         }
         let refresh_integration = self
             .integration_refreshed
@@ -355,6 +361,7 @@ impl WindowsCollector {
             name,
             description,
             parent_pid: listed.parent_pid,
+            session_id: listed.session_id,
             executable_path,
             is_windows_image,
             has_window,
@@ -863,6 +870,7 @@ fn collect_system(pdh: &PdhSample) -> Result<SystemReading, CollectError> {
         devices: Default::default(),
         services: Vec::new(),
         startup_apps: Vec::new(),
+        users: Vec::new(),
         integration: Default::default(),
     })
 }
@@ -1235,6 +1243,7 @@ mod tests {
         assert_eq!(collection.collected, DataNeeds::NONE);
         assert!(collection.system.services.is_empty());
         assert!(collection.system.startup_apps.is_empty());
+        assert!(collection.system.users.is_empty());
         assert_eq!(collection.system.gpu_percent, None);
         assert_eq!(collection.system.power_watts, None);
         let own = own_process(&collection);

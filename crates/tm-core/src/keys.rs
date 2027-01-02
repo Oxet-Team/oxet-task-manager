@@ -120,6 +120,7 @@ pub enum KeyAction {
     Details,
     Services,
     StartupApps,
+    Users,
     Settings,
     Customize,
     Search,
@@ -141,12 +142,13 @@ pub enum KeyAction {
 }
 
 impl KeyAction {
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::Processes,
         Self::Performance,
         Self::Details,
         Self::Services,
         Self::StartupApps,
+        Self::Users,
         Self::Settings,
         Self::Customize,
         Self::Search,
@@ -175,6 +177,7 @@ impl KeyAction {
             Self::Details => "details",
             Self::Services => "services",
             Self::StartupApps => "startup_apps",
+            Self::Users => "users",
             Self::Settings => "settings",
             Self::Customize => "customize",
             Self::Search => "search",
@@ -207,6 +210,7 @@ impl KeyAction {
             Self::Details => "Details",
             Self::Services => "Services",
             Self::StartupApps => "Startup apps",
+            Self::Users => "Users",
             Self::Settings => "Settings",
             Self::Customize => "Customize",
             Self::Search => "Search",
@@ -235,6 +239,7 @@ impl KeyAction {
             Self::Details => "ctrl+3",
             Self::Services => "ctrl+4",
             Self::StartupApps => "ctrl+5",
+            Self::Users => "ctrl+6",
             Self::Settings => "ctrl+,",
             Self::Customize => "ctrl+e",
             Self::Search => "ctrl+f",
@@ -269,6 +274,7 @@ impl KeyAction {
             | Self::Details
             | Self::Services
             | Self::StartupApps
+            | Self::Users
             | Self::Settings
             | Self::Customize
             | Self::Search

@@ -40,6 +40,7 @@ mod text_field;
 mod theme;
 mod toolbar;
 mod updates;
+mod users_page;
 mod watch;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -113,12 +114,13 @@ use tm_core::{
     EndPrompt, GpuDeviceSnapshot, GroupBy, KeyAction, Layout, LayoutSet, NetworkAccess,
     NetworkDeviceSnapshot, Page, ProcessKey, ProcessSnapshot, ProcessTarget, SavedSort,
     ServiceAction, ServiceSnapshot, Shortcuts, Side, Snapshot, StartupAppSnapshot, StartupTarget,
-    SystemSnapshot, TabBar, TaskManagerIntegration, end_task_prompt, format_bytes,
-    format_disk_rate, format_gpu_percent, format_network_rate, format_percent,
-    format_percent_header, own_command_id, parent_of, process_tree,
+    SystemSnapshot, TabBar, TaskManagerIntegration, UserSessionAction, UserSessionSnapshot,
+    end_task_prompt, format_bytes, format_disk_rate, format_gpu_percent, format_network_rate,
+    format_percent, format_percent_header, own_command_id, parent_of, process_tree,
 };
 use toolbar::icons_only;
 use updates::{UpdateMode, UpdateState, channel_from_pref, update_message, update_settings};
+use users_page::{UserRow, UserSelection, users_view};
 
 /// Developer builds have a name of their own, so they run next to an installed
 /// Oxet and never move its window.
@@ -153,6 +155,7 @@ enum View {
     Details,
     Services,
     StartupApps,
+    Users,
     Settings,
 }
 
@@ -165,6 +168,7 @@ impl View {
             View::Details => Some(Page::Details),
             View::Services => Some(Page::Services),
             View::StartupApps => Some(Page::StartupApps),
+            View::Users => Some(Page::Users),
             View::Settings => None,
         }
     }
@@ -177,6 +181,7 @@ impl View {
             View::Services => 3,
             View::Settings => 4,
             View::StartupApps => 5,
+            View::Users => 6,
         }
     }
 
@@ -188,6 +193,7 @@ impl View {
             3 => Some(View::Services),
             4 => Some(View::Settings),
             5 => Some(View::StartupApps),
+            6 => Some(View::Users),
             _ => None,
         }
     }
@@ -1155,6 +1161,12 @@ enum ModalState {
         display_name: String,
         action: ServiceAction,
     },
+    ConfirmUserSession {
+        session_id: u32,
+        user_name: String,
+        is_current: bool,
+        action: UserSessionAction,
+    },
     NetworkActivation,
     ToggleTaskManager {
         enable: bool,
@@ -1222,10 +1234,12 @@ struct SpikeApp {
     details_scroll: UniformListScrollHandle,
     services_scroll: UniformListScrollHandle,
     startup_scroll: UniformListScrollHandle,
+    users_scroll: UniformListScrollHandle,
     process_h_scroll: ScrollHandle,
     details_h_scroll: ScrollHandle,
     services_h_scroll: ScrollHandle,
     startup_h_scroll: ScrollHandle,
+    users_h_scroll: ScrollHandle,
     part_scrolls: PartScrolls,
     center_reveal: RevealRequest,
     /// The setting that the Command center opened.
@@ -1269,6 +1283,12 @@ struct SpikeApp {
     startup_query_focused: bool,
     startup_selected: Option<StartupTarget>,
     startup_sort: (&'static str, bool),
+    users_query: TextField,
+    users_query_focused: bool,
+    users_selected: Option<UserSelection>,
+    users_collapsed: HashSet<u32>,
+    users_expanded_groups: HashSet<ProcessKey>,
+    users_sort: (&'static str, bool),
     layouts: LayoutSet,
     layout_store: LayoutStore,
     own_commands: CommandStore,
@@ -1526,10 +1546,12 @@ impl SpikeApp {
             details_scroll: UniformListScrollHandle::new(),
             services_scroll: UniformListScrollHandle::new(),
             startup_scroll: UniformListScrollHandle::new(),
+            users_scroll: UniformListScrollHandle::new(),
             process_h_scroll: ScrollHandle::new(),
             details_h_scroll: ScrollHandle::new(),
             services_h_scroll: ScrollHandle::new(),
             startup_h_scroll: ScrollHandle::new(),
+            users_h_scroll: ScrollHandle::new(),
             part_scrolls: PartScrolls::default(),
             center_reveal: RevealRequest::default(),
             found_setting: None,
@@ -1565,6 +1587,12 @@ impl SpikeApp {
             startup_query_focused: false,
             startup_selected: None,
             startup_sort: ("name", false),
+            users_query: TextField::default(),
+            users_query_focused: false,
+            users_selected: None,
+            users_collapsed: HashSet::new(),
+            users_expanded_groups: HashSet::new(),
+            users_sort: ("cpu", true),
             layouts: loaded.set,
             layout_store,
             own_commands,
@@ -2336,6 +2364,274 @@ impl SpikeApp {
         );
     }
 
+    fn filtered_user_rows(&self) -> Vec<UserRow> {
+        let Some(snapshot) = &self.snapshot else {
+            return Vec::new();
+        };
+        let query = self.users_query.text().trim().to_ascii_lowercase();
+        let (column, descending) = self.users_sort;
+        let group_sort = tm_core::ProcessSort {
+            column: match column {
+                "cpu" => tm_core::ProcessSortColumn::CpuPercent,
+                "ram" => tm_core::ProcessSortColumn::Ram,
+                "disk" => tm_core::ProcessSortColumn::Disk,
+                "network" => tm_core::ProcessSortColumn::Network,
+                "gpu" => tm_core::ProcessSortColumn::Gpu,
+                "status" => tm_core::ProcessSortColumn::Status,
+                _ => tm_core::ProcessSortColumn::Name,
+            },
+            direction: if descending {
+                tm_core::SortDirection::Descending
+            } else {
+                tm_core::SortDirection::Ascending
+            },
+        };
+
+        let mut sessions_with_data = Vec::with_capacity(snapshot.system.users.len());
+        for session in &snapshot.system.users {
+            let mut procs: Vec<ProcessSnapshot> = snapshot
+                .processes
+                .iter()
+                .filter(|p| p.session_id == session.session_id)
+                .cloned()
+                .collect();
+
+            let mut cpu = 0.0_f32;
+            let mut ram: Option<u64> = None;
+            let mut disk = 0.0_f64;
+            let mut net_total = 0.0_f64;
+            let mut has_net = false;
+            let mut gpu_total = 0.0_f32;
+            let mut has_gpu = false;
+            for p in &procs {
+                cpu += p.cpu_percent;
+                if let Some(bytes) = p.private_working_set_bytes {
+                    ram = Some(ram.unwrap_or(0).saturating_add(bytes));
+                }
+                disk += p.disk_bytes_per_sec;
+                if let Some(net) = p.network_megabits_per_sec {
+                    has_net = true;
+                    net_total += net;
+                }
+                if let Some(gpu) = p.gpu_percent {
+                    has_gpu = true;
+                    gpu_total += gpu;
+                }
+            }
+            let total_count = procs.len();
+            let session_hit = user_session_matches(session, &query);
+            if !query.is_empty() && !session_hit {
+                procs.retain(|p| process_matches(p, &query));
+                if procs.is_empty() {
+                    continue;
+                }
+            }
+
+            let groups = tm_core::build_process_groups(&procs, group_sort);
+            sessions_with_data.push((
+                session.clone(),
+                total_count,
+                cpu.clamp(0.0, 100.0),
+                ram,
+                disk,
+                has_net.then_some(net_total),
+                has_gpu.then_some(gpu_total.clamp(0.0, 100.0)),
+                groups,
+            ));
+        }
+
+        sessions_with_data.sort_by(|a, b| {
+            let primary = match column {
+                "session_id" => a.0.session_id.cmp(&b.0.session_id),
+                "status" => a.0.state.cmp(&b.0.state),
+                "client" => {
+                    a.0.client_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.0.client_name.to_ascii_lowercase())
+                }
+                "cpu" => a.2.total_cmp(&b.2),
+                "ram" => a.3.cmp(&b.3),
+                "disk" => a.4.total_cmp(&b.4),
+                "network" => a.5.unwrap_or(-1.0).total_cmp(&b.5.unwrap_or(-1.0)),
+                "gpu" => a.6.unwrap_or(-1.0).total_cmp(&b.6.unwrap_or(-1.0)),
+                _ => {
+                    a.0.user_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.0.user_name.to_ascii_lowercase())
+                }
+            };
+            let ordered = if descending {
+                primary.reverse()
+            } else {
+                primary
+            };
+            ordered.then_with(|| a.0.session_id.cmp(&b.0.session_id))
+        });
+
+        let mut rows = Vec::new();
+        for (
+            session,
+            process_count,
+            cpu_percent,
+            ram_bytes,
+            disk_bytes_per_sec,
+            network_mbps,
+            gpu_percent,
+            groups,
+        ) in sessions_with_data
+        {
+            let expanded = !query.is_empty() || !self.users_collapsed.contains(&session.session_id);
+            rows.push(UserRow::Session {
+                session,
+                process_count,
+                cpu_percent,
+                ram_bytes,
+                disk_bytes_per_sec,
+                network_mbps,
+                gpu_percent,
+                expanded,
+            });
+            if expanded {
+                for group in groups {
+                    let has_children = group.members.len() > 1;
+                    let group_open = has_children
+                        && (!query.is_empty() || self.users_expanded_groups.contains(&group.root));
+                    let member_refs: Vec<&ProcessSnapshot> = group.members.iter().collect();
+                    let group_targets = process_targets(&member_refs);
+                    let icon = self
+                        .icons
+                        .get(&group.aggregate.executable_path)
+                        .cloned()
+                        .flatten();
+                    rows.push(UserRow::Process {
+                        process: Box::new(group.aggregate),
+                        targets: group_targets,
+                        icon,
+                        is_root: true,
+                        has_children,
+                        expanded: group_open,
+                        depth: 0,
+                    });
+                    if group_open {
+                        for member in group.members {
+                            let targets = process_targets(&[&member]);
+                            let icon = self.icons.get(&member.executable_path).cloned().flatten();
+                            rows.push(UserRow::Process {
+                                process: Box::new(member),
+                                targets,
+                                icon,
+                                is_root: false,
+                                has_children: false,
+                                expanded: false,
+                                depth: 1,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    fn toggle_users_sort(&mut self, column: &'static str, cx: &mut Context<Self>) {
+        if self.users_sort.0 == column {
+            self.users_sort.1 = !self.users_sort.1;
+        } else {
+            let desc = matches!(column, "cpu" | "ram" | "disk" | "network" | "gpu");
+            self.users_sort = (column, desc);
+        }
+        cx.notify();
+    }
+
+    fn toggle_user_session_expanded(&mut self, session_id: u32, cx: &mut Context<Self>) {
+        if !self.users_collapsed.remove(&session_id) {
+            self.users_collapsed.insert(session_id);
+        }
+        cx.notify();
+    }
+
+    fn toggle_user_group_expanded(&mut self, root: ProcessKey, cx: &mut Context<Self>) {
+        if !self.users_expanded_groups.remove(&root) {
+            self.users_expanded_groups.insert(root);
+        }
+        cx.notify();
+    }
+
+    fn select_user_row(&mut self, offset: isize, absolute: Option<usize>, cx: &mut Context<Self>) {
+        let rows = self.filtered_user_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let current = self
+            .users_selected
+            .and_then(|sel| rows.iter().position(|row| row.selection() == sel));
+        let next = match absolute {
+            Some(0) => 0,
+            Some(_) => rows.len() - 1,
+            None => match current {
+                Some(position) => {
+                    (position as isize + offset).clamp(0, rows.len() as isize - 1) as usize
+                }
+                None => {
+                    if offset >= 0 {
+                        0
+                    } else {
+                        rows.len() - 1
+                    }
+                }
+            },
+        };
+        self.users_selected = Some(rows[next].selection());
+        self.set_search_focus(SearchField::Users, false);
+        self.users_scroll
+            .scroll_to_item(next, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    fn selected_user_session(&self) -> Option<UserSessionSnapshot> {
+        let UserSelection::Session(sid) = self.users_selected? else {
+            return None;
+        };
+        self.snapshot
+            .as_ref()?
+            .system
+            .users
+            .iter()
+            .find(|s| s.session_id == sid)
+            .cloned()
+    }
+
+    fn selected_user_process(&self) -> Option<(ProcessSnapshot, Vec<ProcessTarget>)> {
+        let UserSelection::Process(key) = self.users_selected? else {
+            return None;
+        };
+        self.filtered_user_rows()
+            .into_iter()
+            .find_map(|row| match row {
+                UserRow::Process {
+                    process, targets, ..
+                } if process.key == key => Some((*process, targets)),
+                _ => None,
+            })
+    }
+
+    fn request_user_session_action(
+        &mut self,
+        session: &UserSessionSnapshot,
+        action: UserSessionAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.modal = ModalState::ConfirmUserSession {
+            session_id: session.session_id,
+            user_name: session.user_name.clone(),
+            is_current: session.is_current,
+            action,
+        };
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
     fn select_details_row(
         &mut self,
         offset: isize,
@@ -2568,6 +2864,28 @@ impl SpikeApp {
                         AppCommand::ControlService {
                             name,
                             display_name,
+                            action,
+                        },
+                        cx,
+                    );
+                }
+                cx.notify();
+                return;
+            }
+            ModalState::ConfirmUserSession {
+                session_id,
+                user_name,
+                action,
+                ..
+            } => {
+                if key == "escape" {
+                    self.modal = ModalState::None;
+                    window.focus(&self.focus, cx);
+                } else if key == "enter" {
+                    self.send_command(
+                        AppCommand::ControlUserSession {
+                            session_id,
+                            user_name,
                             action,
                         },
                         cx,
@@ -2824,6 +3142,71 @@ impl SpikeApp {
                         self.set_search_focus(SearchField::StartupApps, true);
                         self.startup_query.insert(ch);
                         self.after_search_change(SearchField::StartupApps, false);
+                        cx.notify();
+                    }
+                }
+            }
+            return;
+        }
+        if self.view == View::Users {
+            match key {
+                "down" => self.select_user_row(1, None, cx),
+                "up" => self.select_user_row(-1, None, cx),
+                "home" => self.select_user_row(0, Some(0), cx),
+                "end" => self.select_user_row(0, Some(usize::MAX), cx),
+                "pageup" => self.select_user_row(-10, None, cx),
+                "pagedown" => self.select_user_row(10, None, cx),
+                "enter" => match self.users_selected {
+                    Some(UserSelection::Session(sid)) => {
+                        self.toggle_user_session_expanded(sid, cx);
+                    }
+                    Some(UserSelection::Process(key)) => {
+                        self.toggle_user_group_expanded(key, cx);
+                    }
+                    None => {}
+                },
+                "right" => match self.users_selected {
+                    Some(UserSelection::Session(sid)) if self.users_collapsed.remove(&sid) => {
+                        cx.notify();
+                    }
+                    Some(UserSelection::Process(key)) if self.users_expanded_groups.insert(key) => {
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+                "left" => match self.users_selected {
+                    Some(UserSelection::Session(sid)) if self.users_collapsed.insert(sid) => {
+                        cx.notify();
+                    }
+                    Some(UserSelection::Process(key))
+                        if self.users_expanded_groups.remove(&key) =>
+                    {
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+                "escape" => {
+                    if !self.users_query.is_empty() {
+                        self.clear_search(SearchField::Users);
+                    }
+                    self.set_search_focus(SearchField::Users, false);
+                    cx.notify();
+                }
+                "backspace" if !control && !alt => {
+                    if !self.users_query.is_empty()
+                        && self.users_query.key("backspace", false, false) == FieldKey::Changed
+                    {
+                        self.after_search_change(SearchField::Users, true);
+                        cx.notify();
+                    }
+                }
+                _ => {
+                    if let Some(ch) = typed
+                        && control == alt
+                    {
+                        self.set_search_focus(SearchField::Users, true);
+                        self.users_query.insert(ch);
+                        self.after_search_change(SearchField::Users, false);
                         cx.notify();
                     }
                 }
@@ -3096,6 +3479,7 @@ impl Render for SpikeApp {
             View::Details => details_view(self, available, cx),
             View::Services => services_view(self, available, cx),
             View::StartupApps => startup_view(self, available, cx),
+            View::Users => users_view(self, available, cx),
             View::Settings => settings_view(self, compact, cx),
         };
 
@@ -3738,6 +4122,118 @@ impl Render for SpikeApp {
                                         AppCommand::ControlService {
                                             name: name.clone(),
                                             display_name: display_name.clone(),
+                                            action,
+                                        },
+                                        cx,
+                                    );
+                                }),
+                            )),
+                    );
+                root = root.child(backdrop).child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(card),
+                );
+            }
+            ModalState::ConfirmUserSession {
+                session_id,
+                user_name,
+                is_current,
+                action,
+            } => {
+                let (title, verb, body) = match action {
+                    UserSessionAction::Disconnect => (
+                        "Disconnect user",
+                        "Disconnect",
+                        if is_current {
+                            format!(
+                                "Disconnect {user_name} (Session {session_id})? This is your current session: Windows will lock the screen and return to sign-in without closing your apps."
+                            )
+                        } else {
+                            format!(
+                                "Disconnect {user_name} (Session {session_id})? Their apps will keep running in the background."
+                            )
+                        },
+                    ),
+                    UserSessionAction::SignOut => (
+                        "Sign out user",
+                        "Sign out",
+                        if is_current {
+                            format!(
+                                "Sign out {user_name} (Session {session_id})? This is your current session: all open apps will close and any unsaved work will be lost."
+                            )
+                        } else {
+                            format!(
+                                "Sign out {user_name} (Session {session_id})? All apps in that session will close and any unsaved work will be lost."
+                            )
+                        },
+                    ),
+                };
+                let backdrop = div()
+                    .id("tm-user-session-backdrop")
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .occlude()
+                    .bg(rgb(0x000000))
+                    .opacity(0.55)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.modal = ModalState::None;
+                            window.focus(&this.focus, cx);
+                            cx.notify();
+                        }),
+                    );
+                let card = div()
+                    .id("tm-user-session-card")
+                    .occlude()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .w(px(460.0))
+                    .p_5()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(0x3a3a3a))
+                    .bg(rgb(0x2b2b2b))
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(title),
+                    )
+                    .child(div().text_color(rgb(MUTED)).child(body))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(menu_button(
+                                "tm-user-session-cancel",
+                                "Cancel",
+                                cx.listener(|this, _, window, cx| {
+                                    this.modal = ModalState::None;
+                                    window.focus(&this.focus, cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(accent_button(
+                                "tm-user-session-confirm",
+                                verb,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.send_command(
+                                        AppCommand::ControlUserSession {
+                                            session_id,
+                                            user_name: user_name.clone(),
                                             action,
                                         },
                                         cx,
@@ -4752,6 +5248,15 @@ fn listed_startup_app<'a>(
         .find(|item| &item.target == selected && startup_matches(item, query))
 }
 
+fn user_session_matches(session: &UserSessionSnapshot, query: &str) -> bool {
+    query.is_empty()
+        || session.user_name.to_ascii_lowercase().contains(query)
+        || session.domain.to_ascii_lowercase().contains(query)
+        || session.client_name.to_ascii_lowercase().contains(query)
+        || session.state.label().to_ascii_lowercase().contains(query)
+        || session.session_id.to_string().contains(query)
+}
+
 /// `value`, unless the data behind it was not collected.
 fn if_collected(collected: DataNeeds, need: DataNeeds, value: String) -> String {
     if collected.contains(need) {
@@ -5350,6 +5855,7 @@ mod tests {
             name: "tool.exe".to_string(),
             description: None,
             parent_pid: 0,
+            session_id: 1,
             executable_path: None,
             is_windows_image: false,
             has_window: false,

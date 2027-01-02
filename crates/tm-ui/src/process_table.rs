@@ -62,6 +62,16 @@ pub(crate) fn column_style(area: Area, id: &str) -> ColumnStyle {
             "command" => plain(140.0, 420.0, false),
             _ => plain(100.0, 200.0, false),
         },
+        Area::UsersColumns => match id {
+            "name" => plain(140.0, 300.0, false),
+            "session_id" => plain(44.0, 56.0, true),
+            "status" => plain(80.0, 110.0, false),
+            "client" => plain(90.0, 140.0, false),
+            "cpu" => plain(68.0, 76.0, true),
+            "ram" | "disk" | "network" => plain(76.0, 88.0, true),
+            "gpu" => plain(60.0, 66.0, true),
+            _ => plain(100.0, 180.0, false),
+        },
         _ => process_column_style(id),
     }
 }
@@ -754,6 +764,7 @@ pub(crate) mod tests {
             name: "browser.exe".to_string(),
             description: Some("Web Browser".to_string()),
             parent_pid,
+            session_id: 1,
             executable_path: None,
             is_windows_image: false,
             has_window: false,

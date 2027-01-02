@@ -7,7 +7,7 @@
 | [Processes](#processes) | [Customize mode](#customize-mode) | [Settings and files](#settings-and-files) |
 | [Performance](#performance) | [Layouts](#layouts) | [What the numbers mean](#what-the-numbers-mean) |
 | [Details](#details) | [Your own commands](#your-own-commands) | [Install, update, remove](#install-update-remove) |
-| [Services](#services), [Startup apps](#startup-apps) | [Colors](#colors), [Files and AI tools](#files-and-ai-tools) | [Known limits](#known-limits) |
+| [Services](#services), [Startup apps](#startup-apps), [Users](#users) | [Colors](#colors), [Files and AI tools](#files-and-ai-tools) | [Known limits](#known-limits) |
 | [Command center](#command-center), [Keyboard shortcuts](#keyboard-shortcuts), [Scroll bars](#scroll-bars) | [Replace Windows Task Manager](#replace-windows-task-manager) | [For developers](#for-developers) |
 
 ## Processes
@@ -138,6 +138,14 @@ Apps configured to start when you sign in to Windows: per-user and all-users Reg
 - **Enable** and **Disable** write the same `StartupApproved` and `StartupTask` values as Windows Task Manager, so changes stay in sync both ways. All-users entries need Oxet to run as administrator.
 - **Open file location** opens the folder of the selected startup app.
 
+## Users
+
+Signed-in Windows sessions with their summed CPU, RAM, Disk, Network and GPU use, and the processes running in each session.
+
+- Click a user's arrow (or press <kbd>Enter</kbd>, <kbd>←</kbd>, <kbd>→</kbd>) to collapse or expand their processes.
+- **Disconnect** locks the session without closing its apps; **Sign out** closes its apps and signs the user out. Both ask for confirmation first. Managing another user's session requires administrator access.
+- Select a process under a user and press **End task** to end it.
+
 ## Command center
 
 Press <kbd>Ctrl</kbd>+<kbd>K</kbd> and type what you want. <kbd>↑</kbd> and <kbd>↓</kbd> choose, <kbd>Enter</kbd> uses it, and <kbd>Esc</kbd> closes it.
@@ -164,7 +172,7 @@ You can change most of them in **Settings > Keyboard shortcuts**. These are the 
 
 | Keys | What they do |
 |---|---|
-| <kbd>Ctrl</kbd>+<kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd> <kbd>5</kbd> | Processes, Performance, Details, Services, Startup apps |
+| <kbd>Ctrl</kbd>+<kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd> <kbd>5</kbd> <kbd>6</kbd> | Processes, Performance, Details, Services, Startup apps, Users |
 | <kbd>Ctrl</kbd>+<kbd>,</kbd> | Settings |
 | <kbd>Ctrl</kbd>+<kbd>E</kbd> | Customize mode |
 | <kbd>Ctrl</kbd>+<kbd>F</kbd>, or just type | Search |
@@ -238,7 +246,7 @@ A layout is a complete setup: tabs, columns, toolbars, menus and the Performance
 
 | Layout | Tabs | Columns |
 |---|---|---|
-| **Full** | Processes, Performance, Details, Services, Startup apps | Name, Status, Publisher, PID, CPU, RAM, Disk, Network, GPU |
+| **Full** | Processes, Performance, Details, Services, Startup apps, Users | Name, Status, Publisher, PID, CPU, RAM, Disk, Network, GPU |
 | **Simple** | Processes, Performance | Name, CPU, RAM |
 | **Gaming** | Processes, Performance | Name, CPU, GPU, RAM |
 
@@ -475,7 +483,7 @@ These are our own definitions. They are close to Windows Task Manager, but not a
 
 - The downloads are not signed for Windows yet.
 - You can select one process at a time.
-- There are no pages yet for users and app history.
+- There is no App history page yet.
 - Oxet has not been fully tested with Narrator, and the switches in Settings need a mouse.
 - Groups can differ from Windows Task Manager.
 

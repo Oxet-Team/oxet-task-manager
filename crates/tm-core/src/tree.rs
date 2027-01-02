@@ -193,6 +193,7 @@ mod tests {
             isolation: None,
             details: Default::default(),
             parent_pid,
+            session_id: 1,
             executable_path: None,
             is_windows_image: false,
             has_window: false,

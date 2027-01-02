@@ -64,6 +64,11 @@ pub fn execute(command: AppCommand) -> ActionResult {
             display_name,
             enabled,
         } => crate::startup::set_startup_app_enabled(&target, &display_name, enabled),
+        AppCommand::ControlUserSession {
+            session_id,
+            user_name,
+            action,
+        } => crate::users::control_user_session(session_id, &user_name, action),
         AppCommand::SetTaskManagerReplacement { enabled } => run_elevated_helper(
             if enabled {
                 "--set-task-manager-replacement on"

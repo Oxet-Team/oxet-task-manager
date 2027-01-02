@@ -21,6 +21,13 @@ pub enum ServiceAction {
     Restart,
 }
 
+/// Session actions supported by the Users view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserSessionAction {
+    Disconnect,
+    SignOut,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppCommand {
     EndTask {
@@ -71,6 +78,11 @@ pub enum AppCommand {
         target: StartupTarget,
         display_name: String,
         enabled: bool,
+    },
+    ControlUserSession {
+        session_id: u32,
+        user_name: String,
+        action: UserSessionAction,
     },
     SetTaskManagerReplacement {
         enabled: bool,

@@ -32,15 +32,17 @@ pub enum Page {
     Details,
     Services,
     StartupApps,
+    Users,
 }
 
 impl Page {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Processes,
         Self::Performance,
         Self::Details,
         Self::Services,
         Self::StartupApps,
+        Self::Users,
     ];
 
     /// ID of this page's tab.
@@ -51,6 +53,7 @@ impl Page {
             Self::Details => "details",
             Self::Services => "services",
             Self::StartupApps => "startup_apps",
+            Self::Users => "users",
         }
     }
 }
@@ -74,6 +77,8 @@ pub enum Area {
     ServicesToolbar,
     StartupColumns,
     StartupToolbar,
+    UsersColumns,
+    UsersToolbar,
     PerformanceToolbar,
     /// Large blocks of a device page, from top to bottom.
     Sections(DeviceKind),
@@ -84,7 +89,7 @@ pub enum Area {
 }
 
 impl Area {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 28] = [
         Self::Tabs,
         Self::Columns,
         Self::Toolbar,
@@ -97,6 +102,8 @@ impl Area {
         Self::ServicesToolbar,
         Self::StartupColumns,
         Self::StartupToolbar,
+        Self::UsersColumns,
+        Self::UsersToolbar,
         Self::PerformanceToolbar,
         Self::Sections(DeviceKind::Cpu),
         Self::Sections(DeviceKind::Ram),
@@ -128,6 +135,8 @@ impl Area {
             Self::ServicesToolbar => "services_toolbar",
             Self::StartupColumns => "startup_columns",
             Self::StartupToolbar => "startup_toolbar",
+            Self::UsersColumns => "users_columns",
+            Self::UsersToolbar => "users_toolbar",
             Self::PerformanceToolbar => "performance_toolbar",
             Self::Sections(DeviceKind::Cpu) => "cpu_sections",
             Self::Sections(DeviceKind::Ram) => "ram_sections",
@@ -168,6 +177,7 @@ impl Area {
             Self::DetailsColumns | Self::DetailsToolbar | Self::DetailsMenu => Some(Page::Details),
             Self::ServicesColumns | Self::ServicesToolbar => Some(Page::Services),
             Self::StartupColumns | Self::StartupToolbar => Some(Page::StartupApps),
+            Self::UsersColumns | Self::UsersToolbar => Some(Page::Users),
             Self::PerformanceToolbar | Self::Sections(_) | Self::Graphs(_) | Self::Numbers(_) => {
                 Some(Page::Performance)
             }
@@ -219,7 +229,8 @@ impl DataNeeds {
     pub const POWER: Self = Self(1 << 6);
     pub const ISOLATION: Self = Self(1 << 7);
     pub const STARTUP_APPS: Self = Self(1 << 8);
-    pub const ALL: Self = Self((1 << 9) - 1);
+    pub const USERS: Self = Self(1 << 9);
+    pub const ALL: Self = Self((1 << 10) - 1);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -259,7 +270,7 @@ pub struct PartSpec {
 }
 
 /// Increase this when adding parts, and use the new value as their `since`.
-pub const CATALOG_REVISION: u32 = 8;
+pub const CATALOG_REVISION: u32 = 9;
 
 const FULL: &[BuiltIn] = &[BuiltIn::Full];
 const FULL_GAMING: &[BuiltIn] = &[BuiltIn::Full, BuiltIn::Gaming];
@@ -332,6 +343,15 @@ static CATALOG: &[PartSpec] = &[
         "Apps that start with Windows.",
         FULL,
         DataNeeds::STARTUP_APPS,
+    ),
+    spec(
+        9,
+        Area::Tabs,
+        "users",
+        "Users",
+        "Signed-in users and their processes.",
+        FULL,
+        DataNeeds::USERS,
     ),
     spec(
         1,
@@ -1104,6 +1124,123 @@ static CATALOG: &[PartSpec] = &[
         "open_location",
         "Open file location",
         "Opens the folder of the selected startup app.",
+        EVERY,
+        DataNeeds::NONE,
+    ),
+    spec(
+        9,
+        Area::UsersColumns,
+        "name",
+        "User",
+        "The signed-in user or process.",
+        EVERY,
+        DataNeeds::NONE,
+    ),
+    spec(
+        9,
+        Area::UsersColumns,
+        "session_id",
+        "ID",
+        "The Windows session number.",
+        EVERY,
+        DataNeeds::NONE,
+    ),
+    spec(
+        9,
+        Area::UsersColumns,
+        "status",
+        "Status",
+        "Whether the session is active or disconnected.",
+        EVERY,
+        DataNeeds::NONE,
+    ),
+    spec(
+        9,
+        Area::UsersColumns,
+        "client",
+        "Client",
+        "Console or remote computer name.",
+        EVERY,
+        DataNeeds::NONE,
+    ),
+    spec(
+        9,
+        Area::UsersColumns,
+        "cpu",
+        "CPU",
+        "Processor use of this user or process.",
+        EVERY,
+        DataNeeds::NONE,
+    ),
+    spec(
+        9,
+        Area::UsersColumns,
+        "ram",
+        "RAM",
+        "Private memory used by this user or process.",
+        EVERY,
+        DataNeeds::PRIVATE_RAM,
+    ),
+    spec(
+        9,
+        Area::UsersColumns,
+        "disk",
+        "Disk",
+        "Disk activity of this user or process.",
+        EVERY,
+        DataNeeds::NONE,
+    ),
+    spec(
+        9,
+        Area::UsersColumns,
+        "network",
+        "Network",
+        "Network throughput of this user or process.",
+        EVERY,
+        DataNeeds::PROCESS_NETWORK,
+    ),
+    spec(
+        9,
+        Area::UsersColumns,
+        "gpu",
+        "GPU",
+        "Graphics card use of this user or process.",
+        EVERY,
+        DataNeeds::GPU,
+    ),
+    spec(
+        9,
+        Area::UsersToolbar,
+        "search",
+        "Search",
+        "Finds users and their processes.",
+        EVERY,
+        DataNeeds::NONE,
+    ),
+    spec(
+        9,
+        Area::UsersToolbar,
+        "disconnect",
+        "Disconnect",
+        "Disconnects the selected user session without closing its apps.",
+        EVERY,
+        DataNeeds::NONE,
+    ),
+    spec(
+        9,
+        Area::UsersToolbar,
+        "sign_out",
+        "Sign out",
+        "Signs out the selected user session and closes all its apps.",
+        EVERY,
+        DataNeeds::NONE,
+    ),
+    spec(
+        9,
+        Area::UsersToolbar,
+        "end",
+        "End task",
+        "Ends the selected process.",
         EVERY,
         DataNeeds::NONE,
     ),
